@@ -193,10 +193,6 @@ def iso(t):
     return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def count(x):
-    return x if isinstance(x, int) and not isinstance(x, bool) and x >= 0 else 0
-
-
 def ended_jobs(store):
     out = []
     for r in store.db.execute("SELECT job, state FROM jobs").fetchall():
@@ -243,18 +239,18 @@ class Station:
 
     def owner_stop(self, log):
         row = self.row()
-        if row.get("state") == "running" and row.get("run") and stops.cancel(self.account, self.store, JOB, row, log):
+        if row.get("state") == "running" and row.get("run") and stops.cancel(self.account, self.store, JOB, row, log, JOB, self.cfg):
             self.put("state", stops.CANCELLED)
 
     def once(self, beat, running):
         start_beat = (beat - 1) % EVERY == 0
         if start_beat:
             self.measure()
+        if self.row().get("state") == "running":
+            return self.poll(self.row())
         boss, _ = self.boss()
         if boss is None:
             return
-        if self.row().get("state") == "running":
-            return self.poll(self.row())
         if start_beat:
             self.start(running)
 
@@ -378,22 +374,12 @@ class Station:
         self.log("-", "causes: %d failure events sent to %s (run %s)" % (len(events), self.name, rid))
 
     def poll(self, row):
-        run, agent = row.get("run"), row.get("agent")
-        if not run:
-            self.store.abandon(int(row["fire"]), "the send was cut off before a run id was kept")
-            return self.put("state", "idle")
-        got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
-        status = got.get("status")
-        if status == "running":
-            limit = int((self.cfg.get("clocks") or {}).get("run_limit_s", RUN_LIMIT))
-            if self.now() - float(row["started"]) <= limit:
-                return
-            self.account("cancel_run", {"agentId": agent, "runId": run})
-            status = "cancelled"
-        fid = self.store.station_fire(JOB, row)
-        self.store.close_fire(fid, run, status if status in ("done", "cancelled") else "error",
-                             tokens_in=count(got.get("inputTokens")), tokens_out=count(got.get("outputTokens")),
-                             cache_read=count(got.get("cachedInputTokens")))
+        limit = int((self.cfg.get('clocks') or {}).get('run_limit_s', RUN_LIMIT))
+        fid, got = stops.terminal(self.account, self.store, JOB, row, JOB, self.cfg,
+                                  lambda: self.now() - float(row['started']) > limit)
+        if got is None or not self.store.close_fire(fid, row['run'], got['status'], **stops.counts(got)):
+            return
+        status = got['status']
         if status != "done":
             return self.bad(row, "the run ended %s" % status)
         kind, rows, line = outcome(got.get("output"), json.loads(row.get("groups") or "[]"))

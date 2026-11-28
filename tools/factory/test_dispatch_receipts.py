@@ -25,6 +25,18 @@ class Receipts(Base):
             self.d.finished_run(self.job(issue))
         return self.job(issue)
 
+    def test_aged_ordinary_receipt_is_checked_again_without_a_restart(self):
+        self.d = self.new()
+        st = self.d.store
+        fid = st.intent('9', '', 'build', coworker='B1', agent_id='b1', at=D.iso(self.w.clock - D.STALE_RUN_S - 1))
+        st.fired(fid, 'retiring')
+        self.w.runs['retiring'] = {'status': 'running'}
+        self.d.close_stale()
+        self.assertEqual([row['id'] for row in st.running()], [fid])
+        self.w.runs['retiring'] = {'status': 'done', 'inputTokens': 12, 'outputTokens': 3}
+        self.d.close_stale()
+        self.assertEqual(self.w.rows('SELECT status,tokens_in,tokens_out FROM fires WHERE id=?', fid), [('done', 12, 3)])
+
     def test_a_lone_scheduled_run_never_resolves_the_factory_send(self):
         original = self.w.account
         lookups = []

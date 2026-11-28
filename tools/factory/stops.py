@@ -1,9 +1,58 @@
+import intent_drain
+
 WHY = "stopped by the owner"
 CANCELLED = "cancelled"
 
 
-def cancel(account, store, job, row, log):
-    fid = store.station_fire(job, row)
+def owned(store, job, row, stage, cfg):
+    fire = store.station_fire(job, row, stage)
+    return owned_fire_id(fire, row, cfg)
+
+
+def owned_fire_id(fire, row, cfg):
+    agent = row.get('agent')
+    if not fire or not isinstance(agent, str) or not agent or agent != agent.strip():
+        return None
+    coworker = fire['coworker']
+    if row.get('name') and coworker not in (agent, row['name']):
+        return None
+    if fire['agent_id'] is not None:
+        return fire['id'] if fire['agent_id'] == agent else None
+    if not coworker:
+        return None
+    return fire['id'] if intent_drain.owns_fire({}, agent, coworker, cfg) else None
+
+
+def interrupted(store, job, row, stage, cfg):
+    fire = store.db.execute("SELECT * FROM fires WHERE id=? AND job=? AND stage=? AND chunk='' AND slug='' "
+                            "AND status IN ('intent','running')", (row.get('fire'), job, stage)).fetchone()
+    return fire if owned_fire_id(fire, row, cfg) is not None else None
+
+
+def matched(reply, row):
+    return (isinstance(reply, dict) and reply.get('runId') == row['run']
+            and reply.get('agentId', row['agent']) == row['agent'])
+
+
+def terminal(account, store, job, row, stage, cfg, expired=None):
+    """Return (fire ID, exact terminal reply), or (None, None) without releasing the reservation."""
+    fid = owned(store, job, row, stage, cfg)
+    if fid is None:
+        return None, None
+    args = {'agentId': row['agent'], 'runId': row['run']}
+    reply = account('get_run', args)
+    if matched(reply, row) and reply.get('status') == 'running' and expired and expired():
+        running = reply
+        reply = account('cancel_run', args)
+        if matched(reply, row) and reply.get('status') in intent_drain.TERMINAL:
+            reply = dict({k: running[k] for k in ('inputTokens', 'outputTokens', 'cachedInputTokens', 'handoverPath') if k in running}, **reply)
+    if not matched(reply, row) or reply.get('status') not in intent_drain.TERMINAL:
+        return None, None
+    return fid, reply
+
+
+def cancel(account, store, job, row, log, stage, cfg):
+    fid = owned(store, job, row, stage, cfg)
     if fid is None:
         return False
     run = row['run']
@@ -12,7 +61,12 @@ def cancel(account, store, job, row, log):
     except Exception as e:
         log(run, "stop: run %s not cancelled yet, tried again next beat: %s" % (run, str(e)[:200]))
         return False
-    if not isinstance(reply, dict) or reply.get('runId') != run or reply.get('status') not in ('done', 'error', 'cancelled'):
+    if not matched(reply, row) or reply.get('status') not in intent_drain.TERMINAL:
         return False
-    store.close_fire(fid, run, reply['status'], error=WHY)
-    return True
+    return store.close_fire(fid, run, reply['status'], error=WHY, **counts(reply))
+
+
+def counts(reply):
+    return {field: value for field, key in (('tokens_in', 'inputTokens'), ('tokens_out', 'outputTokens'),
+                                            ('cache_read', 'cachedInputTokens'))
+            if type(value := reply.get(key)) is int and value >= 0}

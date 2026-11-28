@@ -4,6 +4,14 @@
 
 A dispatcher can recover an interrupted acknowledgement from an exact durable fire receipt once the existing agent-scoped account `get_run` returns that run ID in a terminal state. An empty or ambiguous list, a missing or mismatched reply, and an old intent are not evidence of absence. A fire without an authoritative receipt can remain blocked indefinitely; this tool has no force-release or retry option.
 
+## Running stations and trigger batches
+
+Removing or replacing the classifier changes who may receive new work, not who owns a running fire. Drain counts each running classifier fire, including one whose migrated row has no proven agent. An unproven row stays reserved; Factory does not use the replacement agent to read or stop it.
+
+For account stations, settlement requires the ledger job, stage, run and original agent. A supplied fire pointer must identify that row; an absent legacy pointer requires an unambiguous receipt. Only `done`, `error` and `cancelled` from the exact agent-scoped run are terminal. For example, a timed-out `get_run(A, R)` followed by `cancel_run(A, R)` returning `{runId: S, status: 'cancelled'}` leaves the fire, costs and station unchanged. A later exact terminal reply for `R` can still complete it. Missing data is not a retry instruction.
+
+Trigger sends now persist the original agent and a `factoryReceipt` value before contacting the engine. All chunks in one send share that value. Following a lost acknowledgement, Factory looks for the original agent, trigger, matching receipt and membership in the trigger session; it records the recovered run for the entire batch in one transaction. No match, multiple matches or a legacy intent without proof stays pending. Expiry does not replace build evidence: each chunk and lease remains open until settlement can be proved. An engine cancel acknowledgement alone is not terminal evidence.
+
 ## Authorized local operator procedure
 
 Normal restart, automatic drain, `intent-status`, and operator reconciliation use the same receipt check. A new send records `[agent ID, fire coworker label]` on its job before contacting the account. Both values must match; a later rename does not invalidate the original pair. Older jobs without this field require an exact ID or a configured label that identifies only that agent. The offline status command omits the run ID if a legacy name-only roster entry cannot be resolved locally; online reconciliation can resolve that entry against the account inventory. Missing, ambiguous or contradictory evidence keeps the reservation. No recovery path infers ownership from the newest run or an elapsed timeout.

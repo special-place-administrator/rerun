@@ -567,35 +567,34 @@ class Station:
             self.answers()
             self.start()
 
+    def fire_stage(self, row):
+        stage = STAGES.get(row.get('state'))
+        stage = 'plan review' if stage == 'review' else stage
+        return stage if row.get('stage', stage) == stage else None
+
     def poll(self, n, row):
         state = row.get("state")
-        if state == "sending":
-            self.finish(n, "lost", "the send was cut off before a run id was kept")
+        if state == 'sending':
+            job = 'plan:%d' % n
+            fire = stops.interrupted(self.store, job, row, 'plan', self.cfg)
+            if fire and fire['status'] == 'intent' and not fire['run_id'] and not row.get('run'):
+                self.finish(n, 'lost', 'the send was cut off before a run id was kept')
+            elif fire and fire['run_id'] and row.get('run') in (None, '', fire['run_id']):
+                state = 'planning' if self.staged() else 'running'
+                self.store.set_many(job, (('run', fire['run_id']), ('state', state)))
             return
-        agent, run = row["agent"], row["run"]
-        got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
-        status = got.get("status")
-        if status == "running":
-            limit = self.cfg.get("clocks", {}).get("run_limit_s", RUN_LIMIT)
-            if self.now() - epoch(row["started"]) <= limit:
-                return
-            cancelled = self.account("cancel_run", {"agentId": agent, "runId": run}) or {}
-            if cancelled.get("wasRunning") is False:
-                got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
-                status = got.get("status")
-                if status == "running":
-                    return
-            else:
-                why = "the %s run passed its limit of %s s" % ("plan" if state not in FAIL_OPEN else state[:-3], limit)
-                self.close("plan:%d" % n, row, "error", got, why)
+        limit = self.cfg.get('clocks', {}).get('run_limit_s', RUN_LIMIT)
+        fid, got = stops.terminal(self.account, self.store, 'plan:%d' % n, row, self.fire_stage(row), self.cfg,
+                                  lambda: self.now() - epoch(row['started']) > limit)
+        if got is None:
+            return
+        if got['status'] != 'done':
+            why = "the %s run ended %s" % ("plan" if state not in FAIL_OPEN else state[:-3], got['status'])
+            if self.close(fid, row, 'error', got, why):
                 self.lost(n, row, got, why)
-                return
-        if status != "done":
-            why = "the %s run ended %s" % ("plan" if state not in FAIL_OPEN else state[:-3], status)
-            self.close("plan:%d" % n, row, "error", got, why)
-            self.lost(n, row, got, why)
             return
-        self.close("plan:%d" % n, row, "done", got)
+        if not self.close(fid, row, 'done', got):
+            return
         if state == "reviewing":
             self.reviewed(n, row, got.get("output"))
             return
@@ -661,11 +660,11 @@ class Station:
 
     def owner_stop(self, log):
         for n, row in self.records().items():
-            if row.get("state") in ENDED or (row.get("state") in LIVE and row.get("run") and not stops.cancel(self.account, self.store, "plan:%d" % n, row, log)):
+            if row.get("state") in ENDED or (row.get("state") in LIVE and not stops.cancel(self.account, self.store, "plan:%d" % n, row, log, self.fire_stage(row), self.cfg)):
                 continue
             self.store.set_many("plan:%d" % n, (("why", stops.WHY), ("state", stops.CANCELLED)))
         for n, row in self.live_rechecks().items():
-            if row.get("run") and stops.cancel(self.account, self.store, str(n), row, log):
+            if row.get("run") and stops.cancel(self.account, self.store, str(n), row, log, "recheck", self.cfg):
                 self.recheck_result("recheck:%d" % n, stops.CANCELLED, stops.WHY)
 
     def opened_children(self, n):
@@ -755,28 +754,24 @@ class Station:
 
     def poll_recheck(self, n, row):
         job = "recheck:%d" % n
-        if row.get("state") == "sending":
-            rid = self.try_adopt(n, row["agent"], row["started"])
-            if not rid:
-                self.recheck_result(job, "fresh", "the recheck send was cut off: the job builds on what it has")
+        if row.get('state') == 'sending':
+            fire = stops.interrupted(self.store, str(n), row, 'recheck', self.cfg)
+            if not fire or not fire['run_id'] or row.get('run') not in (None, '', fire['run_id']):
                 return
-            self.store.fired(row["fire"], rid)
-            self.store.set_many(job, (("run", rid), ("state", "running")))
-            row = dict(row, run=rid)
-        got = self.account("get_run", {"agentId": row["agent"], "runId": row["run"]}) or {}
-        status = got.get("status")
-        if status == "running":
-            limit = self.cfg.get("clocks", {}).get("run_limit_s", RUN_LIMIT)
-            if self.now() - epoch(row["started"]) > limit:
-                self.account("cancel_run", {"agentId": row["agent"], "runId": row["run"]})
-                self.close(str(n), row, "error", got, "the recheck run passed its limit of %s s" % limit)
-                self.recheck_result(job, "fresh", "the recheck passed its time limit: the job builds on what it has")
+            row = dict(row, run=fire['run_id'], state='running')
+            self.store.set_many(job, (('run', row['run']), ('state', 'running')))
+        limit = self.cfg.get('clocks', {}).get('run_limit_s', RUN_LIMIT)
+        fid, got = stops.terminal(self.account, self.store, str(n), row, 'recheck', self.cfg,
+                                  lambda: self.now() - epoch(row['started']) > limit)
+        if got is None:
             return
-        if status != "done":
-            self.close(str(n), row, "error", got, "the recheck run ended %s" % status)
-            self.recheck_result(job, "fresh", "the recheck run ended %s: the job builds on what it has" % status)
+        status = got['status']
+        if status != 'done':
+            if self.close(fid, row, 'error', got, 'the recheck run ended %s' % status):
+                self.recheck_result(job, 'fresh', 'the recheck run ended %s: the job builds on what it has' % status)
             return
-        self.close(str(n), row, "done", got)
+        if not self.close(fid, row, 'done', got):
+            return
         found = RECHECKED.findall(got.get("output") or "")
         if not found:
             self.recheck_result(job, "fresh", "the recheck gave no FRESH:, CORRECTED: or BLOCKED: line: the job builds on what it has")
@@ -1136,13 +1131,13 @@ class Station:
         except Exception:
             pass
 
-    def close(self, job, row, status, got, why=None):
+    def close(self, fid, row, status, got, why=None):
         run = row["run"]
         counts = tokens(got)
         if counts is None:
             log(run, "token counts unknown: left at 0")
             counts = {}
-        self.store.close_fire(self.store.station_fire(job, row), run, status, error=None if why is None else why[:200], **counts)
+        return self.store.close_fire(fid, run, status, error=None if why is None else why[:200], **counts)
 
     def finish(self, n, state, why):
         job = "plan:%d" % n

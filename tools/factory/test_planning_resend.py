@@ -170,6 +170,8 @@ class Resend(Cut):
 
         self.station = type(self.station)(self.cfg, self.store, account, self.station.gh, lambda: 1000.0 + 2701)
         self.station.once(2)
+        self.assertEqual(self.store.get_all('plan:5')['state'], 'cutting')
+        self.station.once(3)  # the next exact terminal read, not the ambiguous cancel reply
         rec = self.store.get_all("plan:5")
         self.assertEqual((rec["state"], rec["why"]), ("blocked", "nothing to cut"))
         self.assertNotIn("resent", rec)

@@ -7,6 +7,7 @@ T0 = 1_800_000_000.0
 
 class FakeEngine:
     def __init__(self):
+        self.now = T0
         self.runs, self.fires, self.cancelled, self.n = {}, [], [], 0
 
     def list_triggers(self, agent):
@@ -19,7 +20,8 @@ class FakeEngine:
         self.n += 1
         rid = "run%d" % self.n
         self.fires.append((slug, payload))
-        self.runs[rid] = {"id": rid, "status": "running", "startedAt": R.iso(self.now), "triggerSlug": slug}
+        self.runs[rid] = {"id": rid, "status": "running", "startedAt": R.iso(self.now), "triggerSlug": slug,
+                          "agentId": agent, "sessionId": "s-" + rid, "triggerSource": "trigger"}
         return rid, "s"
 
     def get_run(self, agent, rid):
@@ -27,6 +29,12 @@ class FakeEngine:
 
     def run_steps(self, agent, rid):
         return []
+
+    def session_messages(self, agent, session):
+        import json
+        slug, payload = self.fires[int(session.removeprefix('s-run')) - 1]
+        text = 'brief\n<trigger_payload trigger="%s" method="POST">\n%s\n</trigger_payload>' % (slug, json.dumps(payload))
+        return [dict(sessionId=session, role='user', contentJson=json.dumps([dict(type='text', text=text)]))]
 
     def list_runs(self, agent, **k):
         return list(self.runs.values())
@@ -147,7 +155,9 @@ class TestRunner(unittest.TestCase):
         self.tick()
         self.assertEqual(os.listdir(inbox), [])
         self.assertEqual(len(self.eng.fires), 1)
-        self.assertEqual(self.eng.fires[0][1], {"job": "61", "stage": "challenge", "chunk": "C1"})
+        payload = dict(self.eng.fires[0][1])
+        self.assertRegex(payload.pop('factoryReceipt'), r'^[0-9a-f]{32}$')
+        self.assertEqual(payload, {"job": "61", "stage": "challenge", "chunk": "C1"})
         self.assertEqual(self.fires()[0]["chunk"], "C1")
         self.assertEqual(self.runner.st.queued(), [])
 

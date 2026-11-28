@@ -480,7 +480,7 @@ class Station(Resolving):
         self.assertEqual(len(self.house()), 2)
         self.assertNotIn("ended without a final line", self.house()[1])
 
-    def test_a_get_run_that_keeps_failing_is_given_up_after_the_run_limit(self):
+    def test_an_acknowledged_run_is_not_replayed_after_a_failed_read(self):
         self.cfg["clocks"] = {"run_limit_s": 100}
         orig = self.w.account
 
@@ -493,7 +493,8 @@ class Station(Resolving):
         self.assertEqual(len(self.house()), 1)
         self.w.clock += 101
         self.tick()
-        self.assertEqual(len(self.house()), 2)
+        self.assertEqual(len(self.house()), 1)
+        self.assertEqual(self.rec()["state"], "resolving")
 
     def test_switching_resolve_off_frees_house_and_lets_a_resolving_problem_close(self):
         self.tick()

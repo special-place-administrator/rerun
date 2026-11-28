@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS changes(
 """
 JOB_STATES = states.NAMES
 FIRE_COLUMNS = (("cache_read", "INTEGER"), ("cache_write", "INTEGER"), ("seconds", "INTEGER"),
-                ("steps", "INTEGER"), ("steps_at", "TEXT"), ("model", "TEXT"), ("thinking", "TEXT"), ("agent_id", "TEXT"))
+                ("steps", "INTEGER"), ("steps_at", "TEXT"), ("model", "TEXT"), ("thinking", "TEXT"), ("agent_id", "TEXT"),
+                ("dispatch_key", "TEXT"))
 FAILURE_COLUMNS = (("runs", "INTEGER"), ("cost", "REAL"))
 OPEN = ("intent", "running")
 CHANGE_COLUMNS = {"live_at", "after", "verdict", "revert", "told"}
@@ -136,20 +137,26 @@ class Store:
     def close_fire(self, fire_id, run_id, status, at=None, tokens_in=0, tokens_out=0, error=None,
                    cache_read=None, cache_write=None, *, replan_agent=None):
         at = at or now()
-        self.db.execute("UPDATE fires SET status=?, ended_at=?, tokens_in=?, tokens_out=?, error=?, cache_read=?, "
+        return self.db.execute("UPDATE fires SET status=?, ended_at=?, tokens_in=?, tokens_out=?, error=?, cache_read=?, "
                         "cache_write=?, seconds=MAX(0, CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', intent_at) AS INTEGER)) "
                         "WHERE id=? AND run_id=? AND (stage<>'replan' OR (agent_id=? AND status='running' AND chunk='' "
                         "AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=fires.run_id AND other.id<>fires.id)))",
-                        (status, at, tokens_in, tokens_out, error, cache_read, cache_write, at, fire_id, run_id, replan_agent))
+                        (status, at, tokens_in, tokens_out, error, cache_read, cache_write, at, fire_id, run_id, replan_agent)).rowcount == 1
 
-    def station_fire(self, job, row):
-        fid, run, agent = row.get('fire'), row.get('run'), row.get('agent')
-        fire = self.db.execute("SELECT f.id FROM fires f WHERE f.job=? AND f.run_id=? AND f.status='running' "
-                               "AND f.stage<>'replan' AND f.chunk='' AND (f.agent_id IS NULL OR f.agent_id=?) "
-                               "AND (f.id=? OR (? IS NULL AND COALESCE(f.agent_id, f.coworker)=? AND NOT EXISTS "
-                               "(SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id)))",
-                               (job, run, agent, fid, fid, agent)).fetchone()
-        return fire[0] if fire else None
+    def station_fire(self, job, row, stage):
+        fid, run = row.get('fire'), row.get('run')
+        if fid is not None and not ((type(fid) is int and fid > 0) or
+                                    (isinstance(fid, str) and fid.isascii() and fid.isdecimal() and not fid.startswith('0'))):
+            return None
+        if not stage or stage == 'replan' or not isinstance(run, str) or not run or run != run.strip():
+            return None
+        return self.db.execute("""
+            SELECT f.* FROM fires f
+            WHERE f.job=? AND f.run_id=? AND f.stage=? AND f.chunk='' AND f.slug='' AND f.status='running'
+              AND (? IS NULL OR f.id=?)
+              AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id
+                              AND (? IS NULL OR other.agent_id IS NULL OR other.agent_id=?))
+            """, (job, run, stage, fid, fid, fid, row.get('agent'))).fetchone()
 
     def stage_cost(self, run_id):
         r = self.db.execute("SELECT job,chunk,stage,status,tokens_in,tokens_out,cache_read,cache_write,seconds "
@@ -239,9 +246,9 @@ class Store:
     def known_run_ids(self):
         return {r[0] for r in self.db.execute("SELECT run_id FROM fires WHERE run_id IS NOT NULL")}
 
-    def dequeue_to_intent(self, queue_id, job, chunk, stage, coworker="", slug="", lease_paths=None, lease_expires=None):
+    def dequeue_to_intent(self, queue_id, job, chunk, stage, coworker="", slug="", lease_paths=None, lease_expires=None, *, agent_id=None):
         with self._tx():
-            fid = self.intent(job, chunk, stage, coworker, slug)
+            fid = self.intent(job, chunk, stage, coworker, slug, agent_id=agent_id)
             self.dequeue(queue_id)
             if lease_paths is not None:
                 self.grant_lease(job, chunk, lease_paths, lease_expires, attempt=self.attempts(job, chunk))
@@ -333,15 +340,10 @@ class Store:
                         (job, at, old[0] if old else None, state, reason, data.get("round"), run_id))
 
     def put_job(self, job, state, data, reason=None, run_id=None, at=None, reset_retries=False):
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
+        with self._tx():
             self._write_job(job, state, data, reason, run_id, at)
             if reset_retries:
                 self.db.execute("DELETE FROM kv WHERE job=? AND k LIKE 'retry:%'", (job,))
-            self.db.execute("COMMIT")
-        except BaseException:
-            self.db.execute("ROLLBACK")
-            raise
 
     @staticmethod
     def _job(r):
@@ -409,9 +411,9 @@ class Store:
     def changes(self):
         return [dict(r) for r in self.db.execute("SELECT * FROM changes ORDER BY id")]
 
-    def steps_seen(self, fire_id, steps, at=None):
-        self.db.execute("UPDATE fires SET steps=?, steps_at=? WHERE id=? AND steps IS NOT ?",
-                        (steps, at or now(), fire_id, steps))
+    def steps_seen(self, fire_id, steps, at=None, *, run_id=None):
+        self.db.execute("UPDATE fires SET steps=?, steps_at=? WHERE id=? AND run_id IS ? AND stage<>'replan' AND status IN ('intent','running') AND steps IS NOT ?",
+                        (steps, at or now(), fire_id, run_id, steps))
         r = self.db.execute("SELECT steps_at FROM fires WHERE id=?", (fire_id,)).fetchone()
         return r[0] if r else None
 

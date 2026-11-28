@@ -40,14 +40,14 @@ class ResolverFires(Resolving):
         rows = self.past_the_limit(wrap=get_run_fails_after_cancel, tokens=True)
         self.assertEqual(rows[0][:5], ("cancelled", "run1", 700, 80, 500))
 
-    def test_run_whose_get_run_keeps_failing_closes_lost(self):
+    def test_run_whose_get_run_keeps_failing_stays_reserved(self):
         def get_run_fails(orig, tool, args, **kw):
             if tool == "get_run" and args["agentId"] == "h1":
                 raise D.Error("account get_run failed: HTTP 404")
             return orig(tool, args, **kw)
         rows = self.past_the_limit(wrap=get_run_fails)
-        self.assertEqual(rows[0][0], "lost")
-        self.assertIn("get_run failed past the run limit", rows[0][5])
+        self.assertEqual(rows, [("running", "run1", 0, 0, None, None)])
+        self.assertEqual(len(self.w.sends), 1)
 
     def test_resolve_send_writes_a_running_fire(self):
         self.tick(2)

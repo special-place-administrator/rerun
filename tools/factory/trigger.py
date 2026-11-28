@@ -119,6 +119,24 @@ def read_run(eng, agent, run_id):
     return map_run(eng.get_run(agent, run_id))
 
 
+def fire_payload(messages, session):
+    first = messages[0] if messages else None
+    if not isinstance(first, dict) or first.get('role') != 'user' or first.get('sessionId') != session:
+        return None
+    try:
+        parts = json.loads(first['contentJson'])
+        text = parts[0]['text'] if isinstance(parts, list) and parts[0]['type'] == 'text' else parts
+        if not isinstance(text, str):
+            return None
+        header, separator, body = text.rpartition('\n<trigger_payload ')
+        if not header or not separator or not body.endswith('\n</trigger_payload>'):
+            return None
+        payload = json.loads(body.partition('>')[2].removesuffix('\n</trigger_payload>'))
+        return payload if isinstance(payload, dict) else None
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
 def input_tokens(row):
     if row.get("input_tokens") is not None:
         return row["input_tokens"]

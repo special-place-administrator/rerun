@@ -72,7 +72,7 @@ def terminal(account, agent, rid):
         row = account("get_run", {"agentId": agent, "runId": rid})
     except Exception:
         return None, "read_unavailable"
-    if not isinstance(row, dict) or row.get("runId") != rid:
+    if not isinstance(row, dict) or row.get("runId") != rid or row.get("agentId", agent) != agent:
         return None, "identity_unverified"
     if row.get("status") not in TERMINAL:
         return None, "terminal_unverified"

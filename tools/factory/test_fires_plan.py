@@ -36,6 +36,7 @@ class PlanRuns(Base):
         fid = self.d.store.intent("plan:5", "", "plan", coworker="Boss", at="2026-11-13T18:00:00Z")
         self.d.store.set("plan:5", "state", "sending")
         self.d.store.set("plan:5", "fire", fid)
+        self.d.store.set("plan:5", "run", "")
         self.tick()
         self.assertEqual(self.w.rows("SELECT status, error FROM fires WHERE id=?", fid),
                          [("lost", "the send was cut off before a run id was kept")])

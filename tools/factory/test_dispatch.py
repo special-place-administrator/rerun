@@ -885,7 +885,7 @@ class Restart(Base):
         self.assertNotIn("KeyError", self.out.getvalue())
         self.assertEqual(len(self.w.sends), 0)
 
-    def test_imported_run_older_than_ten_minutes_is_not_cancelled_at_the_first_beat(self):
+    def test_imported_run_without_an_owned_fire_remains_held_after_watchdog_limit(self):
         self.import_state({"state": "building", "run": "r-old"})
         self.w.clock = T0
         self.w.runs["r-old"] = run_shape("r-old", 40, T0 - 1200)
@@ -893,7 +893,9 @@ class Restart(Base):
         self.assertEqual(self.w.cancels, [])
         self.w.clock = T0 + 601
         self.tick()
-        self.assertEqual(self.w.cancels, [("b1", "r-old")])
+        self.assertEqual(self.w.cancels, [])
+        self.assertEqual(self.state(), "building")
+        self.assertEqual(self.w.sends, [])
 
     def test_fresh_dispatcher_every_pass_sends_each_step_once(self):
         self.tick(2, fresh=True)

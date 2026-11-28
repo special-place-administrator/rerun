@@ -30,6 +30,12 @@ class Rig:
         for k, v in (("state", state), ("agent", "p1"), ("copy", 1), ("run", "run1"), ("started", STARTED),
                      ("title", "T"), ("why", "")):
             self.store.set("plan:12", k, v)
+        fire = self.store.intent('plan:12', '', 'repair' if state == 'repairing' else 'plan', coworker='p1', at=STARTED)
+        self.store.set('plan:12', 'fire', fire)
+        if state == 'sending':
+            self.store.set('plan:12', 'run', '')
+        else:
+            self.store.fired(fire, 'run1')
         self.station = planning.Station(self.cfg, self.store, self.account, self.gh, lambda: now)
 
     def gh(self, args):
@@ -46,7 +52,9 @@ class Rig:
     def account(self, tool, args):
         self.acalls.append(tool)
         if tool == "get_run":
-            return self.status
+            return dict(runId='run1', **self.status)
+        if tool == 'cancel_run':
+            return dict(runId='run1', status='cancelled')
         return {}
 
     def edits(self):

@@ -87,6 +87,12 @@ class Engine:
             raise EngineError("engine answered without a steps list")
         return steps
 
+    def session_messages(self, agent_id, session_id):
+        rows = self._call('GET', '/agents/%s/sessions/%s/messages' % (_q(agent_id), _q(session_id))).get('messages')
+        if not isinstance(rows, list):
+            raise EngineError('engine answered without a message list')
+        return rows
+
     def cancel(self, agent_id, run_id):
         return self._call("POST", self._run_path(agent_id, run_id) + "/cancel").get("ok") is True
 

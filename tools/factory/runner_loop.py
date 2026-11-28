@@ -175,31 +175,38 @@ class Runner:
         self.start_queued()
         self.start_ready()
 
-    def _agent(self, f):
-        e = self.by_slug.get(f["slug"])
-        return e["agent"] if e else None
-
     def resolve_pending(self):
-        for f in self.st.pending():
-            if not f['slug']:
+        groups = {}
+        for fire in self.st.pending():
+            if fire['dispatch_key'] and fire['agent_id'] and fire['slug']:
+                groups.setdefault(fire['dispatch_key'], []).append(fire)
+        for key, members in groups.items():
+            first = members[0]
+            if any((f['agent_id'], f['slug'], f['job'], f['stage']) !=
+                   (first['agent_id'], first['slug'], first['job'], first['stage']) for f in members):
                 continue
-            agent = self._agent(f)
-            if not agent:
-                self.st.abandon(f["id"], "no trigger entry for slug")
-                continue
+            agent, slug = first['agent_id'], first['slug']
             try:
-                rows = [T.map_run(r) for r in self.eng.list_runs(agent)]
-            except E.EngineError as e:
-                log("cannot list runs of %s: %s" % (agent, e))
+                rows = (T.map_run(raw) for raw in self.eng.list_runs(agent))
+                matches = set()
+                for row in rows:
+                    if (not row or not row['id'] or not row['session_id'] or row['agent_id'] != agent
+                            or row['trigger_source'] != 'trigger' or row['trigger_slug'] != slug):
+                        continue
+                    payload = T.fire_payload(self.eng.session_messages(agent, row['session_id']), row['session_id'])
+                    if not payload or payload.get('factoryReceipt') != key:
+                        continue
+                    if ((payload.get('job'), payload.get('stage')) == (first['job'], first['stage'])
+                            and payload.get('chunks', [payload.get('chunk', '')]) == [f['chunk'] for f in members]):
+                        matches.add(row['id'])
+            except (E.EngineError, T.TriggerError) as e:
+                log('cannot confirm trigger receipt: %s' % e)
                 continue
-            taken = self.st.known_run_ids()
-            rows = [r for r in rows if r and r["id"] not in taken]
-            what, val = L.resolve_pending(f["intent_at"], f["slug"], rows, self.clock(), self.cfg.get("poll_s", POLL_S))
-            if what == "RUN":
-                self.st.fired(f["id"], val)
-            elif what == "FAILED":
-                self.st.abandon(f["id"], val)
-                log("fire %d abandoned: %s" % (f["id"], val))
+            if len(matches) == 1:
+                rid = matches.pop()
+                with self.st._tx():
+                    for fire in members:
+                        self.st.fired(fire['id'], rid)
 
     def _steps(self, agent, f, row):
         tokens = (row.get("input_tokens") or 0) + (row.get("output_tokens") or 0)
@@ -214,17 +221,47 @@ class Runner:
             ok = False
         return {"last_step_at": last, "tokens": tokens} if ok else {"tokens": tokens}
 
-    def check(self, f):
+    def run_row(self, f):
+        agent = f['agent_id']
+        if not agent or not f['run_id']:
+            return None
+        row = T.read_run(self.eng, agent, f['run_id'])
+        if (not row or row['id'] != f['run_id'] or row['agent_id'] != agent
+                or row['trigger_slug'] not in (None, f['slug']) or row['trigger_source'] not in (None, 'trigger')
+                or row['status'] not in ('running', 'done', 'error', 'cancelled')):
+            return None
+        collision = self.st.db.execute("SELECT 1 FROM fires WHERE run_id=? AND agent_id=? AND id<>? "
+                                       "AND (dispatch_key IS NULL OR dispatch_key IS NOT ?) LIMIT 1",
+                                       (f['run_id'], agent, f['id'], f['dispatch_key'])).fetchone()
+        if collision:
+            if not f['dispatch_key'] or not row['session_id']:
+                return None
+            payload = T.fire_payload(self.eng.session_messages(agent, row['session_id']), row['session_id'])
+            if not payload or payload.get('factoryReceipt') != f['dispatch_key']:
+                return None
+        return row
+
+    def check(self, f, expired=False):
         if not f['slug']:
             return
-        agent = self._agent(f)
-        if not agent:
-            self.st.close_fire(f["id"], f["run_id"], "failed", error="no trigger entry for slug")
+        agent = f['agent_id']
+        row = self.run_row(f)
+        if row is None:
             return
-        row = T.read_run(self.eng, agent, f["run_id"])
         steps = self._steps(agent, f, row) if row and row.get("status") == "running" else None
         what, why = L.run_outcome(row, self.clock(), steps, L.stage_cfg(self.cfg, self.by_slug.get(f["slug"])))
-        tin, tout = (row or {}).get("input_tokens") or 0, (row or {}).get("output_tokens") or 0
+        if expired and row['status'] == 'running':
+            what, why = 'CANCEL', 'lease expired'
+        if what == 'CANCEL':
+            if not self.eng.cancel(agent, f['run_id']):
+                return
+            row = self.run_row(f)
+            if row is None or row['status'] == 'running':
+                return
+            what = 'CANCELLED' if row['status'] == 'cancelled' else L.run_outcome(row, self.clock())[0]
+        elif row['status'] == 'cancelled':
+            what = 'CANCELLED'
+        tin, tout = row.get('input_tokens') or 0, row.get('output_tokens') or 0
         rid = f["run_id"]
         if what == "RUNNING":
             return
@@ -243,8 +280,7 @@ class Runner:
             if f["stage"] == "review" and self.issues and isinstance(ev[1], str):
                 self.follow_up(f["job"], ev[1])
             self.st.close_fire(f["id"], rid, "done", iso(self.clock()), tin, tout)
-        elif what == "CANCEL":
-            self.eng.cancel(agent, rid)
+        elif what == 'CANCELLED':
             self.st.close_fire(f["id"], rid, "cancelled", iso(self.clock()), tin, tout, why)
             log(why)
         elif what in ("REFIRE_ONCE", "RESTARTED"):
@@ -405,7 +441,9 @@ class Runner:
                 log("job %s is over its token total, stage %s dropped" % (job, stage))
                 self.st.dequeue(q["id"])
                 continue
-            if L.packet_oversize(json.dumps(q["payload"]), self.cfg):
+            key = uuid.uuid4().hex
+            payload = dict(q['payload'], factoryReceipt=key)
+            if L.packet_oversize(json.dumps(payload), self.cfg):
                 log("job %s stage %s: packet over the cap, refused" % (job, stage))
                 self.st.dequeue(q["id"])
                 continue
@@ -414,10 +452,12 @@ class Runner:
                 log("no token for %s, skipped" % ent["slug"])
                 continue
             self.st.set(job, "payload:" + stage, json.dumps(q["payload"]))
-            fid = self.st.dequeue_to_intent(q["id"], job, q["chunk"], stage, ent.get("coworker", ""), ent["slug"])
+            with self.st._tx():
+                fid = self.st.dequeue_to_intent(q['id'], job, q['chunk'], stage, ent.get('coworker', ''), ent['slug'], agent_id=ent['agent'])
+                self.st.db.execute('UPDATE fires SET dispatch_key=? WHERE id=?', (key, fid))
             busy.add(job)
             try:
-                run_id, _ = T.fire(self.eng, ent["agent"], ent["slug"], token, q["payload"])
+                run_id, _ = T.fire(self.eng, ent["agent"], ent["slug"], token, payload)
             except T.TriggerError as e:
                 log("fire of %s failed (kept as intent, resolved next tick): %s" % (ent["slug"], e))
                 continue
@@ -437,20 +477,18 @@ class Runner:
     def sweep_leases(self):
         at = iso(self.clock())
         for l in self.st.open_leases():
-            mine = lambda f: f["chunk"] == l["chunk"]
-            if l["expires_at"] >= at or any(mine(f) for f in self.st.pending(l["job"])):
+            def mine(f):
+                return f['chunk'] == l['chunk'] and f['refire'] == l['attempt'] and f['stage'] == 'build'
+
+            if l['expires_at'] >= at or any(mine(f) for f in self.st.pending(l['job'])):
                 continue
             try:
-                for f in filter(mine, self.st.running(l["job"])):
-                    row = T.read_run(self.eng, self._agent(f), f["run_id"])
-                    if row and row.get("status") == "done":
-                        self.st.close_fire(f["id"], f["run_id"], "done", at)
-                        continue
-                    if row and row.get("status") == "running":
-                        self.eng.cancel(self._agent(f), f["run_id"])
-                    self.st.close_fire(f["id"], f["run_id"], "cancelled", at, error="lease expired")
+                for fire in filter(mine, self.st.running(l['job'])):
+                    self.check(fire, expired=True)
             except (E.EngineError, T.TriggerError) as e:
-                log("lease %s kept open, cancel failed: %s" % (l["id"], e))
+                log('lease %s kept open: %s' % (l['id'], e))
+                continue
+            if any(mine(f) for f in self.st.running(l['job'])):
                 continue
             self.st.close_lease(l["id"], "expired", at=at)
 
@@ -471,18 +509,20 @@ class Runner:
     def fire_batch(self, batch):
         ent = self.by_stage.get("build")
         token = ent and self.tokens.get("%s/%s" % (ent["agent"], ent["slug"]))
-        if not token or not batch:
+        if not ent or not token or not batch:
             return None
         job, ids = batch[0]["job"], [c["chunk"] for c in batch]
         exp = iso(self.clock() + 2 * self.cfg.get("run_limit_s", 600))
-        payload = {"job": job, "stage": "build", "chunks": ids}
+        key = uuid.uuid4().hex
+        payload = {"job": job, "stage": "build", "chunks": ids, "factoryReceipt": key}
         with self.st._tx():
             fid = self.st.dequeue_to_intent(self.st.enqueue(job, "build", ids[0], payload), job, ids[0], "build",
-                                            ent.get("coworker", ""), ent["slug"], batch[0]["paths"], exp)
+                                            ent.get("coworker", ""), ent["slug"], batch[0]["paths"], exp, agent_id=ent["agent"])
             fids = [fid]
             for c in batch[1:]:
                 self.st.grant_lease(job, c["chunk"], c["paths"], exp, attempt=self.st.attempts(job, c["chunk"]))
-                fids.append(self.st.intent(job, c["chunk"], "build", ent.get("coworker", ""), ent["slug"]))
+                fids.append(self.st.intent(job, c["chunk"], "build", ent.get("coworker", ""), ent["slug"], agent_id=ent["agent"]))
+            self.st.db.executemany('UPDATE fires SET dispatch_key=? WHERE id=?', [(key, fid) for fid in fids])
             for c in ids:
                 self.st.set_ready_state(job, c, "running")
         try:

@@ -36,6 +36,18 @@ class ClassifyModel(Base):
         self.assertEqual(self.fires(), [("classify:300", "classify", "Issue Triage", "done")])
         self.assertEqual(len(self.w.sends), 1)
 
+    def test_retiring_classifier_does_not_retire_its_receipt(self):
+        self.seed(300)
+        self.tick()
+        del self.cfg['classify']
+        self.tick(fresh=True)
+        self.assertEqual(self.d.drain_left(), 1)
+        self.w.finish('triage', 'CLASS: ui feature P3 a label')
+        self.tick()
+        self.assertEqual(self.d.drain_left(), 0)
+        self.assertEqual(self.fires()[0][-1], 'done')
+        self.assertEqual(len(self.w.sends), 1)
+
     def test_at_most_five_runs_a_beat(self):
         self.cfg["classify"]["model_runs"] = 5
         for n in range(300, 307):

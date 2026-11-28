@@ -185,28 +185,29 @@ class Pass:
                  "Classified %s (%s, %s) by model: %s." % (got["priority"], got["area"], got["kind"], got["reason"])])
 
     def poll(self, repo, rules, listed, cap, calls):
-        settings = self.cfg.get("classify", {})
-        agent = settings.get("agent")
         open_now = {i["number"]: i for i in listed}
-        for row in self.store.running():
-            if row["stage"] != "classify" or not row.get("run_id"):
-                continue
+        for row in self.outstanding():
             job, run = row["job"], row["run_id"]
-            got = self.account("get_run", {"agentId": row["agent_id"] or agent, "runId": run}) or {}
-            status = got.get("status")
-            if status == "running":
+            held = self.receipt(row)
+            fid, got = stops.terminal(self.account, self.store, job, held, 'classify', self.cfg)
+            if got is None:
                 continue
+            status = got['status']
             n = int(job.split(":", 1)[1])
             placed = answer(got.get("output"), rules) if status == "done" else None
             live = open_now.get(n)
-            apply = placed is not None and live is not None and not skipped(live, rules)
+            current = self.current(row)
+            apply = current and placed is not None and live is not None and not skipped(live, rules)
             if apply and calls + 2 > cap:
                 continue
-            tokens_in, tokens_out = got.get("tokensIn"), got.get("tokensOut")
-            self.store.close_fire(row["id"], run, "done" if status == "done" else "failed",
-                                 tokens_in=tokens_in if isinstance(tokens_in, int) else 0,
-                                 tokens_out=tokens_out if isinstance(tokens_out, int) else 0)
-            self.store.set(job, "run", "")
+            costs = stops.counts(got)
+            for field, key in (('tokens_in', 'tokensIn'), ('tokens_out', 'tokensOut')):
+                if type(got.get(key)) is int and got[key] >= 0:
+                    costs.setdefault(field, got[key])
+            if not self.store.close_fire(fid, run, 'done' if status == 'done' else 'failed', **costs):
+                continue
+            if current:
+                self.store.set(job, 'run', '')
             if apply:
                 self.label_model(repo, rules, n, placed)
                 calls += 2
@@ -216,18 +217,24 @@ class Pass:
                 self.store.set(job, "how", "model")
         return calls
 
+    def outstanding(self):
+        return [row for row in self.store.running() if row['stage'] == 'classify' and not row['slug']]
+
+    def receipt(self, row):
+        return dict(agent=row['agent_id'], run=row['run_id'], fire=row['id'])
+
+    def current(self, row):
+        state = self.store.get_all(row['job'])
+        return state.get('run') == row['run_id'] and state.get('fire') == str(row['id'])
+
     def running(self):
-        agent = self.cfg.get("classify", {}).get("agent")
-        return [(agent, None) for row in self.store.running() if row["stage"] == "classify"] if agent else []
+        return [(row['agent_id'], None) for row in self.outstanding()]
 
     def owner_stop(self, log):
-        agent = self.cfg.get("classify", {}).get("agent")
-        if not (self.account and agent):
-            return
-        for row in self.store.running():
-            held = dict(agent=row["agent_id"] or agent, run=row["run_id"], fire=row["id"])
-            if row["stage"] == "classify" and held["run"] and stops.cancel(self.account, self.store, row["job"], held, log):
-                self.store.set(row["job"], "run", "")
+        if self.account:
+            for row in self.outstanding():
+                if stops.cancel(self.account, self.store, row['job'], self.receipt(row), log, 'classify', self.cfg) and self.current(row):
+                    self.store.set(row['job'], 'run', '')
 
     def send(self, issue, rules, settings):
         job = "classify:%s" % issue["number"]
@@ -252,9 +259,11 @@ class Pass:
                                                   "body": issue.get("body"), "labels": labels(issue)}))
         return True
 
-    def once(self):
+    def once(self, admit=True):
         settings = self.cfg.get("classify", {})
-        if not settings.get("on"):
+        if not admit or not settings.get("on"):
+            if self.account and self.outstanding():
+                self.poll(self.cfg['repo'], load(), [], 0, 0)
             return
         rules = load()
         repo = self.cfg["repo"]
@@ -270,15 +279,17 @@ class Pass:
         self.store.set("-", "issues_open", json.dumps(counts))
         groups = {i["title"]: i["number"] for i in listed}
         joined = set()
-        if modelled:
+        if self.account and self.outstanding():
             calls = self.poll(repo, rules, listed, cap, calls)
+        if modelled:
             left = pools.room(self.cfg, settings.get("agent_name") or "classify")
             room = 0 if self.cfg.get("held") or self.cfg.get("held_plan") else settings.get("model_runs", 1) - self.sent_since(start) if left is None else left
+        outstanding = {row["job"] for row in self.outstanding()}
         for issue in listed:
             if skipped(issue, rules) or kind(issue, rules) == "problem":
                 continue
             job = "classify:%s" % issue["number"]
-            if self.store.get_all(job).get("hash") == digest(issue):
+            if job in outstanding or self.store.get_all(job).get("hash") == digest(issue):
                 continue
             where = place(issue, rules)
             if where is None:

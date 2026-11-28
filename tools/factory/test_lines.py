@@ -476,7 +476,7 @@ class Controls(Pair):
     def test_a_hard_stop_ends_planner_and_station_work_cancelled_and_running_again_does_not_resume_it(self):
         self.d = self.new()
         line = self.d.lines["o/r"]
-        for job, stage, agent, run in (("plan:7", "review", "p1", "pr1"), ("accept:8", "accept", "r1", "ar1"), ("9", "resolve", "x1", "rr1")):
+        for job, stage, agent, run in (("plan:7", "plan review", "p1", "pr1"), ("accept:8", "accept", "r1", "ar1"), ("9", "resolve", "x1", "rr1")):
             line.store.fired(line.store.intent(job, "", stage, coworker=agent), run)
             self.w.runs[run] = {"status": "running"}
         line.store.set_many("plan:7", (("state", "reviewing"), ("agent", "p1"), ("copy", "1"), ("run", "pr1"), ("lens", "0"), ("started", "2026-11-23T00:00:00Z")))

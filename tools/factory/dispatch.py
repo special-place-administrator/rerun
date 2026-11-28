@@ -41,6 +41,7 @@ import renewal
 import resolver
 import sifter
 import slots
+import stops
 import tiers
 import weights
 import snapshot
@@ -968,6 +969,8 @@ class Dispatcher:
         for j in self.jobs():
             if j["state"] not in RUNNING or not j.get("run") or j.get("sending"):
                 continue
+            if self.job_fire(j) is None:
+                continue
             run = j["run"]
             try:
                 c = self.account("cancel_run", {"agentId": j["agent"], "runId": run}) or {}
@@ -976,7 +979,8 @@ class Dispatcher:
                 continue
             if not self.cancel_result(j, c):
                 continue
-            self.close_job_fire(j, c["status"], c, error="stopped by the owner")
+            if not self.close_job_fire(j, c["status"], c, error="stopped by the owner"):
+                continue
             log(j["issue"], "stopped by the owner: run %s cancelled (wasRunning %s)" % (run, c.get("wasRunning")))
             self.cancel_job(j)
         self.clear_queue()
@@ -1426,7 +1430,9 @@ class Dispatcher:
                     state, why = "returned", self.withdrawal_reason()
                 if state is None:
                     continue
-                if j["state"] in RUNNING and j.get("run") and not j.get("sending"):
+                if j["state"] in RUNNING and not j.get("sending"):
+                    if self.job_fire(j) is None:
+                        continue
                     try:
                         c = self.account("cancel_run", {"agentId": j["agent"], "runId": j["run"]})
                     except Error as e:
@@ -1434,7 +1440,8 @@ class Dispatcher:
                         continue
                     if not self.cancel_result(j, c):
                         continue
-                    self.close_job_fire(j, c["status"], c, error=why[:200])
+                    if not self.close_job_fire(j, c["status"], c, error=why[:200]):
+                        continue
                 j.update(relabelled=True, commented=True)
                 log(j["issue"], "stopped: %s" % why)
                 self.end(j, state, why)
@@ -1543,6 +1550,7 @@ class Dispatcher:
             self.store.keep_brief(j["brief_v"], state, message)
         if note:
             message = "%s\n\n%s" % (handover.line(note), message)
+        j["intent_stage"] = step
         j["intent_at"] = iso(self.now())
         coworker = self.names.get(agent, agent)
         j["intent_owner"] = [agent, coworker]
@@ -1603,7 +1611,7 @@ class Dispatcher:
 
     def ack_send(self, j, rid, why):
         replanning = j["state"] == "returned" and j.get("sending") == "replan"
-        j.update(run=rid, sending=None)
+        j.update(run=rid, intent_stage=j["sending"], sending=None)
         j.pop("handover", None)
         if replanning:
             return self.record_replan(j, j.get("replans", 0) + 1)
@@ -1631,8 +1639,10 @@ class Dispatcher:
     def finished_run(self, j):
         if j.get("run") is None and j.get("sending"):
             return self.recover_sending(j)
+        if self.job_fire(j) is None:
+            return None
         r = self.account("get_run", {"agentId": j["agent"], "runId": j["run"]})
-        if not isinstance(r, dict) or r.get("runId") != j["run"]:
+        if not stops.matched(r, j):
             return None
         if r.get("status") == "running":
             return self.clock_check(j, r)
@@ -1641,7 +1651,8 @@ class Dispatcher:
         j.setdefault("warm", {})[j["agent"]] = [j["copy"], self.now()]
         j["handover"] = None if r.get("status") == "done" else r.get("handoverPath")
         ended = r.get("finishedAt")
-        self.close_job_fire(j, r["status"], r, at=ended if isinstance(ended, str) and ended else None)
+        if not self.close_job_fire(j, r["status"], r, at=ended if isinstance(ended, str) and ended else None):
+            return None
         if r.get("status") == "done":
             self.strike(j, True)
             j["attempt"] = 1
@@ -1670,7 +1681,7 @@ class Dispatcher:
         return self.failed_attempt(j, why, "ended")
 
     def cancel_result(self, j, row):
-        if not isinstance(row, dict) or row.get('runId') != j['run'] or row.get('status') not in intent_drain.TERMINAL:
+        if not stops.matched(row, j) or row.get('status') not in intent_drain.TERMINAL or self.job_fire(j) is None:
             return False
         if self.finish_credential_failure(j, row):
             return False
@@ -1683,7 +1694,8 @@ class Dispatcher:
             return False
         why = "Provider authentication failed after run %s was accepted; not resent" % j["run"]
         ended = r.get("finishedAt")
-        self.close_job_fire(j, "error", r, at=ended if isinstance(ended, str) and ended else None, error=why)
+        if not self.close_job_fire(j, "error", r, at=ended if isinstance(ended, str) and ended else None, error=why):
+            return True
         j.pop("retry_attempt", None)
         self.end(j, "failed", why, credential_failure=True, not_before=None, handover=None)
         return True
@@ -1692,11 +1704,13 @@ class Dispatcher:
         run = j.get("run")
         if not j.get("retry_attempt") or not run:
             return True
+        if self.job_fire(j, running=False) is None:
+            return False
         try:
             r = self.account("get_run", {"agentId": j["agent"], "runId": run})
         except Error:
             return False
-        if not isinstance(r, dict) or r.get("runId") != run or r.get("status") not in ("error", "done", "cancelled"):
+        if not stops.matched(r, j) or r.get("status") not in intent_drain.TERMINAL:
             return False
         return not self.finish_credential_failure(j, r)
 
@@ -1721,6 +1735,8 @@ class Dispatcher:
         jobs = self.jobs()
         live = {j.get("run") for j in jobs if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
 
+        live.update(row.get('run') for row in self.station.live_rechecks().values())
+        live.update(row.get('run') for row in self.resolver.records(self).values() if row.get('state') == 'resolving')
         for j in jobs:
             if j.get("sending"):
                 live.update(r[0] for r in self.store.db.execute(
@@ -1729,10 +1745,12 @@ class Dispatcher:
             pinned = {j.get("fire_id") for j in intent_drain.jobs(self.store) if type(j.get("fire_id")) is int}
             live.update(r["run_id"] for r in self.store.running() if r["id"] in pinned)
         rows = self.store.db.execute("SELECT id, run_id, coworker, agent_id FROM fires WHERE status='running' AND run_id<>'' AND stage<>'replan' "
-                                     "AND (job GLOB '[0-9]*' OR job GLOB 'plan:*') AND intent_at < ? ORDER BY id",
+                                     "AND chunk='' AND slug='' AND (job GLOB '[0-9]*' OR job GLOB 'plan:*') AND intent_at < ? ORDER BY id",
                                      (iso(self.now() - STALE_RUN_S),)).fetchall()
-        skip = self.__dict__.setdefault("stale_skip", set())
-        for fid, run, who, owner in [r for r in rows if r['run_id'] not in live and r['id'] not in skip][:STALE_RUNS_A_BEAT]:
+        cursor = getattr(self, 'stale_cursor', 0)
+        candidates = sorted((r for r in rows if r['run_id'] not in live), key=lambda r: (r['id'] <= cursor, r['id']))
+        for fid, run, who, owner in candidates[:STALE_RUNS_A_BEAT]:
+            self.stale_cursor = fid
             agents = {owner} if owner else ids.get(who, set())
             if not agents:
                 self.store.db.execute("UPDATE fires SET status='lost', ended_at=?, error=? "
@@ -1740,11 +1758,9 @@ class Dispatcher:
                                       (iso(self.now()), "coworker %s is not in the pools: the run cannot be read" % who, fid, run))
                 continue
             if len(agents) != 1:
-                skip.add(fid)
                 continue
             r, _ = intent_drain.terminal(self.account, next(iter(agents)), run)
             if r is None:
-                skip.add(fid)
                 continue
             counts = planning.tokens(r) or {}
             ended = r.get("finishedAt")
@@ -1778,21 +1794,37 @@ class Dispatcher:
                 counts = {}
             self.store.close_fire(fire['id'], run, r['status'], replan_agent=agent, **counts)
 
+    def job_fire(self, j, *, running=True):
+        fid, run, agent, at = (j.get(k) for k in ('fire_id', 'run', 'agent', 'intent_at'))
+        stage = j.get('intent_stage', j.get('sending_step'))
+        if type(fid) is not int or not all(isinstance(s, str) and s and s == s.strip() for s in (run, agent, at, stage)):
+            return None
+        fire = self.store.db.execute("SELECT * FROM fires WHERE id=? AND job=? AND run_id=? AND chunk='' AND slug='' "
+                                     "AND intent_at=? AND stage<>'replan' AND NOT EXISTS (SELECT 1 FROM fires other "
+                                     "WHERE other.id<>fires.id AND other.run_id=fires.run_id "
+                                     "AND (other.agent_id IS NULL OR other.agent_id=?))",
+                                     (fid, str(j['issue']), run, at, agent)).fetchone()
+        if not fire or (running and fire['status'] != 'running'):
+            return None
+        if fire['stage'] != stage and not ('intent_stage' not in j and j.get('attempt') == 2 and fire['stage'] == stage + ' again'):
+            return None
+        if fire['agent_id'] is not None and fire['agent_id'] != agent:
+            return None
+        if ('intent_owner' in j or not fire['agent_id']) and not intent_drain.owns_fire(j, agent, fire['coworker'], self.cfg):
+            return None
+        return fire
+
     def close_job_fire(self, j, status, result=None, **details):
-        fid, run, agent = j.get('fire_id'), j.get('run'), j.get('agent')
-        fire = self.store.db.execute("SELECT * FROM fires WHERE id=? AND run_id=? AND job=? AND chunk='' AND stage<>'replan'",
-                                     (fid, run, str(j['issue']))).fetchone()
-        if not fire or not agent:
-            return
-        owner = fire['agent_id']
-        if not (owner == agent if owner else intent_drain.owns_fire(j, agent, fire['coworker'], self.cfg)):
-            return
+        fire = self.job_fire(j, running=False)
+        if not fire or (result is not None and not stops.matched(result, j)):
+            return False
+        fid, run = fire['id'], fire['run_id']
         counts = planning.tokens(result or {})
         if counts is None:
             if result is not None:
                 log(j['issue'], "token counts of run %s unknown: keeping previous counts" % run)
             counts = {key: fire[key] for key in ('tokens_in', 'tokens_out', 'cache_read')}
-        self.store.close_fire(fid, run, status, **details, **counts)
+        return self.store.close_fire(fid, run, status, **details, **counts)
 
     def limit_until(self, j, error, now):
         own = j.get("route_connection")
@@ -1832,7 +1864,7 @@ class Dispatcher:
         return None
 
     def clock_check(self, j, r):
-        if "steps" not in r or "startedAt" not in r:
+        if not stops.matched(r, j) or self.job_fire(j) is None or "steps" not in r or "startedAt" not in r:
             return None
         n, now = str(j["issue"]), self.now()
         try:
@@ -1840,12 +1872,9 @@ class Dispatcher:
         except ValueError:
             prev = None
         seen = clocks.seen_after(r, prev, iso(now, True))
-        if prev is None and not j.get("fire_id"):
-            seen = {"steps": seen["steps"], "at": iso(now, True)}
         if seen != prev:
             self.store.set(n, "seen", json.dumps(seen))
-            if j.get("fire_id"):
-                self.store.steps_seen(j["fire_id"], seen["steps"], seen["at"])
+            self.store.steps_seen(j["fire_id"], seen["steps"], seen["at"], run_id=j['run'])
         kind, why = clocks.outcome(r, seen, now, self.cfg.get("clocks"))
         if kind != "CANCEL":
             return None
@@ -1853,7 +1882,8 @@ class Dispatcher:
         if not self.cancel_result(j, c) or c["status"] != "cancelled":
             return None
         log(j["issue"], "%s; cancelled (wasRunning %s)" % (why, c.get("wasRunning")))
-        self.close_job_fire(j, "cancelled", c, error=why[:200])
+        if not self.close_job_fire(j, "cancelled", c, error=why[:200]):
+            return None
         self.strike(j, False)
         j["handover"] = r.get("handoverPath")
         return self.failed_attempt(j, why, "cancel")
@@ -1985,6 +2015,8 @@ class Dispatcher:
         row = self.store.get_all("recheck:%d" % j["issue"])
         since = (j.get("recheck") or {}).get("at") or 0
         current = row.get("attempt") == str(j.get("rechecks"))
+        if current and row.get("state") in ("sending", "running"):
+            return False
         if not self.recheck_tries() or (not current and self.now() - since > RECHECK_WAIT_S):
             log(j["issue"], "fact recheck not answered: the job builds on what it has")
             return True
@@ -2703,7 +2735,7 @@ class Dispatcher:
             clean = False
             log("-", "planning: %s" % (e if isinstance(e, Error) else type(e).__name__))
         try:
-            self.classifier.once()
+            self.classifier.once(admit=self.taking)
         except Exception as e:
             clean = False
             log("-", "classify: %s" % (e if isinstance(e, Error) else type(e).__name__))
