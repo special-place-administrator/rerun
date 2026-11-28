@@ -77,14 +77,19 @@ class Ladder(LadderBase):
         self.assertEqual(len(senior_briefs(self.w)), 1)
         self.no_refused_move()
 
-    def test_the_senior_fix_keeps_its_model_while_the_tier_floor_has_tier_models_off(self):
+    def test_tier_floor_keeps_default_route_bindings_and_the_senior_override(self):
         self.cfg["tiers"] = SHIPPED["tiers"]
         self.cfg["tier_models"] = SHIPPED["tier_models"]
         with unittest.mock.patch.object(D.Dispatcher, "tier_floor", lambda d: setattr(d, "tiers_off", True)):
             self.two_rejects()
             self.tick()
-        self.assertTrue(all("model" not in a for a in self.args[:-1]))
-        self.assertEqual((self.args[-1]["model"], self.args[-1]["thinkingLevel"]), ("claude-opus-5-5", "high"))
+        self.assertEqual(self.state(), "fixing")
+        self.assertEqual([a["agentId"] for a in self.args], ["b1", "r1", "b1", "r1", "b1"])
+        for args in self.args[:-1]:
+            self.assertEqual((args["connectionId"], args["model"]), ("c1", "claude-default"))
+            self.assertNotIn("thinkingLevel", args)
+        senior = self.args[-1]
+        self.assertEqual((senior["connectionId"], senior["model"], senior["thinkingLevel"]), ("c1", "claude-opus-5-5", "high"))
 
     def test_a_level_1_job_rejected_again_ends_rejected(self):
         self.two_rejects()

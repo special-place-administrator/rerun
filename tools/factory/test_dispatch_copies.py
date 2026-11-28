@@ -84,68 +84,68 @@ class Copies(unittest.TestCase):
                       "Never put one in your worktree or in the folder above it"):
                 self.assertIn(s, b)
 
-    def test_a_coworker_with_an_unresolved_send_gets_no_further_send(self):
-        self.make(3, [issue(n) for n in (1, 2, 3)], extra=[{"id": "b2", "name": "B2", "runs": 1}])
-        real, state = self.w.account, {"first": True}
+    def held_past_lost_beats(self, pending, waiting):
+        before = list(self.w.send_args)
+        self.beat(D.LOST_BEATS)
+        self.w.clock += 3600
+        self.beat(3)
+        held = self.d.store.get_job("1")
+        self.assertEqual((held["state"], held["agent"], held["copy"], held["fire_id"], held["sending"], held["run"]),
+                         ("building", "c1", pending["copy"], pending["fire_id"], "build", None))
+        self.assertEqual(self.w.rows("SELECT run_id, status FROM fires WHERE job='1'"), [(None, "intent")])
+        self.assertEqual(self.d.store.get_job(waiting)["state"], "queued")
+        self.assertEqual(self.w.send_args, before)
 
-        def account(tool, args):
-            if tool == "send_message" and state["first"]:
-                state["first"] = False
-                raise D.Error("account send_message failed: TimeoutError")
-            return real(tool, args)
-        self.d.account = account
+    def test_a_coworker_with_an_unresolved_send_waits_for_its_durable_receipt(self):
+        self.make(3, [issue(n) for n in (1, 2, 3)], extra=[{"id": "b2", "name": "B2", "runs": 1}])
+        self.w.cut_off_next_send = self.w.hide_runs = True
         self.beat()
         j1 = self.d.store.get_job("1")
         self.assertEqual((j1["state"], j1["agent"]), ("building", "c1"))
         self.assertTrue(j1["sending"])
         self.assertFalse(j1.get("run"))
-        self.assertEqual([(s[0], "rerun #2" in s[1]) for s in self.w.sends], [("b2", True)])
+        self.assertEqual([a["agentId"] for a in self.w.send_args], ["c1", "b2"])
+        self.assertIn("rerun #2", self.w.send_args[1]["message"])
         self.assertEqual(self.d.store.get_job("2")["agent"], "b2")
         self.assertEqual(self.d.store.get_job("3")["state"], "queued")
-        for n in ("1", "2", "3"):
-            run = self.d.store.get_job(n).get("run")
-            if run:
-                self.assertIn("rerun #%s" % n, [s[1] for s in self.w.sends if s[0] and self.w.order[self.w.sends.index(s)][0] == run][0])
-        self.beat(D.LOST_BEATS)
-        self.assertEqual(self.d.store.get_job("1")["state"], "queued")
-        before = len(self.w.sends)
-        self.w.clock += 3600
-        self.beat()
-        self.assertTrue(any(s[0] == "c1" for s in self.w.sends[before:]))
+        self.held_past_lost_beats(j1, "3")
+        self.d.store.fired(j1["fire_id"], "run1")
+        self.beat(2)
+        self.assertEqual(self.w.rows("SELECT run_id, status FROM fires WHERE job='1'"), [("run1", "running")])
+        self.assertEqual(self.d.store.get_job("1")["run"], "run1")
+        self.assertFalse(self.d.store.get_job("1")["sending"])
+        self.assertEqual([a["agentId"] for a in self.w.send_args], ["c1", "b2", "c1"])
+        self.assertIn("rerun #3", self.w.send_args[-1]["message"])
+        self.assertEqual(self.d.store.get_job("3")["run"], "run3")
+        self.assertNotEqual(self.copies()[1], self.copies()[3])
 
     def test_the_resend_of_a_failed_attempt_waits_while_its_coworker_has_an_unresolved_send(self):
         self.make(3, [issue(2)])
         self.beat()
-        self.assertTrue(self.d.store.get_job("2").get("run"))
+        self.assertEqual(self.d.store.get_job("2")["run"], "run1")
         self.w.issues.append(issue(1))
-        real, state = self.w.account, {"first": True}
-
-        def account(tool, args):
-            if tool == "send_message" and state["first"]:
-                state["first"] = False
-                raise D.Error("account send_message failed: TimeoutError")
-            return real(tool, args)
-        self.d.account = account
+        self.w.cut_off_next_send = self.w.hide_runs = True
         self.beat()
         j1 = self.d.store.get_job("1")
         self.assertEqual(j1["state"], "building")
         self.assertTrue(j1["sending"])
         self.assertFalse(j1.get("run"))
-        self.w.runs[self.d.store.get_job("2")["run"]] = {"status": "error", "output": None, "error": "boom"}
-        sent = len(self.w.sends)
+        self.w.runs["run1"] = {"status": "error", "output": None, "error": "boom"}
         self.beat()
-        self.assertEqual(len(self.w.sends), sent)
+        self.assertEqual(len(self.w.send_args), 2)
         self.assertEqual(self.d.store.get_job("2")["state"], "queued")
         self.assertTrue(self.d.store.get_job("1")["sending"])
-        self.beat(D.LOST_BEATS)
-        self.w.clock += 3600
-        self.beat(3)
-        self.assertEqual(sorted(s[0] for s in self.w.sends[sent:]), ["c1", "c1"])
-        for n in ("1", "2"):
-            run = self.d.store.get_job(n).get("run")
-            self.assertTrue(run)
-            msg = [s[1] for s, (r, _) in zip(self.w.sends, self.w.order) if r == run][0]
-            self.assertIn("rerun #%s" % n, msg)
+        self.held_past_lost_beats(j1, "2")
+        self.w.hide_runs = False
+        self.beat(2)
+        self.assertEqual(self.w.rows("SELECT run_id, status FROM fires WHERE job='1'"), [("run2", "running")])
+        self.assertEqual(self.d.store.get_job("1")["run"], "run2")
+        self.assertFalse(self.d.store.get_job("1")["sending"])
+        self.assertEqual([a["agentId"] for a in self.w.send_args], ["c1", "c1", "c1"])
+        self.assertIn("rerun #2", self.w.send_args[-1]["message"])
+        retry = self.d.store.get_job("2")
+        self.assertEqual((retry["state"], retry["run"], retry["attempt"]), ("building", "run3", 2))
+        self.assertNotEqual(self.copies()[1], self.copies()[2])
 
 
 if __name__ == "__main__":
