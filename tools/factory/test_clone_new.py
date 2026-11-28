@@ -25,13 +25,11 @@ DRIVER = textwrap.dedent("""
         pass
     F.cmd_wt(["new", "rerun", os.environ["T_ISSUE"], os.environ["T_CHUNK"], "--clone"])
 """)
-# A private Linux subreaper retains ownership after a driver dies, including
-# commands mirror.run starts in their own sessions and their orphaned children.
 SUPERVISOR = textwrap.dedent("""
     import ctypes, os, select, signal, socket, subprocess, sys, time
 
     libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
+    if libc.prctl(36, 1, 0, 0, 0):
         raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
     children = f"/proc/self/task/{os.getpid()}/children"
     control = socket.socket(fileno=int(sys.argv[1]))
@@ -42,7 +40,7 @@ SUPERVISOR = textwrap.dedent("""
         try:
             control.sendall(str(driver.returncode).encode())
         except ConnectionError:
-            pass  # The test process itself went away.
+            pass
 
     try:
         while True:
@@ -53,7 +51,7 @@ SUPERVISOR = textwrap.dedent("""
                 try:
                     cmd = control.recv(32)
                 except ConnectionResetError:
-                    break  # The test process itself went away.
+                    break
                 if not cmd:
                     break
                 driver.send_signal(int(cmd))
@@ -67,25 +65,23 @@ SUPERVISOR = textwrap.dedent("""
                 while os.waitpid(-1, os.WNOHANG)[0]:
                     pass
             except ChildProcessError:
-                break  # No children left to fork or be adopted.
+                break
             if time.monotonic() >= deadline:
                 raise RuntimeError("clone fixture descendants did not exit after SIGKILL")
             with open(children) as f:
                 for pid in f.read().split():
-                    # Only this process waits on these children. If a child exits
-                    # here it remains a zombie, so its PID cannot be recycled.
+
                     try:
                         os.kill(int(pid), signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-            time.sleep(0.01)  # Revisit after further descendants are adopted.
+            time.sleep(0.01)
         if not reported:
             report()
 """)
 
 
 class FixtureDriver:
-    # Keep the driver's exit and output observable before scope cleanup.
     def __init__(self, env, tmp):
         self.control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
         try:
