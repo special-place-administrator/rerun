@@ -138,6 +138,10 @@ class Copies(unittest.TestCase):
         self.held_past_lost_beats(j1, "2")
         self.w.hide_runs = False
         self.beat(2)
+        self.assertEqual(self.w.rows("SELECT run_id, status FROM fires WHERE job='1'"), [(None, "intent")])
+        self.assertEqual(len(self.w.send_args), 2)
+        self.d.store.fired(j1["fire_id"], "run2")
+        self.beat(2)
         self.assertEqual(self.w.rows("SELECT run_id, status FROM fires WHERE job='1'"), [("run2", "running")])
         self.assertEqual(self.d.store.get_job("1")["run"], "run2")
         self.assertFalse(self.d.store.get_job("1")["sending"])
