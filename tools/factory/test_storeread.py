@@ -27,7 +27,7 @@ class StoreRead(unittest.TestCase):
         st.fired(st.intent("5", "", "proof of #9 at abc1234", coworker="BARBARA", at=storeread.iso(NOW - 5000)), "open-1")
         st.intent("5", "", "proof of #9 at abc1234", coworker="BARBARA", at=storeread.iso(NOW - 4500))
         st.set("escaped", "5|reopened", '{"job": "5"}')
-        st.db.close()
+        st.close()
 
     def read(self):
         db = sqlite3.connect("file:%s?mode=ro" % self.path, uri=True)

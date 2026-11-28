@@ -32,7 +32,7 @@ class DigestCost(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def job(self, n, state, at, **extra):
         data = {"issue": n, "title": "T", "body": "**Depends on**: none\n"}

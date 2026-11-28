@@ -17,10 +17,11 @@ def body(n, depends=True, path="tools/factory/y.py"):
 
 
 class Rig:
-    def __init__(self, state="running", now=1100.0, bodies=None, changed=None, open_issues=None):
-        self.dir = tempfile.TemporaryDirectory()
+    def __init__(self, case, state="running", now=1100.0, bodies=None, changed=None, open_issues=None):
+        directory = case.enterContext(tempfile.TemporaryDirectory())
         self.open_issues = open_issues
-        self.store = S.Store(os.path.join(self.dir.name, "s.db"))
+        self.store = S.Store(os.path.join(directory, "s.db"))
+        case.addCleanup(self.store.close)
         self.cfg = json.loads(json.dumps(CFG))
         self.bodies = bodies or {}
         self.changed = changed or []
@@ -67,13 +68,13 @@ class Rig:
 
 class Finish(unittest.TestCase):
     def test_running_stays(self):
-        r = Rig()
+        r = Rig(self)
         r.station.once(2)
         self.assertEqual(r.calls, [])
         self.assertEqual(r.record()["state"], "running")
 
     def test_cut_labels_children(self):
-        r = Rig()
+        r = Rig(self)
         r.status = {"status": "done", "output": "CUT: #601, #602"}
         r.station.once(2)
         self.assertEqual(r.edits(), [("601", "factory"), ("602", "factory"), ("12", "-factory-plan")])
@@ -81,7 +82,7 @@ class Finish(unittest.TestCase):
         self.assertEqual(r.record()["why"], "#601, #602")
 
     def test_child_missing_depends_gets_comment(self):
-        r = Rig(bodies={602: body(602, depends=False)})
+        r = Rig(self, bodies={602: body(602, depends=False)})
         r.status = {"status": "done", "output": "CUT: #601, #602"}
         r.station.once(2)
         self.assertEqual(len(r.child_comments()), 1)
@@ -92,7 +93,7 @@ class Finish(unittest.TestCase):
         self.assertIn("refused by the checks: #602", r.shape()[0])
 
     def test_stale_path_gets_comment_no_label(self):
-        r = Rig(changed=["tools/factory/x.py", "tools/factory/y.py"])
+        r = Rig(self, changed=["tools/factory/x.py", "tools/factory/y.py"])
         r.status = {"status": "done", "output": "CUT: #601"}
         r.station.once(2)
         self.assertEqual(len(r.child_comments()), 1)
@@ -100,7 +101,7 @@ class Finish(unittest.TestCase):
         self.assertEqual(r.edits(), [("12", "-factory-plan")])
 
     def test_cut_posts_its_shape_by_type(self):
-        r = Rig(bodies={602: body(602).replace("**Depends on**: none", "**Depends on**: #601"),
+        r = Rig(self, bodies={602: body(602).replace("**Depends on**: none", "**Depends on**: #601"),
                         603: body(603).replace("**Worker**: coder", "**Worker**: researcher")})
         r.status = {"status": "done", "output": "CUT: #601, #602, #603"}
         r.station.once(2)
@@ -111,19 +112,19 @@ class Finish(unittest.TestCase):
             self.assertIn(line, text)
 
     def test_the_cut_shape_names_the_longest_chain(self):
-        r = Rig(bodies={602: body(602).replace("**Depends on**: none", "**Depends on**: #601"),
+        r = Rig(self, bodies={602: body(602).replace("**Depends on**: none", "**Depends on**: #601"),
                         603: body(603).replace("**Depends on**: none", "**Depends on**: #602")})
         r.status = {"status": "done", "output": "CUT: #601, #602, #603"}
         r.station.once(2)
         self.assertEqual(len(r.shape()), 1)
         self.assertIn("| all | 3 | 1 |\n\nLongest chain: 3 (#601 -> #602 -> #603)", r.shape()[0])
-        r = Rig()
+        r = Rig(self)
         r.status = {"status": "done", "output": "CUT: #602, #601"}
         r.station.once(2)
         self.assertIn("Longest chain: 1 (#601)", r.shape()[0])
 
     def test_an_open_outside_dependency_waits(self):
-        r = Rig(bodies={601: body(601).replace("**Depends on**: none", "**Depends on**: #700"),
+        r = Rig(self, bodies={601: body(601).replace("**Depends on**: none", "**Depends on**: #700"),
                         602: body(602).replace("**Depends on**: none", "**Depends on**: #701")},
                 open_issues=[700])
         r.status = {"status": "done", "output": "CUT: #601, #602"}
@@ -132,7 +133,7 @@ class Finish(unittest.TestCase):
         self.assertIn("| coder | 2 | 1 |", r.shape()[0])
 
     def test_unread_open_issues_count_as_waiting(self):
-        r = Rig(bodies={601: body(601).replace("**Depends on**: none", "**Depends on**: #700")})
+        r = Rig(self, bodies={601: body(601).replace("**Depends on**: none", "**Depends on**: #700")})
         r.status = {"status": "done", "output": "CUT: #601"}
         r.station.once(2)
         self.assertEqual(len(r.shape()), 1)
@@ -141,7 +142,7 @@ class Finish(unittest.TestCase):
         self.assertEqual(r.record()["state"], "cut")
 
     def test_cut_after_repair_posts_its_shape(self):
-        r = Rig(state="repairing", bodies={602: body(602, depends=False)})
+        r = Rig(self, state="repairing", bodies={602: body(602, depends=False)})
         r.cfg["planning"] = {"repair": {"tries": 1}}
         r.store.set("plan:12", "cut_children", json.dumps([601, 602]))
         r.store.set("plan:12", "repair", json.dumps({"602": ["dependency line"]}))
@@ -154,7 +155,7 @@ class Finish(unittest.TestCase):
             self.assertIn(line, r.shape()[0])
 
     def test_blocked_comments(self):
-        r = Rig()
+        r = Rig(self)
         r.status = {"status": "done", "output": "BLOCKED: the design is missing"}
         r.station.once(2)
         self.assertEqual(r.record()["state"], "blocked")
@@ -164,7 +165,7 @@ class Finish(unittest.TestCase):
         self.assertEqual(c[c.index("--body") + 1], "The factory planner stopped: the design is missing")
 
     def test_error_status(self):
-        r = Rig()
+        r = Rig(self)
         r.status = {"status": "error"}
         r.store.set("plan:12", "resent", '["plan"]')
         r.station.once(2)
@@ -172,27 +173,27 @@ class Finish(unittest.TestCase):
         self.assertEqual(r.record()["why"], "the plan run ended error")
 
     def test_over_limit_cancels(self):
-        r = Rig(now=3701.0)
+        r = Rig(self, now=3701.0)
         r.store.set("plan:12", "resent", '["plan"]')
         r.station.once(2)
         self.assertEqual(r.acalls, ["get_run", "cancel_run"])
         self.assertEqual(r.record()["state"], "blocked")
 
     def test_first_loss_of_the_plan_step_is_kept_for_one_send_again(self):
-        r = Rig()
+        r = Rig(self)
         r.status = {"status": "error", "handoverPath": "/d/n.md"}
         r.station.once(2)
         rec = r.record()
         self.assertEqual((rec["state"], rec["resent"], rec["handover"]), ("unsent", '["plan"]', "/d/n.md"))
 
     def test_sending_is_lost(self):
-        r = Rig(state="sending")
+        r = Rig(self, state="sending")
         r.station.once(2)
         self.assertEqual(r.acalls, [])
         self.assertEqual(r.record()["state"], "lost")
 
     def test_finished_not_read_again(self):
-        r = Rig()
+        r = Rig(self)
         r.status = {"status": "done", "output": "CUT: #601"}
         r.station.once(2)
         n = len(r.acalls)

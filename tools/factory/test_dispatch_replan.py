@@ -75,7 +75,6 @@ class Replan(Base):
             return original(tool, args)
 
         self.w.account = cut
-        self.d = None
         self.tick(fresh=True)
         self.assertNotIn("replans", self.data())
         self.tick()

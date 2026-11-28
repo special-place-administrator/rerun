@@ -24,6 +24,7 @@ class Base(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.st = Store(os.path.join(self.dir.name, "s.db"))
+        self.addCleanup(self.st.close)
         here = os.path.dirname(os.path.abspath(__file__))
         with open(os.path.join(here, "roster.json")) as f:
             self.roster = R.load(f.read())

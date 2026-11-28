@@ -11,6 +11,7 @@ class WakeBase(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.st = Store(os.path.join(self.dir.name, "s.db"))
+        self.addCleanup(self.st.close)
         self.ev = W.review_event(98)
 
 

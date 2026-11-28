@@ -16,6 +16,7 @@ DRIVER = textwrap.dedent("""
     F.api = lambda *a, **k: {"default_branch": "main", "login": "factory-bot"}
     F.MIN_FREE_MEM_GB = 0
     F.MIN_FREE_GB = 0
+    F.LOAD_PER_CPU = None
     clones.BACKOFF_S = 0
     kill = os.environ.get("T_KILL")
     clones.step = lambda n: os._exit(137) if n == kill else n
@@ -27,10 +28,16 @@ DRIVER = textwrap.dedent("""
 PNPM = ("#!/bin/sh\n[ -n \"$T_KILL_PNPM\" ] && kill -9 $PPID\n"
         "if [ -n \"$T_SLOW_PNPM\" ]; then\n"
         "  mkdir \"$T_SLOW_PNPM/in\" 2>/dev/null || touch \"$T_SLOW_PNPM/overlap\"\n"
-        "  trap 'touch \"$T_SLOW_PNPM/term\"; kill $s; rmdir \"$T_SLOW_PNPM/in\"; exit 143' TERM\n"
-        "  touch \"$T_SLOW_PNPM/started\"\n"
-        "  sleep 2 & s=$!\n"
-        "  wait $s\n"
+        "  if [ -n \"$T_PNPM_TERM_GATE\" ]; then\n"
+        "    exec 3<> \"$T_PNPM_TERM_GATE\"\n"
+        "    trap 'rmdir \"$T_SLOW_PNPM/in\"; touch \"$T_SLOW_PNPM/term\"; exit 143' TERM\n"
+        "    touch \"$T_SLOW_PNPM/started\"\n"
+        "    read -r unused <&3\n"
+        "  else\n"
+        "    sleep 2 & s=$!\n"
+        "    touch \"$T_SLOW_PNPM/started\"\n"
+        "    wait $s\n"
+        "  fi\n"
         "  rmdir \"$T_SLOW_PNPM/in\" 2>/dev/null\n"
         "fi\n"
         "mkdir -p node_modules && echo ok > node_modules/.ok\n")
@@ -226,10 +233,12 @@ class CloneNew(CloneCase):
 
 
 class KillAtEveryStep(CloneCase):
-    def wait_for(self, f):
+    def wait_for(self, f, p=None):
         for _ in range(200):
             if os.path.exists(f):
                 return
+            if p is not None and p.poll() is not None:
+                self.fail(p.communicate(10)[0])
             time.sleep(0.05)
         self.fail("never appeared: " + f)
 
@@ -299,8 +308,23 @@ class KillAtEveryStep(CloneCase):
     def test_sigterm_while_pnpm_runs_reaches_pnpm_and_is_waited_for(self):
         d = os.path.join(self.tmp, "pnpm")
         os.makedirs(d)
-        p = self.spawn(T_SLOW_PNPM=d)
-        self.wait_for(os.path.join(d, "started"))
+        gate = os.path.join(d, "gate")
+        os.mkfifo(gate)
+        p = self.spawn(T_SLOW_PNPM=d, T_PNPM_TERM_GATE=gate)
+
+        def reap():
+            if p.stdout is not None and p.stdout.closed:
+                return
+            with open(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb") as f:
+                f.write(b"\n")
+            try:
+                p.communicate(10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.communicate(10)
+
+        self.addCleanup(reap)
+        self.wait_for(os.path.join(d, "started"), p)
         p.terminate()
         out = p.communicate(30)[0]
         self.assertEqual(p.returncode, 143, out)

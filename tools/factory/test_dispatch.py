@@ -1009,6 +1009,7 @@ class Secrets(Base):
         self.w.issues.append({"number": 6, "title": "Fix y", "body": ready("SMALL FIX"), "comments": []})
         err = io.StringIO()
         d = D.Dispatcher(self.cfg, D.make_account("https://acct.example/mcp", self.KEY, opener), D.make_gh(self.TOKEN, run))
+        self.addCleanup(d.close)
         with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(err):
             for _ in range(3):
                 d.once()
@@ -1168,7 +1169,8 @@ class Goals(Base):
 
     def test_goal_missing_or_null_goes_on_as_before(self):
         for g in (None, "null"):
-            self.setUp(); self.d = None
+            self.close()
+            self.setUp()
             self.tick()
             self.w.finish("b1", PR_LINE)
             if g == "null":

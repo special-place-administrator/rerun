@@ -20,7 +20,7 @@ class Rework(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
         self.n = 0
 
     def job(self, n, state="merged", dev="green", at="2026-11-16T09:00:00Z", parent=None):

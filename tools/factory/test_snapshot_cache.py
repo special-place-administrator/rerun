@@ -12,7 +12,7 @@ class CacheRead(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
         self.st.put_job("1", "building", {"issue": 1, "title": "T1", "body": "**Depends on**: none\n"}, None)
         self.n = 0
 

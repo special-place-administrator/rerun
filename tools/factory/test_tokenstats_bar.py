@@ -50,7 +50,7 @@ class DigestBar(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
         self.now = limits.ts("2026-11-15T12:00:00Z")
 
     def put(self, n, state, at, **extra):
