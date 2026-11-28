@@ -72,11 +72,22 @@ class CloneCase(T.FactoryCase):
 
     def spawn(self, chunk="1", issue="7", **extra):
         env = dict(self.env, T_ISSUE=issue, T_CHUNK=chunk, **extra)
-        return subprocess.Popen([sys.executable, "-I", "-c", DRIVER], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        p = subprocess.Popen([sys.executable, "-I", "-c", DRIVER], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(self.reap_driver, p)
+        return p
+
+    @staticmethod
+    def reap_driver(p):
+        try:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=10)
+        finally:
+            p.stdout.close()
 
     def new(self, chunk="1", issue="7", **extra):
         p = self.spawn(chunk, issue, **extra)
-        out = p.communicate(120)[0]
+        out = p.communicate(timeout=120)[0]
         return p.returncode, out
 
     def folder(self, chunk="1", issue="7"):
@@ -222,7 +233,7 @@ class CloneNew(CloneCase):
         ps = [self.spawn(str(i), T_GO=go) for i in range(1, 9)]
         time.sleep(1)
         open(go, "w").close()
-        outs = [(p.communicate(180)[0], p.returncode) for p in ps]
+        outs = [(p.communicate(timeout=180)[0], p.returncode) for p in ps]
         for out, code in outs:
             self.assertEqual(code, 0, out)
         dirs = [self.folder(str(i)) for i in range(1, 9)]
@@ -238,7 +249,7 @@ class KillAtEveryStep(CloneCase):
             if os.path.exists(f):
                 return
             if p is not None and p.poll() is not None:
-                self.fail(p.communicate(10)[0])
+                self.fail(p.communicate(timeout=10)[0])
             time.sleep(0.05)
         self.fail("never appeared: " + f)
 
@@ -294,7 +305,7 @@ class KillAtEveryStep(CloneCase):
         p = self.spawn(T_SLOW_PNPM=d)
         self.wait_for(os.path.join(d, "started"))
         p.kill()
-        p.communicate(30)
+        p.communicate(timeout=30)
         for _ in range(40):
             code, out = self.new(T_SLOW_PNPM=d)
             if code != 3:
@@ -312,21 +323,35 @@ class KillAtEveryStep(CloneCase):
         os.mkfifo(gate)
         p = self.spawn(T_SLOW_PNPM=d, T_PNPM_TERM_GATE=gate)
 
-        def reap():
-            if p.stdout is not None and p.stdout.closed:
-                return
-            with open(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb") as f:
-                f.write(b"\n")
+        def release_installer():
+            # The installer can outlive the driver and its stdout, still holding
+            # the inherited lease. Keep the FIFO open until that lease is free.
+            fd = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
             try:
-                p.communicate(10)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.communicate(10)
+                os.write(fd, b"\n")
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.reap_driver(p)
+                lock = os.path.join(F.STATE, "jobs", "rerun-7-1.lock")
+                if os.path.exists(lock):
+                    with open(lock, "r") as lk:
+                        deadline = time.monotonic() + 10
+                        while True:
+                            try:
+                                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                break
+                            except BlockingIOError:
+                                if time.monotonic() >= deadline:
+                                    self.fail("installer did not release the inherited job lease")
+                                time.sleep(0.05)
+            finally:
+                os.close(fd)
 
-        self.addCleanup(reap)
+        self.addCleanup(release_installer)
         self.wait_for(os.path.join(d, "started"), p)
         p.terminate()
-        out = p.communicate(30)[0]
+        out = p.communicate(timeout=30)[0]
         self.assertEqual(p.returncode, 143, out)
         self.assertTrue(os.path.exists(os.path.join(d, "term")))
         self.assertFalse(os.path.exists(os.path.join(d, "in")))
