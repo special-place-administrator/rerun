@@ -48,18 +48,24 @@ def inventory(answer, off):
     return rows, default, model
 
 
+def working(row):
+    return bool(row and row["enabled"] and row["connected"] and row["provider"])
+
+
 def choose(inv, own, own_model, refused):
     rows, default, default_model = inv
+    refused_models = refused.get("models", {})
     owned = rows.get(own)
     preferred = own if owned and (not own_model or own_model in owned["models"]) else None
     ordered = dict.fromkeys([preferred, default, *sorted(rows)])
     for conn in ordered:
         row = rows.get(conn)
-        if not row or not row["enabled"] or not row["connected"] or not row["provider"] or conn in refused:
+        if not working(row) or conn in refused.get("connections", ()):
             continue
-        models = row["models"]
+        skipped = refused_models.get(conn, ())
+        models = [model for model in row["models"] if model not in skipped]
         if not models:
             continue
         asked = own_model if conn == preferred or conn != default else default_model or own_model
-        return dict(row, model=asked if asked in models else models[0])
+        return dict(row, models=models, model=asked if asked in models else models[0])
     return None

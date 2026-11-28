@@ -98,7 +98,37 @@ class Error(Exception):
 
 
 class RouteRefused(Error):
-    pass
+    def __init__(self, message, scope="connection"):
+        super().__init__(message)
+        self.scope = scope
+
+
+def paid_model_refusal(message, model):
+    if not isinstance(model, str) or not re.search(r"opus|fable|astra", model):
+        return False
+    labels = {model}
+    claude = re.fullmatch(r"(?:anthropic/)?claude-(opus|fable)-([0-9]+)(?:[.-]([0-9]+))?", model)
+    if claude:
+        name, major, minor = claude.groups()
+        labels.add(f"{name.title()} {major}" + (f".{minor}" if minor else ""))
+    if model in ("gpt-6-astra", "openai/gpt-6-astra"):
+        labels.add("GPT-6 Astra")
+    return any(message == f"{label} is available with a paid plan." for label in labels)
+
+
+def pinned_route_refusal(message, args):
+    connection = provider_routes.wire_id(args.get("connectionId"), provider_routes.CONNECTION)
+    model = provider_routes.wire_id(args.get("model"), provider_routes.MODEL)
+    prefix = "The coworker could not be reached: 503 "
+    if not connection or not model or not isinstance(message, str) or not message.startswith(prefix):
+        return False
+    try:
+        body = json.loads(message[len(prefix):])
+    except ValueError:
+        return False
+    error = (f"No connection can run this coworker now: {connection} cannot run {model}, "
+             "and the default picked under Providers cannot either. It runs once one of them is connected again.")
+    return body == {"code": NO_ROUTE, "error": error}
 
 
 def legacy_route_refusal(payload):
@@ -489,8 +519,16 @@ def make_account(url, key, opener=urllib.request.urlopen, fetcher=None):
                 named = " " + code if code in ("invalid_goal", NO_ROUTE) else ""
             else:
                 named = " " + NO_ROUTE if legacy_route_refusal(payload) else " invalid_goal" if "invalid_goal" in out else ""
-            kind = RouteRefused if tool == "send_message" and named == " " + NO_ROUTE else Error
-            raise kind("account %s failed: the tool reported an error%s" % (tool, named))
+            failure = "account %s failed: the tool reported an error%s" % (tool, named)
+            if (tool == "send_message" and res["isError"] is True and "structuredContent" not in res
+                    and isinstance(payload, dict) and payload.keys() <= {"code", "error"}):
+                message = payload.get("error")
+                if named == " " + NO_ROUTE:
+                    scope = "check_connection" if code == NO_ROUTE and pinned_route_refusal(message, args) else "connection"
+                    raise RouteRefused(failure, scope)
+                if code is None and paid_model_refusal(message, args.get("model")):
+                    raise RouteRefused(failure, "model")
+            raise Error(failure)
         try:
             return json.loads(out)
         except ValueError:
@@ -761,7 +799,7 @@ class Dispatcher:
                     why = ROUTE_UNKNOWN
                 else:
                     own = None if agent in self.route_defaults else self.runs_on.get(agent)
-                    refused = self.route_refusals.get(agent, {}).get("connections", ())
+                    refused = self.route_refusals.get(agent, {})
                     route = provider_routes.choose(inv, own, self.agent_models.get(agent), refused)
                     if route:
                         self.routes[agent] = route
@@ -795,6 +833,16 @@ class Dispatcher:
 
     def keep_route_refusals(self):
         self.store.set("-", "provider_refusals", json.dumps({"generation": self.route_generation, "agents": self.route_refusals}))
+
+    def connection_unusable(self, route):
+        try:
+            inv = provider_routes.inventory(self.account("list_ai_connections", {}), self.off_connections)
+        except (Error, ValueError, KeyError, TypeError):
+            return False
+        if inv is None:
+            return False
+        row = inv[0].get(route["id"])
+        return not provider_routes.working(row) or row["provider"] != route["provider"]
 
     def control_hold(self):
         now = self.now()
@@ -1493,9 +1541,13 @@ class Dispatcher:
             args["thinkingLevel"] = thinking
         try:
             r = self.account("send_message", args)
-        except RouteRefused:
+        except RouteRefused as e:
             refused = self.route_refusals.setdefault(agent, {"assignment": self.route_assignment(agent), "connections": []})
-            refused["connections"].append(route["id"])
+            model_only = e.scope == "model" or (e.scope == "check_connection" and not self.connection_unusable(route))
+            if model_only:
+                refused.setdefault("models", {}).setdefault(route["id"], []).append(model)
+            else:
+                refused["connections"].append(route["id"])
             self.keep_route_refusals()
             self.route_coworkers()
             self.store.abandon(j["fire_id"], NO_ROUTE)
@@ -1503,7 +1555,8 @@ class Dispatcher:
             if state in BACK:
                 j.update(state=BACK[state], retry_attempt=j.get("attempt", 1))
             self.save(j, "send of '%s' held: %s" % (step, NO_ROUTE))
-            log(j["issue"], "%s not sent: connection %s rejected it before execution" % (step, route["id"]))
+            rejected = f"model {model} on connection {route['id']}" if model_only else f"connection {route['id']}"
+            log(j["issue"], f"{step} not sent: {rejected} rejected it before execution")
             return
         except Error as e:
             if "invalid_goal" in str(e):

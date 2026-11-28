@@ -21,6 +21,7 @@ class ModelRefusal(T.Base):
         self.rows = [row("primary", ["example/model-a", "example/model-b"])]
         self.model = "example/model-a"
         self.attempts = []
+        self.inventory_unreadable = False
         self.reject = lambda args: None
         self.observe = self.w.account
         self.w.account = self.account
@@ -32,6 +33,9 @@ class ModelRefusal(T.Base):
 
     def account(self, tool, args):
         if tool == "list_ai_connections":
+            if self.inventory_unreadable:
+                self.inventory_unreadable = False
+                raise D.Error("synthetic inventory timeout")
             return {"connections": self.rows, "default": {"connectionId": "primary", "model": self.model}}
         if tool == "get_agent":
             return {"runsOn": {"connectionId": "primary", "model": self.model, "followsWorkspaceDefault": True}}
@@ -62,15 +66,26 @@ class ModelRefusal(T.Base):
         self.assertEqual(self.fires(), [("example/model-a", "lost", None), ("example/model-b", "running", "run1")])
 
     def test_tier_override_refusal_does_not_repeat_the_refused_model(self):
-        self.model = "example/opus-fixture"
-        self.rows[0]["models"] = [self.model, "example/model-b"]
-        self.cfg["tier_models"] = {"build": {"medium": {"model": self.model, "thinkingLevel": "high"}}}
+        premium = "anthropic/claude-opus-5.5"
+        self.rows[0]["models"] = [self.model, premium]
+        self.cfg["tier_models"] = {"build": {"medium": {"model": premium, "thinkingLevel": "high"}}}
         self.cfg["tiers"] = {"build": {"medium": "medium"}}
         self.w.issues[0]["body"] = T.ready("**Size**: medium")
-        self.reject = lambda args: reply({"error": "example/opus-fixture is available with a paid plan."})
+        self.should_refuse = lambda args: args["model"] == premium
+        self.reject = lambda args: reply({"error": "Opus 5.5 is available with a paid plan."})
         self.tick(5)
-        self.assertEqual(self.attempts, [("primary", self.model, "high"), ("primary", "example/model-b", None)])
-        self.assertEqual(self.fires(), [(self.model, "lost", None), ("example/model-b", "running", "run1")])
+        self.assertEqual(self.attempts, [("primary", premium, "high"), ("primary", self.model, None)])
+        self.assertEqual(self.fires(), [(premium, "lost", None), (self.model, "running", "run1")])
+
+    def test_all_primary_models_are_tried_before_selecting_another_connection(self):
+        self.rows += [row("secondary", [self.model]), dict(row("disabled", [self.model]), enabled=False)]
+        self.should_refuse = lambda args: args["connectionId"] == "primary"
+        self.reject = self.preflight
+        self.tick(6)
+        self.assertEqual(self.attempts, [("primary", self.model, None), ("primary", "example/model-b", None),
+                                         ("secondary", self.model, None)])
+        self.assertEqual(self.fires(), [(self.model, "lost", None), ("example/model-b", "lost", None),
+                                       (self.model, "running", "run1")])
 
     def test_failed_credentials_disqualify_the_whole_connection(self):
         self.rows.append(row("secondary", ["example/model-a"]))
@@ -84,6 +99,15 @@ class ModelRefusal(T.Base):
         self.assertEqual(self.attempts, [("primary", "example/model-a", None), ("secondary", "example/model-a", None)])
         self.assertEqual(self.fires(), [("example/model-a", "lost", None), ("example/model-a", "running", "run1")])
 
+    def test_unreadable_followup_inventory_does_not_disqualify_other_models(self):
+        def rejected(args):
+            self.inventory_unreadable = True
+            return self.preflight(args)
+
+        self.reject = rejected
+        self.tick(5)
+        self.assertEqual(self.attempts, [("primary", self.model, None), ("primary", "example/model-b", None)])
+
     def test_a_terminal_error_code_with_run_id_does_not_choose_a_second_route(self):
         self.reject = lambda args: reply({"runId": "accepted-run", "status": "error", "errorCode": "provider_model_not_in_plan"}, error=False)
         self.tick(5)
@@ -95,3 +119,9 @@ class ModelRefusal(T.Base):
         self.tick(5, fresh=True)
         self.assertEqual(self.attempts, [("primary", "example/model-a", None)])
         self.assertEqual(self.fires(), [("example/model-a", "intent", None)])
+
+    def test_refusal_with_conflicting_acceptance_evidence_remains_uncertain(self):
+        self.reject = lambda args: dict(self.preflight(args), structuredContent={"runId": "accepted-run"})
+        self.tick(5, fresh=True)
+        self.assertEqual(self.attempts, [("primary", self.model, None)])
+        self.assertEqual(self.fires(), [(self.model, "intent", None)])
