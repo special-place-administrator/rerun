@@ -1,7 +1,7 @@
 import { workspaceActor } from '@/app/api/_auth/access'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { createSchedule, getAgent, listConnections, patchAgent, setBoxDefault, updateSchedule, updateTrigger } from '@/lib/engine/client'
+import { createSchedule, getAgent, listAccountConnections, listConnections, patchAgent, setBoxDefault, updateSchedule, updateTrigger } from '@/lib/engine/client'
 import type { BoxConnection, EngineAgentDetail } from '@/lib/engine/types'
 
 import { resolveAgentTarget } from './chat.service'
@@ -39,6 +39,7 @@ describe('dispatchAccountTool, what a coworker runs on', () => {
         vi.mocked(resolveAgentTarget).mockResolvedValue({ conn: CONN, engineAgentId: 'engine-agent', contentLocked: false })
         vi.mocked(getWorkspaceConnection).mockResolvedValue(CONN)
         vi.mocked(listConnections).mockResolvedValue({ connections: CONNECTIONS, default: { connectionId: 'claude-rerun', model: 'claude-opus-5-5' } })
+        vi.mocked(listAccountConnections).mockResolvedValue({ connections: CONNECTIONS, default: { connectionId: 'claude-rerun', model: 'claude-opus-5-5' } })
     })
 
     it('lists the connections with the one that holds the default', async () => {
@@ -53,7 +54,7 @@ describe('dispatchAccountTool, what a coworker runs on', () => {
     })
 
     it('marks Rerun as the default when none was saved, as Providers shows', async () => {
-        vi.mocked(listConnections).mockResolvedValue({ connections: [connection('rerun', 'Moldwright', 'rerun', ['rerun-auto']), CONNECTIONS[1]], default: null })
+        vi.mocked(listAccountConnections).mockResolvedValue({ connections: [connection('rerun', 'Moldwright', 'rerun', ['rerun-auto']), CONNECTIONS[1]], default: null })
 
         const answer = (await dispatchAccountTool(workspaceActor(WORKSPACE_ID), 'list_ai_connections', {})) as { default: unknown; connections: { id: string; isDefault: boolean }[] }
 
@@ -71,7 +72,7 @@ describe('dispatchAccountTool, what a coworker runs on', () => {
             planLimits: { windows: [window], capturedAt: '2026-11-13T20:00:00.000Z' },
             signIn: { minutesLeft: 180, renewalDue: true, token: 'synthetic-sign-in-value' },
         }
-        vi.mocked(listConnections).mockResolvedValue({ connections: [rejected], default: null })
+        vi.mocked(listAccountConnections).mockResolvedValue({ connections: [rejected], default: null })
 
         await expect(dispatchAccountTool(workspaceActor(WORKSPACE_ID), 'list_ai_connections', {})).resolves.toStrictEqual({
             default: null,

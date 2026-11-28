@@ -27,6 +27,7 @@ import {
     getSkill as engineGetSkill,
     getTrigger as engineGetTrigger,
     importSkill as engineImportSkill,
+    listAccountConnections as engineListAccountConnections,
     listConnections as engineListConnections,
     listDbTables as engineListDbTables,
     listRuns as engineListRuns,
@@ -593,7 +594,7 @@ export async function dispatchAccountTool(actor: Actor, name: string, args: Reco
         }
 
         case 'list_ai_connections': {
-            const { connections, default: workspaceDefault } = await engineListConnections(await getWorkspaceConnection(workspaceId))
+            const { connections, default: workspaceDefault } = await engineListAccountConnections(await getWorkspaceConnection(workspaceId))
             return {
                 default: workspaceDefault ? { ...workspaceDefault, connectionName: connections.find(connection => connection.id === workspaceDefault.connectionId)?.name ?? null } : null,
                 connections: connections.map(connection => ({

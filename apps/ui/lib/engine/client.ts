@@ -1,4 +1,5 @@
 import type { ContextSize, RunGoal } from '@moldwright/contracts'
+import { z } from 'zod'
 import {
     ENGINE_CAPABILITY_DESKTOP,
     ENGINE_CAPABILITY_OPENCODE,
@@ -196,6 +197,15 @@ export async function request<T>(conn: EngineConnection, path: string, init: Req
 
 export async function listConnections(conn: EngineConnection, init: RequestInit = {}): Promise<BoxConnectionsList> {
     return request(conn, '/connections', { ...init, method: 'GET' }, d => boxConnectionsListSchema.parse(d))
+}
+
+// Account routing must distinguish unreported health from explicit non-rejection.
+const accountConnectionsListSchema = boxConnectionsListSchema.extend({
+    connections: z.array(boxConnectionSchema.extend({ credentialRejected: z.boolean().nullable().catch(null) })),
+})
+
+export async function listAccountConnections(conn: EngineConnection): Promise<z.infer<typeof accountConnectionsListSchema>> {
+    return request(conn, '/connections', { method: 'GET' }, d => accountConnectionsListSchema.parse(d))
 }
 
 export async function setBoxDefault(conn: EngineConnection, pick: BoxDefault | null): Promise<void> {
