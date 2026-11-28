@@ -904,8 +904,8 @@ export async function dispatchAccountTool(actor: Actor, name: string, args: Reco
 
             let model: string | undefined
             if (args.model !== undefined) {
-                if (typeof args.model !== 'string' || args.model.length < 1 || args.model.length > 100 || !/^[a-z0-9][a-z0-9.-]*$/.test(args.model)) {
-                    throw new Error('invalid_run_model: model must be 1 to 100 characters of lowercase letters, digits, dots and hyphens, starting with a letter or digit')
+                if (typeof args.model !== 'string' || args.model.length > 100 || !/^[a-z0-9][a-z0-9.-]*(?:\/[a-z0-9][a-z0-9.-]*)?$/.test(args.model)) {
+                    throw new Error('invalid_run_model: model must have the form model or vendor/model, up to 100 characters; each part starts with a lowercase letter or digit and may contain dots and hyphens')
                 }
                 model = args.model
             }

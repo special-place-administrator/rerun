@@ -534,6 +534,12 @@ class Controls(Pair):
         self.assertIn(self.w.send_args[-1]["agentId"], ("b1", "b2"))
         self.assertEqual(self.w.send_args[-1]["model"], "claude-default")
 
+    def test_slash_qualified_model_fires_once_on_its_advertising_connection(self):
+        self.failing_over(inventory=[{"id": "router", "provider": "openrouter", "connected": True,
+                                      "credentialRejected": False, "models": ["vendor/model-v1"]}])
+        self.tick(3)
+        self.assertEqual([(a["connectionId"], a["model"]) for a in self.w.send_args], [("router", "vendor/model-v1")])
+
     def test_with_the_default_off_too_the_work_waits_and_nothing_is_sent(self):
         self.failing_over(off=["95h6", "opus"])
         self.assertEqual((self.w.sends, self.state()), ([], "queued"))
@@ -683,7 +689,7 @@ class Controls(Pair):
             {"id": "0-unknown", "provider": "codex", "models": ["gpt-unknown"]},
             {"id": "1-disconnected", "provider": "codex", "connected": False, "models": ["gpt-disconnected"]},
             {"id": "2-revoked", "provider": "codex", "connected": True, "revoked": True, "models": ["gpt-revoked"]},
-            {"id": "3-no-wire-model", "provider": "opencode", "connected": True, "models": ["go/example"]},
+            {"id": "3-no-wire-model", "provider": "opencode", "connected": True, "models": ["go//example"]},
             {"id": "4-disabled", "provider": "codex", "connected": True, "enabled": False, "models": ["gpt-disabled"]},
             {"id": "a-works", "provider": "codex", "connected": True, "models": ["gpt-z", "gpt-a"]},
             {"id": "95h6", "provider": "claude", "connected": True, "models": ["claude-default"]},

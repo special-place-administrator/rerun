@@ -3,7 +3,7 @@ import json
 import re
 
 CONNECTION = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-MODEL = re.compile(r"[a-z0-9][a-z0-9.-]{0,99}")
+MODEL = re.compile(r"(?=.{1,100}\Z)[a-z0-9][a-z0-9.-]*(?:/[a-z0-9][a-z0-9.-]*)?")
 PROVIDERS = frozenset(("rerun", "anthropic", "claude", "codex", "openai", "google", "openrouter", "opencode", "custom"))
 
 
