@@ -28,6 +28,15 @@ async function agentOnDisk(id: string, name = id) {
     await writeAgentConfig(id, agentConfigSchema.parse({ name }))
 }
 
+async function writeMcpConfig(id: string, enabled: string[], disabled: string[] = []) {
+    const mcpServers = [...enabled, ...disabled].map(name => ({
+        name,
+        url: `https://${name}.example.invalid/mcp`,
+        disabledReason: disabled.includes(name) ? 'stdio_runtime_unpinned' : undefined,
+    }))
+    await writeAgentConfig(id, agentConfigSchema.parse({ name: id, mcpServers }))
+}
+
 function deferred() {
     let resolve!: () => void
     let reject!: (error: Error) => void
@@ -146,6 +155,69 @@ describe('agent registry', () => {
         expect(await getAgent(id)).toBe(current)
     })
 
+    it.each(['before', 'after'] as const)('reconciles a cleared reload when the obsolete load finishes %s the replacement', async order => {
+        const id = 'reconcile-cleared-' + order
+        await agentOnDisk(id)
+        await writeMcpConfig(id, ['removed', 'retained'])
+        await getAgent(id)
+        await writeMcpConfig(id, ['obsolete', 'retained'])
+        const obsoleteLoad = pauseNextLoad()
+        const obsolete = reloadAgent(id).catch((error: unknown) => error)
+        await obsoleteLoad.captured
+
+        clearAgentCache()
+        await writeMcpConfig(id, ['retained', 'added'], ['disabled'])
+        const currentLoad = pauseNextLoad()
+        const replacement = getAgent(id)
+        await currentLoad.captured
+
+        if (order === 'before') {
+            obsoleteLoad.finish()
+            expect(await obsolete).toMatchObject({ status: 409 })
+            expect(activeAgentCount()).toBe(0)
+            expect(released).toEqual([])
+        }
+        const joined = getAgent(id)
+        currentLoad.finish()
+        const current = await replacement
+        expect(await joined).toBe(current)
+        if (order === 'after') obsoleteLoad.finish()
+        expect(await obsolete).toMatchObject({ status: 409 })
+        expect(await getAgent(id)).toBe(current)
+        expect(load).toHaveBeenCalledTimes(3)
+        const expected = [{ agentId: id, keep: ['retained', 'added'] }]
+        expect(released).toEqual(expected)
+
+        clearAgentCache()
+        expect(await getAgent(id)).not.toBe(current)
+        expect(released).toEqual(expected)
+    })
+
+    it('retries reconciliation after repeated load failures without affecting another ID', async () => {
+        const id = 'reconcile-retry'
+        const other = 'reconcile-independent'
+        await agentOnDisk(id)
+        await agentOnDisk(other)
+        await writeMcpConfig(id, ['obsolete'])
+        await writeMcpConfig(other, ['other'])
+        const first = new Error('reload failed')
+        load.mockRejectedValueOnce(first)
+        await expect(reloadAgent(id)).rejects.toBe(first)
+
+        clearAgentCache()
+        expect((await getAgent(other)).id).toBe(other)
+        expect(released).toEqual([])
+        const second = new Error('replacement failed')
+        load.mockRejectedValueOnce(second)
+        await expect(getAgent(id)).rejects.toBe(second)
+        expect(released).toEqual([])
+
+        await writeMcpConfig(id, [])
+        const current = await getAgent(id)
+        expect(await getAgent(id)).toBe(current)
+        expect(released).toEqual([{ agentId: id, keep: [] }])
+    })
+
     it('does not publish an unloaded snapshot even when its config is still on disk', async () => {
         const id = 'unloaded'
         await agentOnDisk(id, 'Before')
@@ -162,6 +234,32 @@ describe('agent registry', () => {
         expect(obsolete).toMatchObject({ status: 409 })
         await agentOnDisk(id, 'After')
         expect((await getAgent(id)).config.name).toBe('After')
+        expect(released).toEqual([{ agentId: id, keep: undefined }])
+    })
+
+    it.each(['lookup', 'publication', 'load failure'] as const)('discards reconciliation for a deleted agent observed at %s', async observedBy => {
+        const id = 'reconcile-deleted-' + observedBy
+        await agentOnDisk(id)
+        await writeMcpConfig(id, ['deleted'])
+        const held = pauseNextLoad()
+        const old = reloadAgent(id).catch((error: unknown) => error)
+        await held.captured
+        await rm(agentDir(id), { recursive: true })
+
+        if (observedBy === 'lookup') await expect(getAgent(id)).rejects.toMatchObject({ status: 404 })
+        if (observedBy === 'load failure') {
+            const missing = new Error('config disappeared during load')
+            held.fail(missing)
+            expect(await old).toBe(missing)
+        } else {
+            held.finish()
+            expect(await old).toMatchObject({ status: 404 })
+        }
+        expect(activeAgentCount()).toBe(0)
+
+        await agentOnDisk(id, 'Recreated')
+        expect((await getAgent(id)).config.name).toBe('Recreated')
+        expect(released).toEqual([])
     })
 
     it('does not resurrect an agent deleted while loading', async () => {
