@@ -128,6 +128,7 @@ class Holds(unittest.TestCase):
         def account(tool, args, timeout=30):
             if tool == "list_ai_connections":
                 return {"connections": [{"id": "c1", "provider": "claude", "isDefault": True, "signIn": None,
+                                         "connected": True, "credentialRejected": False, "models": ["claude-default"],
                                          "planLimits": {"windows": [{"kind": "weekly", "usedPercent": used[0], "resetsAt": stamp}]}}]}
             return inner(tool, args)
 

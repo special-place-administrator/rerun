@@ -33,6 +33,7 @@ import planning
 import pools
 import problems
 import proof
+import provider_routes
 import refresh
 import registry
 import renewal
@@ -76,6 +77,7 @@ RUNS_ON_TTL_S = 10 * 60
 ROUTE_UNREADABLE = "connection list unreadable: re-checks next tick"
 ROUTE_UNKNOWN = "coworker connection unknown: re-checks next tick"
 NO_PROVIDER = "no enabled provider"
+NO_WORKING_PROVIDER = "no working provider"
 NO_ROUTE = "no_usable_connection"
 DRAIN_SEND_S = 300
 ORDER_VIEW_S = 300
@@ -93,6 +95,25 @@ HEARD = []
 
 class Error(Exception):
     pass
+
+
+class RouteRefused(Error):
+    pass
+
+
+def legacy_route_refusal(payload):
+    message = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(message, str):
+        return False
+    prefix = "The coworker could not be reached: 503 "
+    if message.startswith(prefix):
+        try:
+            body = json.loads(message[len(prefix):])
+        except ValueError:
+            return False
+        message = body.get("error") if isinstance(body, dict) else None
+    return isinstance(message, str) and (message == "No connection can run this coworker now" or
+                                         message.startswith("No connection can run this coworker now:"))
 
 
 def log(n, msg):
@@ -460,14 +481,16 @@ def make_account(url, key, opener=urllib.request.urlopen, fetcher=None):
         out = "".join(p.get("text", "") for p in res.get("content") or [] if p.get("type") == "text")
         if res.get("isError"):
             try:
-                code = json.loads(out).get("code")
-            except (ValueError, AttributeError):
-                code = None
+                payload = json.loads(out)
+            except ValueError:
+                payload = None
+            code = payload.get("code") if isinstance(payload, dict) else None
             if isinstance(code, str) and code:
                 named = " " + code if code in ("invalid_goal", NO_ROUTE) else ""
             else:
-                named = " invalid_goal" if "invalid_goal" in out else " " + NO_ROUTE if "No connection can run this coworker now" in out else ""
-            raise Error("account %s failed: the tool reported an error%s" % (tool, named))
+                named = " " + NO_ROUTE if legacy_route_refusal(payload) else " invalid_goal" if "invalid_goal" in out else ""
+            kind = RouteRefused if tool == "send_message" and named == " " + NO_ROUTE else Error
+            raise kind("account %s failed: the tool reported an error%s" % (tool, named))
         try:
             return json.loads(out)
         except ValueError:
@@ -599,7 +622,9 @@ class Dispatcher:
         self.renewal_unreadable = False
         self.connections = None
         self.plan_week_full = False
-        self.runs_on, self.runs_on_at, self.failover = {}, None, {}
+        self.runs_on, self.runs_on_at, self.routes = {}, None, {}
+        self.agent_models, self.route_defaults, self.route_refusals = {}, set(), {}
+        self.route_inventory, self.route_generation = None, None
         self.runs_on_unknown, self.off_why = set(), {}
         self.run_state, self.off_connections, self.work, self.order_views = "RUNNING", frozenset(), None, {}
         self.deferred_starts = set()
@@ -701,19 +726,75 @@ class Dispatcher:
         return self.own() + [(r["agent"], r.get("copy")) for r in rows if r.get("agent")] + self.causes.running() + self.classifier.running()
 
     def unresolved(self):
-        return {j["agent"] for j in self.jobs() if j["state"] not in END and j.get("agent") and j.get("sending") and not j.get("run")}
+        return {j["agent"] for j in self.jobs() if j.get("agent") and j.get("sending") and not j.get("run")}
 
     def held_ids(self):
         return set(strikes.held(self.store, self.now())) | set(self.cfg.get("off_agents") or ())
 
     def no_provider(self, j):
-        worker = j.get("worker", "coder") if j["state"] == "queued" else None
-        kinds = [t for w, t in pools.types(self.cfg).items() if worker is None or w == worker]
-        coworkers = [c["id"] for t in kinds for c in t["coworkers"]]
+        kinds = pools.types(self.cfg)
+        state = j["state"]
+        if state == "fix_wait" and j.get("builder"):
+            coworkers = [j["builder"]]
+        elif state == "proof_wait":
+            judged = {j.get("builder"), j.get("reviewer"), (j.get("first_accept") or {}).get("by")}
+            reviewers = [c["id"] for c in kinds.get("reviewer", {}).get("coworkers", []) if c["id"] not in judged]
+            coworkers = reviewers or [c["id"] for c in kinds.get("acceptor", {}).get("coworkers", []) if c["id"] not in judged]
+        else:
+            worker = "reviewer" if state == "review_wait" else j.get("worker", "coder")
+            first = (j.get("first_accept") or {}).get("by") if state == "review_wait" else None
+            coworkers = [c["id"] for c in kinds.get(worker, {}).get("coworkers", []) if c["id"] != first]
         if not coworkers or not set(coworkers) <= set(self.cfg.get("off_agents") or ()):
             return None
         whys = {self.off_why.get(c, NO_PROVIDER) for c in coworkers}
-        return next((w for w in (ROUTE_UNREADABLE, ROUTE_UNKNOWN) if w in whys), NO_PROVIDER)
+        return next((w for w in (ROUTE_UNREADABLE, ROUTE_UNKNOWN, NO_WORKING_PROVIDER) if w in whys), NO_PROVIDER)
+
+    def route_coworkers(self):
+        inv = self.route_inventory
+        off, self.routes, self.off_why = [], {}, {}
+        for t in pools.types(self.cfg).values():
+            for c in t["coworkers"]:
+                agent = c["id"]
+                if inv is None:
+                    why = ROUTE_UNREADABLE
+                elif agent in self.runs_on_unknown:
+                    why = ROUTE_UNKNOWN
+                else:
+                    own = None if agent in self.route_defaults else self.runs_on.get(agent)
+                    refused = self.route_refusals.get(agent, {}).get("connections", ())
+                    route = provider_routes.choose(inv, own, self.agent_models.get(agent), refused)
+                    if route:
+                        self.routes[agent] = route
+                        continue
+                    why = NO_WORKING_PROVIDER if any(row["enabled"] for row in inv[0].values()) else NO_PROVIDER
+                off.append(agent)
+                self.off_why[agent] = why
+        self.cfg["off_agents"] = sorted(off)
+        self.cfg["routed_providers"] = {agent: route["provider"] for agent, route in self.routes.items()}
+
+    def refresh_routes(self):
+        if self.route_inventory is not None:
+            generation = provider_routes.fingerprint((self.route_inventory, self.cfg.get("tier_models")))
+            if self.route_generation is None:
+                stored = json.loads(self.store.get_all("-").get("provider_refusals", "{}"))
+                self.route_generation = stored.get("generation")
+                self.route_refusals = stored.get("agents", {})
+            changed = generation != self.route_generation
+            if changed:
+                self.route_generation, self.route_refusals = generation, {}
+            for agent, refused in list(self.route_refusals.items()):
+                if agent not in self.runs_on_unknown and refused["assignment"] != self.route_assignment(agent):
+                    del self.route_refusals[agent]
+                    changed = True
+            if changed:
+                self.keep_route_refusals()
+        self.route_coworkers()
+
+    def route_assignment(self, agent):
+        return [self.runs_on.get(agent), self.agent_models.get(agent), agent in self.route_defaults]
+
+    def keep_route_refusals(self):
+        self.store.set("-", "provider_refusals", json.dumps({"generation": self.route_generation, "agents": self.route_refusals}))
 
     def control_hold(self):
         now = self.now()
@@ -726,32 +807,7 @@ class Dispatcher:
                 holds.arm(self.store, kind, now + 2 * self.cfg.get("poll_s", 30))
             elif holds.until(self.store, kind) > now:
                 holds.clear(self.store, kind)
-        listed = (self.connections or {}).get("connections") if isinstance(self.connections, dict) else None
-        known = {c.get("id"): c for c in listed or [] if isinstance(c, dict) and isinstance(c.get("id"), str)}
-
-        def runnable(conn):
-            return conn in known and conn not in self.off_connections and known[conn].get("connected") is not False
-
-        picked = next((c for c in known.values() if c.get("isDefault") is True), None)
-        default = picked.get("id") if picked else None
-        fallback = {"id": default, "provider": picked.get("provider") or "claude"} if runnable(default) else None
-        off, self.failover, self.off_why = [], {}, {}
-        for t in pools.types(self.cfg).values():
-            for c in t["coworkers"]:
-                own = self.runs_on.get(c["id"])
-                if listed is None:
-                    self.off_why[c["id"]] = ROUTE_UNREADABLE
-                elif c["id"] in self.runs_on_unknown:
-                    self.off_why[c["id"]] = ROUTE_UNKNOWN
-                elif runnable(own) or (own is None and fallback):
-                    continue
-                elif fallback:
-                    self.failover[c["id"]] = fallback
-                    continue
-                else:
-                    self.off_why[c["id"]] = NO_PROVIDER
-                off.append(c["id"])
-        self.cfg["off_agents"] = sorted(off)
+        self.refresh_routes()
         if self.run_state == "STOPPED":
             self.stop_running()
         elif self.run_state == "DRAINING":
@@ -898,7 +954,8 @@ class Dispatcher:
     def with_holds(self, cfg):
         now = self.now()
         return dict(cfg, held=bool(self.cfg.get("held") or holds.blocks_all(self.store, now)),
-                    held_plan=holds.blocks_subscription(self.store, now), pool=cfg.get("pool", self.cfg.get("pool")))
+                    held_plan=holds.blocks_subscription(self.store, now), pool=cfg.get("pool", self.cfg.get("pool")),
+                    routed_providers=self.cfg.get("routed_providers"))
 
     def cache_kind(self, agent):
         for t in (self.cfg.get("types") or {}).values():
@@ -1017,6 +1074,8 @@ class Dispatcher:
         return None
 
     def retaken(self, old):
+        if old.get("sending"):
+            return False
         if old["state"] == "cancelled":
             return self.work is not None and old["issue"] in self.work["issues"]
         return old["state"] in END and bool(old.get("relabelled"))
@@ -1358,6 +1417,8 @@ class Dispatcher:
         return None
 
     def replan(self, j):
+        if j.get("sending"):
+            return self.recover_sending(j)
         if clocks.klass("BLOCKED", blocked=j.get("reason")) != "plan" or j.get("replans", 0) >= MAX_REPLANS or j.get("replan_run") or self.now() < (j.get("not_before") or 0):
             return
         if "closed_seen" in self.store.get_all(str(j["issue"])):
@@ -1371,11 +1432,11 @@ class Dispatcher:
             return
         n = j.get("replans", 0) + 1
         self.send(j, got[0], "replan", replan_brief(j, self.repo, n), "returned", copy=got[1])
-        if j.get("run"):
-            j["replans"] = n
-            j["replan_run"] = j["run"]
-            self.save(j, "re-plan %d of %d sent" % (n, MAX_REPLANS))
-            self.note_failures(j, ["re-plan"], "returned", "re-plan %d of %d: %s" % (n, MAX_REPLANS, j.get("reason") or "-"))
+
+    def record_replan(self, j, n):
+        j.update(replans=n, replan_run=j["run"])
+        self.save(j, "re-plan %d of %d sent" % (n, MAX_REPLANS))
+        self.note_failures(j, ["re-plan"], "returned", "re-plan %d of %d: %s" % (n, MAX_REPLANS, j.get("reason") or "-"))
 
     def tier_job(self, j, state):
         j.pop("tier", None)
@@ -1393,8 +1454,13 @@ class Dispatcher:
             j["run_model"] = run_model
 
     def send(self, j, agent, step, message, state, copy=1):
-        if agent in (self.cfg.get("off_agents") or ()):
-            log(j["issue"], "%s not sent: %s" % (step, self.off_why.get(agent, NO_PROVIDER)))
+        if self.run_state != "RUNNING" or holds.blocks_all(self.store, self.now()):
+            return
+        route = self.routes.get(agent)
+        if not route or j.get("sending") or agent in self.unresolved():
+            log(j["issue"], "%s not sent: %s" % (step, self.off_why.get(agent, "unresolved send or unknown route")))
+            return
+        if holds.blocks_subscription(self.store, self.now()) and route["provider"] == "claude":
             return
         note = j.get("handover")
         if state == "building" and self.store.get_all("-").get("room_probe") == "1":
@@ -1403,53 +1469,57 @@ class Dispatcher:
             log(j["issue"], "this build tests the room; other sends wait %d s" % ROOM_PROBE_S)
         j.update(agent=agent, copy=copy, run=None, sending=step, state=state, not_before=None, lost_beats=0)
         self.tier_job(j, state)
+        requested = j.get("run_model") or {}
+        tier_model = route["provider"] == "claude" and requested.get("model") in route["models"]
+        model = requested["model"] if tier_model else route["model"]
+        thinking = requested["thinkingLevel"] if tier_model else None
+        j.update(route_connection=route["id"], route_provider=route["provider"])
         j["brief_v"] = failures.version(state)
         if j["brief_v"] is not None:
             self.store.keep_brief(j["brief_v"], state, message)
         if note:
             message = "%s\n\n%s" % (handover.line(note), message)
         j["intent_at"] = iso(self.now())
-        failover = self.failover.get(agent)
-        on_claude = (failover["provider"] if failover else pools.provider_of(self.cfg, agent)) == "claude"
         j["fire_id"] = self.store.intent(str(j["issue"]), "", step, coworker=self.names.get(agent, agent), at=j["intent_at"],
-                                         model=(j.get("run_model") or {}).get("model") if on_claude else None,
-                                         thinking=(j.get("run_model") or {}).get("thinkingLevel") if on_claude else None)
+                                         model=model, thinking=thinking)
         self.save(j, step)
         self.store.set(str(j["issue"]), "seen", "")
-        args = {"agentId": agent, "message": message, "waitSeconds": WAIT_S}
+        args = {"agentId": agent, "message": message, "waitSeconds": WAIT_S, "connectionId": route["id"], "model": model}
         if isinstance(copy, int) and not isinstance(copy, bool) and copy >= 1:
             args["copyIndex"] = copy
         if state in GOALS:
             args["goal"] = {"lastLineForms": GOALS[state], "turnLimit": 3}
-        if failover:
-            args["connectionId"] = failover["id"]
-        if j.get("run_model") and on_claude:
-            args["model"] = j["run_model"]["model"]
-            args["thinkingLevel"] = j["run_model"]["thinkingLevel"]
+        if thinking:
+            args["thinkingLevel"] = thinking
         try:
             r = self.account("send_message", args)
+        except RouteRefused:
+            refused = self.route_refusals.setdefault(agent, {"assignment": self.route_assignment(agent), "connections": []})
+            refused["connections"].append(route["id"])
+            self.keep_route_refusals()
+            self.route_coworkers()
+            self.store.abandon(j["fire_id"], NO_ROUTE)
+            j.update(sending=None)
+            if state in BACK:
+                j.update(state=BACK[state], retry_attempt=j.get("attempt", 1))
+            self.save(j, "send of '%s' held: %s" % (step, NO_ROUTE))
+            log(j["issue"], "%s not sent: connection %s rejected it before execution" % (step, route["id"]))
+            return
         except Error as e:
             if "invalid_goal" in str(e):
                 self.store.abandon(j["fire_id"], str(e)[:200])
                 return self.end(j, "failed", str(e)[:200])
-            if NO_ROUTE in str(e):
-                self.store.abandon(j["fire_id"], NO_ROUTE)
-                j.update(not_before=self.now() + 2 * self.cfg.get("poll_s", 30), sending=None)
-                if state in BACK:
-                    j.update(state=BACK[state], retry_attempt=j.get("attempt", 1))
-                self.save(j, "send of '%s' held: %s" % (step, NO_ROUTE))
-                log(j["issue"], "%s not sent: no connection can run it now, it waits for the default picked under Providers" % step)
-                return
             self.save(j, "send of '%s' raised" % step)
             log(j["issue"], "send of '%s' raised: %s" % (step, e))
             return
-        self.store.fired(j["fire_id"], r["runId"])
-        j.update(run=r["runId"], sending=None)
-        j.pop("handover", None)
-        self.save(j, "sent " + step)
-        log(j["issue"], "%s -> %s (run %s)%s" % (step, self.names.get(agent, agent[:8]), r["runId"],
-                                                  " " + args["model"] + "/" + args["thinkingLevel"] if "model" in args else "")
-            + (" on default %s, its own connection is off" % failover["id"] if failover else ""))
+        rid = r.get("runId") if isinstance(r, dict) else None
+        if not isinstance(rid, str) or not rid:
+            log(j["issue"], "%s returned no run id; awaiting confirmation" % step)
+            return
+        self.store.fired(j["fire_id"], rid)
+        self.ack_send(j, rid, "sent " + step)
+        log(j["issue"], "%s -> %s (run %s) %s%s on %s" % (step, self.names.get(agent, agent[:8]), rid, model,
+                                                          "/" + thinking if thinking else "", route["id"]))
 
     def message(self, j):
         if j["state"] == "building":
@@ -1460,29 +1530,44 @@ class Dispatcher:
             return proof_brief(j, j["pr"], j["head"], j["asks"])
         return (senior_brief if j.get("level") and not j.get("same_round") else fix_brief)(j, j["pr"], j["review"])
 
-    def recover_sending(self, j, immediate=True):
+    def ack_send(self, j, rid, why):
+        replanning = j["state"] == "returned" and j.get("sending") == "replan"
+        j.update(run=rid, sending=None)
+        j.pop("handover", None)
+        if replanning:
+            return self.record_replan(j, j.get("replans", 0) + 1)
+        self.save(j, why)
+
+    def recover_sending(self, j):
         if not j.get("fire_id") or not j.get("intent_at"):
-            return self.end(j, "blocked", "sending '%s' was cut off before its intent was recorded; whether it arrived is unknown, so it is not sent again" % j["sending"])
-        got = self.account("list_runs", {"agentId": j["agent"]})
+            if j["state"] in RUNNING:
+                why = "sending '%s' was cut off before its intent was recorded; reserved without replay" % j["sending"]
+                return self.to(j, "blocked", "blocked: " + why, reason=why, ended_at=ledger_store.now())
+            return
+        receipt = self.store.db.execute("SELECT run_id FROM fires WHERE id=?", (j["fire_id"],)).fetchone()
+        if receipt and receipt[0]:
+            return self.ack_send(j, receipt[0], "recovered run " + receipt[0])
+        try:
+            got = self.account("list_runs", {"agentId": j["agent"]})
+        except Error:
+            return
         runs = got.get("runs", []) if isinstance(got, dict) else got or []
+        if not isinstance(runs, list):
+            return
         known, since = self.store.known_run_ids(), j.get("intent_at")
-        mine = sorted((r for r in runs if isinstance(r, dict) and (r.get("runId") or r.get("id")) not in known
-                       and r.get("startedAt") and since and clocks.L.ts(r["startedAt"]) >= clocks.L.ts(since)),
-                      key=lambda r: clocks.L.ts(r["startedAt"]))
-        if mine:
-            rid = mine[0].get("runId") or mine[0].get("id")
+        mine = {rid for r in runs if isinstance(r, dict) and isinstance(rid := r.get("runId") or r.get("id"), str)
+                and rid and rid not in known and isinstance(r.get("startedAt"), str)
+                and clocks.L.ts(r["startedAt"]) and clocks.L.ts(r["startedAt"]) >= clocks.L.ts(since)}
+        if len(mine) == 1:
+            rid = mine.pop()
             self.store.fired(j["fire_id"], rid)
-            j.update(run=rid, sending=None)
-            self.save(j, "adopted run " + rid)
+            self.ack_send(j, rid, "adopted run " + rid)
             return log(j["issue"], "%s: run %s found in the run list" % (j["state"], rid))
-        if not immediate:
+        if j.get("lost_beats", 0) < LOST_BEATS:
             j["lost_beats"] = j.get("lost_beats", 0) + 1
-            if j["lost_beats"] < LOST_BEATS:
-                return self.save(j, "no run yet for '%s' (beat %d)" % (j["sending"], j["lost_beats"]))
-            self.store.abandon(j["fire_id"], "no run found after %d beats" % LOST_BEATS)
-            return self.transient(j, "'%s' went out without a run id and no run followed" % j["sending"])
-        self.store.abandon(j["fire_id"], "send interrupted before run id")
-        return self.transient(j, "send interrupted before run id")
+            if j["lost_beats"] == LOST_BEATS:
+                return self.save(j, "send outcome unknown; reserved without replay")
+            return self.save(j, "no run yet for '%s' (beat %d)" % (j["sending"], j["lost_beats"]))
 
     def finished_run(self, j):
         if j.get("run") is None and j.get("sending"):
@@ -1524,7 +1609,7 @@ class Dispatcher:
         return self.failed_attempt(j, why, "ended")
 
     def plan_limit_or_fail(self, j, why, error):
-        if pools.provider_of(self.cfg, j.get("agent")) == "claude":
+        if (j.get("route_provider") or pools.provider_of(self.cfg, j.get("agent"))) == "claude":
             return self.plan_limit(j, why, error)
         self.store.close_run(j["run"], "held", error=why[:200], **self.kept_tokens(j["run"]))
         now = self.now()
@@ -1593,7 +1678,7 @@ class Dispatcher:
         return {"tokens_in": row[0], "tokens_out": row[1], "cache_read": row[2]} if row else {}
 
     def limit_until(self, j, error, now):
-        own = (self.failover.get(j.get("agent")) or {}).get("id") or self.runs_on.get(j.get("agent"))
+        own = j.get("route_connection")
         at = renewal.limited_until(self.connections, now, [own], with_default=False) if own else \
             renewal.limited_until(self.connections, now)
         at = at or renewal.resets_in_text(error, now)
@@ -1666,7 +1751,7 @@ class Dispatcher:
         return None
 
     def lost_run(self, j):
-        return self.recover_sending(j, immediate=False)
+        return self.recover_sending(j)
 
     def not_met_reason(self, j, out):
         if j.get("not_met") and not final_line(out, ("BLOCKED:",)):
@@ -2344,24 +2429,38 @@ class Dispatcher:
         now = self.now()
         if self.runs_on_at is not None and now - self.runs_on_at < RUNS_ON_TTL_S:
             return set(self.runs_on.values())
-        found, unknown = {}, set()
+        found, models, defaults, unknown = {}, {}, set(), set()
         for t in pools.types(self.cfg).values():
             for c in t.get("coworkers", []):
+                agent = c["id"]
                 try:
-                    runs_on = (self.account("get_agent", {"agentId": c["id"]}) or {}).get("runsOn")
+                    coworker = self.account("get_agent", {"agentId": agent})
+                    runs_on = coworker.get("runsOn") if isinstance(coworker, dict) else None
                 except (Error, KeyError, TypeError, ValueError):
-                    unknown.add(c["id"])
+                    unknown.add(agent)
                     continue
-                conn = runs_on.get("connectionId") if isinstance(runs_on, dict) else None
-                if isinstance(conn, str) and conn:
-                    found[c["id"]] = conn
+                if not isinstance(runs_on, dict) or "runsOn" in (coworker.get("unavailable") or ()):
+                    unknown.add(agent)
+                    continue
+                if conn := provider_routes.wire_id(runs_on.get("connectionId"), provider_routes.CONNECTION):
+                    found[agent] = conn
+                if isinstance(runs_on.get("model"), str):
+                    models[agent] = runs_on["model"]
+                if runs_on.get("followsWorkspaceDefault") is True:
+                    defaults.add(agent)
         self.runs_on, self.runs_on_unknown, self.runs_on_at = found, unknown, None if unknown else now
+        self.agent_models, self.route_defaults = models, defaults
         return set(found.values())
 
     def renewal_hold(self):
+        previous = self.route_inventory
+        self.route_inventory = None
         try:
             self.connections = None
             answer = self.connections = self.account("list_ai_connections", {})
+            self.route_inventory = provider_routes.inventory(answer, self.off_connections)
+            if self.route_inventory != previous:
+                self.runs_on_at = None
             used = self.used_connections()
             limit = int((self.cfg.get("clocks") or {}).get("run_limit_s", 2700)) // 60 + 5
             is_due = renewal.due(answer, limit, used)
@@ -2545,7 +2644,7 @@ class Dispatcher:
             log("-", "pass outage: %d jobs failed, counters kept" % len(raised))
         else:
             for j, _ in raised:
-                if j["errors"] >= 20 and self.now() - j["failing_since"] >= FAIL_AFTER_S and j["state"] not in END:
+                if j["errors"] >= 20 and self.now() - j["failing_since"] >= FAIL_AFTER_S and j["state"] not in END and not j.get("sending"):
                     self.end(j, "failed", "20 passes in a row failed in state %s: %s" % (j["state"], j["last_error"]))
         try:
             p = machine.path()

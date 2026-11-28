@@ -33,6 +33,9 @@ def max_jobs(cfg, worker):
 
 
 def provider_of(cfg, agent):
+    routed = (cfg.get("routed_providers") or {}).get(agent)
+    if routed:
+        return routed
     for t in types(cfg).values():
         for c in t.get("coworkers", []):
             if c.get("id") == agent:
@@ -71,7 +74,7 @@ def free_copies(cfg, worker, running, exclude=()):
     out = []
     off = set(cfg.get("off_agents") or ())
     for c in [c for c in t["coworkers"] if c["id"] not in exclude and c["id"] not in off]:
-        if cfg.get("held_plan") and (c.get("provider") or "claude") == "claude":
+        if cfg.get("held_plan") and ((cfg.get("routed_providers") or {}).get(c["id"]) or c.get("provider") or "claude") == "claude":
             continue
         taken = {1 if k is None else k for i, k in running if i == c["id"]}
         most = copies(cfg, c)

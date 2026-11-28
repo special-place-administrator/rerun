@@ -95,9 +95,12 @@ class World:
             return [] if self.hide_runs else [{"runId": r, "status": "running", "startedAt": iso(self.sent_at[r])}
                                               for r, a in reversed(self.order) if a == args["agentId"]]
         if tool == "list_ai_connections":
-            return {"connections": [{"id": "c1", "provider": "claude", "isDefault": True, "connected": True}]}
+            return {"default": {"connectionId": "c1", "model": "claude-default"}, "connections": [
+                {"id": "c1", "provider": "claude", "isDefault": True, "connected": True, "credentialRejected": False,
+                 "models": ["claude-default", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"]}]}
         if tool == "get_agent":
-            return {"id": args["agentId"], "soul": self.souls.get(args["agentId"])}
+            return {"id": args["agentId"], "soul": self.souls.get(args["agentId"]),
+                    "runsOn": {"connectionId": "c1", "model": "claude-default", "followsWorkspaceDefault": True}}
         if tool == "update_agent":
             self.souls[args["agentId"]] = args["soul"]
             self.soul_updates.append((args["agentId"], args["soul"]))
@@ -920,15 +923,16 @@ class Restart(Base):
         self.assertEqual(self.state(), "building")
         self.assertEqual(self.w.rows("SELECT run_id, status FROM fires")[0], ("run1", "running"))
 
-    def test_send_never_found_in_three_beats_is_abandoned_and_goes_back_as_transient(self):
+    def test_send_not_found_in_three_beats_stays_reserved_without_retry(self):
         self.w.cut_off_next_send = True
         self.w.hide_runs = True
         self.tick()
         self.tick(2)
         self.assertEqual(self.state(), "building")
         self.tick()
-        self.assertEqual(self.state(), "queued")
-        self.assertEqual(self.w.rows("SELECT status FROM fires")[0][0], "lost")
+        self.assertEqual(self.state(), "building")
+        self.assertEqual(self.w.rows("SELECT status FROM fires")[0][0], "intent")
+        self.assertEqual(self.d.store.get_job("5")["lost_beats"], 3)
         self.assertEqual(len(self.w.sends), 1)
 
 

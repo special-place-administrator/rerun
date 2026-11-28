@@ -62,7 +62,7 @@ class Replan(Base):
         self.tick(3)
         self.assertEqual(len(self.planner_sends()), 2)
 
-    def test_a_send_that_raised_is_not_counted_and_is_tried_again(self):
+    def test_a_send_that_raised_is_counted_once_after_its_run_is_recovered(self):
         self.tick()
         self.w.finish("b1", "BLOCKED: plan: a file outside its paths")
         self.w.cut_off_next_send = False
@@ -80,16 +80,20 @@ class Replan(Base):
         self.assertNotIn("replans", self.data())
         self.tick()
         self.assertEqual(self.data()["replans"], 1)
-        self.assertEqual(len(self.planner_sends()), 2)
+        self.assertEqual(len(self.planner_sends()), 1)
 
-    def test_a_re_plan_the_engine_refuses_four_times_waits_with_clean_beats_and_goes_once_when_it_can_run(self):
+    def test_a_refused_replan_stays_parked_until_the_config_changes(self):
         original, refused, beats = self.w.account, [], []
+        repaired = []
 
         def refuse(tool, args, **kw):
-            if tool == "send_message" and args["agentId"] in ("p1", "p2") and len(refused) < 4:
+            if tool == "send_message" and args["agentId"] in ("p1", "p2") and not repaired:
                 refused.append(args["agentId"])
                 hub_tool_error(engine_refusal("Refusal %d, worded anew by a newer engine" % len(refused)))(tool, args)
-            return original(tool, args, **kw)
+            reply = original(tool, args, **kw)
+            if tool == "list_ai_connections" and repaired:
+                reply["connections"][0]["models"].append("claude-repaired")
+            return reply
 
         self.w.account = refuse
         with unittest.mock.patch.object(D.Dispatcher, "beat_end", lambda d, clean: beats.append(clean)):
@@ -98,12 +102,11 @@ class Replan(Base):
             self.tick()
             self.tick()
             self.assertEqual(len(refused), 1)
-            for _ in range(20):
-                if len(refused) >= 4:
-                    break
+            for _ in range(4):
                 self.w.clock += 300
                 self.tick()
-            self.assertEqual((len(refused), self.state(), self.planner_sends(), self.data().get("replans"), self.data().get("sending")), (4, "returned", [], None, None))
+            self.assertEqual((len(refused), self.state(), self.planner_sends(), self.data().get("replans"), self.data().get("sending")), (1, "returned", [], None, None))
+            repaired.append(True)
             self.w.clock += 300
             self.tick(3)
         self.assertEqual((len(self.planner_sends("p1")), self.data()["replans"], self.state()), (1, 1, "returned"))
@@ -128,6 +131,7 @@ class Replan(Base):
         self.assertEqual(named({"code": "invalid_goal", "error": "x"}), (True, False))
         self.assertEqual(named({"error": "invalid_goal: lastLineForms is empty"}), (True, False))
         self.assertEqual(named({"code": "", "error": "No connection can run this coworker now"}), (False, True))
+        self.assertEqual(named({"error": "Timeout after receiving: No connection can run this coworker now"}), (False, False))
 
     def test_a_re_plan_never_goes_to_a_planner_without_issue_access(self):
         self.tick()
