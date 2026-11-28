@@ -80,6 +80,7 @@ ROUTE_UNKNOWN = "coworker connection unknown: re-checks next tick"
 NO_PROVIDER = "no enabled provider"
 NO_WORKING_PROVIDER = "no working provider"
 NO_ROUTE = "no_usable_connection"
+AUTH_REJECTED = "Provider credentials were rejected for the selected connection."
 ORDER_VIEW_S = 300
 DRAIN_MAX_S = 3 * 3600
 MAX_TAKES = 3
@@ -969,6 +970,8 @@ class Dispatcher:
             except Error as e:
                 log(j["issue"], "stop: run %s not cancelled yet, tried again next beat: %s" % (run, e))
                 continue
+            if c.get("runId") == run and self.finish_credential_failure(j, c):
+                continue
             self.store.close_run(run, "cancelled", error="stopped by the owner", **self.kept_tokens(run))
             log(j["issue"], "stopped by the owner: run %s cancelled (wasRunning %s)" % (run, c.get("wasRunning")))
             self.cancel_job(j)
@@ -1128,10 +1131,10 @@ class Dispatcher:
         return None
 
     def retaken(self, old):
-        if old.get("sending"):
+        if old.get("sending") or old.get("credential_failure"):
             return False
         if old["state"] == "cancelled":
-            return self.work is not None and old["issue"] in self.work["issues"]
+            return self.work is not None and old["issue"] in self.work["issues"] and self.retry_result_allows_replay(old)
         return old["state"] in END and bool(old.get("relabelled"))
 
     def work_rank(self, rows, key):
@@ -1639,6 +1642,8 @@ class Dispatcher:
         r = self.account("get_run", {"agentId": j["agent"], "runId": j["run"]})
         if r.get("status") == "running":
             return self.clock_check(j, r)
+        if self.finish_credential_failure(j, r):
+            return None
         j.setdefault("warm", {})[j["agent"]] = [j["copy"], self.now()]
         j["handover"] = None if r.get("status") == "done" else r.get("handoverPath")
         self.record_tokens(j, r)
@@ -1671,6 +1676,32 @@ class Dispatcher:
         if clocks.klass(kind, row) == "plan_limit":
             return self.plan_limit_or_fail(j, why, str(r.get("error") or "-"))
         return self.failed_attempt(j, why, "ended")
+
+    def finish_credential_failure(self, j, r):
+        code = r.get("errorCode")
+        legacy_rejection = code is None and r.get("error") == AUTH_REJECTED
+        if r.get("status") != "error" or not (code in ("provider_unauthorized", "provider_auth_renewed") or legacy_rejection):
+            return False
+        why = "Provider authentication failed after run %s was accepted; not resent" % j["run"]
+        self.record_tokens(j, r)
+        ended = r.get("finishedAt")
+        self.store.close_run(j["run"], "error", at=ended if isinstance(ended, str) and ended else None,
+                             error=why, **self.kept_tokens(j["run"]))
+        j.pop("retry_attempt", None)
+        self.end(j, "failed", why, credential_failure=True, not_before=None, handover=None)
+        return True
+
+    def retry_result_allows_replay(self, j):
+        run = j.get("run")
+        if not j.get("retry_attempt") or not run:
+            return True
+        try:
+            r = self.account("get_run", {"agentId": j["agent"], "runId": run})
+        except Error:
+            return False
+        if not isinstance(r, dict) or r.get("runId") != run or r.get("status") not in ("error", "done", "cancelled"):
+            return False
+        return not self.finish_credential_failure(j, r)
 
     def plan_limit_or_fail(self, j, why, error):
         if (j.get("route_provider") or pools.provider_of(self.cfg, j.get("agent"))) == "claude":
@@ -1998,6 +2029,8 @@ class Dispatcher:
         if st == "queued" and (not self.taking or j["issue"] in self.deferred_starts):
             return
         if st in states.QUEUE and self.cfg.get("one_file_one_job") and self.file_holder(j["issue"], j.get("paths") or [], stage=st):
+            return
+        if st in states.QUEUE and not self.retry_result_allows_replay(j):
             return
         if st == "queued" and proven_line(j.get("body")):
             if self.take(j):

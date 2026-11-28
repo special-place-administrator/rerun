@@ -83,6 +83,7 @@ export async function startRun(agentId: string, sessionId: string, id: string = 
         startedAt: nowIso(),
         finishedAt: null,
         error: null,
+        errorCode: null,
         initiatorAgentId: null,
         initiatorRunId: null,
         initiatorSessionId: null,
@@ -197,9 +198,9 @@ export async function finishRun(agentId: string, id: string, usage: UsageTokens 
     }).where(eq(runs.id, id))
 }
 
-export async function failRun(agentId: string, id: string, error: string): Promise<void> {
+export async function failRun(agentId: string, id: string, error: string, errorCode: string | null = null): Promise<void> {
     const { db } = await getSystemDb(agentId)
-    await db.update(runs).set({ status: 'error', finishedAt: nowIso(), error, goalState: goalUnchecked }).where(eq(runs.id, id))
+    await db.update(runs).set({ status: 'error', finishedAt: nowIso(), error, errorCode, goalState: goalUnchecked }).where(eq(runs.id, id))
 }
 
 export async function cancelRun(agentId: string, id: string): Promise<void> {

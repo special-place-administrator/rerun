@@ -399,7 +399,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
                 await repairBoxDefault(refusedOn).catch(err => logger.warn({ err: String(err), connection: refusedOn.id }, 'box default repair failed'))
             }
             if (settlement.messages) for (const message of redactSecretsDeep(canonicalizeHitlNames(settlement.messages), runSecrets(agent))) await appendMessage(agent.id, sessionId, message).catch(() => {})
-            await failRun(agent.id, run.id, errorMessage).catch(() => {})
+            await failRun(agent.id, run.id, errorMessage, errorCode).catch(() => {})
             outcome = { kind: 'error', error: errorMessage, errorCode }
         }
 

@@ -136,6 +136,9 @@ describe('Factory account send engine invocation', () => {
         routerStatus = 401
         const sent = await send({ connectionId: routerId })
         expect(sent.run).toMatchObject({ status: 'error', provider: 'openrouter', model: originalModel, error: 'Provider credentials were rejected for the selected connection.' })
+        const result = await app.request(`/agents/${worker}/runs/${sent.run!.id}`)
+        expect(result.status).toBe(200)
+        expect(await result.json()).toMatchObject({ id: sent.run!.id, status: 'error', errorCode: 'provider_unauthorized' })
         expect(sent.run?.error).not.toContain(key)
         expect(sent.stream).not.toContain(key)
         expect(requests.map(x => x.host)).toEqual(['openrouter.ai'])

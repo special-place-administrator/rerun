@@ -51,6 +51,7 @@ export const runs = sqliteTable('runs', {
     startedAt: text('started_at').notNull(),
     finishedAt: text('finished_at'),
     error: text('error'),
+    errorCode: text('error_code'),
     initiatorAgentId: text('initiator_agent_id'),
     initiatorRunId: text('initiator_run_id'),
     initiatorSessionId: text('initiator_session_id'),

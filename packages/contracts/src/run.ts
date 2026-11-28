@@ -23,6 +23,7 @@ export const runSchema = z.object({
     startedAt: z.string(),
     finishedAt: z.string().nullable(),
     error: z.string().nullable(),
+    errorCode: z.string().nullable().optional(),
     initiatorAgentId: z.string().nullable().optional(),
     initiatorRunId: z.string().nullable().optional(),
     initiatorSessionId: z.string().nullable().optional(),
