@@ -16,8 +16,8 @@ vi.mock('../lib/logger.js', () => {
 })
 
 const { afterEach, beforeEach, describe, expect, it } = await import('vitest')
-const { mkdir, rm } = await import('node:fs/promises')
-const { connectionDir, connectionEnvPath } = await import('../config/paths.js')
+const { createConnection } = await import('./store.js')
+const { connectionEnvPath } = await import('../config/paths.js')
 const { readEnvFile, writeEnvFile } = await import('../lib/env-file.js')
 const { acquireClaudeLease, claudeSignInLeft, claudeTokenOutlived, ensureFreshClaudeToken } = await import('./claude-token.js')
 const { forgetCredentialRejected, isCredentialRejected, recordCredentialRejected } = await import('./credential-rejections.js')
@@ -33,10 +33,9 @@ function answer(body: unknown, ok = true, status = ok ? 200 : 400) {
 }
 
 async function connection(env: Record<string, string>, id = 'claudecnx') {
-    await rm(connectionDir(id), { recursive: true, force: true })
-    await mkdir(connectionDir(id), { recursive: true })
+    const live = await createConnection({ name: 'Claude', provider: 'claude', models: [], keys: env }, id)
     await writeEnvFile(connectionEnvPath(id), { ...env, UNRELATED: 'kept' })
-    return { id, config: { name: 'Claude', provider: 'claude', models: [], extraModels: [], createdAt: '' }, env: { ...env } } as any
+    return live
 }
 
 function expiring(minutesLeft: number) {

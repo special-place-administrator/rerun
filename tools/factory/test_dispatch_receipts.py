@@ -52,6 +52,20 @@ class Receipts(Base):
         self.assertEqual((len(self.w.sends), self.w.cancels), (1, []))
         self.assertEqual(lookups, [])
 
+    def test_withdraw_and_restore_cannot_release_an_unacknowledged_delivery(self):
+        job = self.start_uncertain()
+        self.w.unlabelled.add(5)
+        self.tick(10)
+        self.w.unlabelled.clear()
+        self.tick(3, fresh=True)
+        self.assertEqual((len(self.w.sends), self.w.cancels), (1, []))
+        self.assertEqual(self.d.unresolved(), {'b1'})
+        self.assertEqual(self.job(5)['fire_id'], job['fire_id'])
+        self.d.store.fired(job['fire_id'], 'run1')
+        self.tick(fresh=True)
+        self.assertEqual((self.job(5)['run'], self.job(5)['sending']), ('run1', None))
+        self.assertEqual((len(self.w.sends), self.w.cancels), (1, []))
+
     def test_queue_clear_cannot_turn_a_foreign_fire_into_a_receipt(self):
         self.tick()
         owner = self.job(5)

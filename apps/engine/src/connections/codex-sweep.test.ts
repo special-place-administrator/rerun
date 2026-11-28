@@ -43,6 +43,27 @@ describe('sweepCodexHome', () => {
         expect((await readdir(codexHomeDir(CODEX_ID))).sort()).toEqual(['auth.json', 'config.toml', 'skills'])
     })
 
+    it('sweeps the replacement home and drops retired auth without removing legacy config', async () => {
+        const { updateConnectionKeys } = await import('./store.js')
+        const { getConnection } = await import('./registry.js')
+        const rotate = async () => {
+            await updateConnectionKeys(CODEX_ID, { set: { CODEX_OAUTH_TOKEN: 'fixture' }, remove: [] })
+            const { codexGeneration } = await getConnection(CODEX_ID)
+            const home = codexHomeDir(CODEX_ID, codexGeneration)
+            await mkdir(resolve(home, 'sessions'), { recursive: true })
+            await writeFile(resolve(home, 'auth.json'), 'fixture')
+            return home
+        }
+        const retired = await rotate()
+        const current = await rotate()
+        await sweepCodexHome(CODEX_ID)
+        expect(existsSync(resolve(current, 'sessions'))).toBe(false)
+        expect(existsSync(resolve(current, 'auth.json'))).toBe(true)
+        expect(existsSync(retired)).toBe(false)
+        expect(existsSync(codexAuthPath(CODEX_ID))).toBe(false)
+        expect(existsSync(resolve(codexHomeDir(CODEX_ID), 'config.toml'))).toBe(true)
+    })
+
     it('forgets the threads of the connection it sweeps', async () => {
         rememberCodexThread('agent', 'session', { threadId: 'thread-1', connectionId: CODEX_ID, throughMessageId: 'msg-1' })
         await sweepCodexHome(CODEX_ID)

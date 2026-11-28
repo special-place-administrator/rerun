@@ -13,14 +13,16 @@ import { customDiscoveredModels } from './custom-catalog.js'
 import { providerDiscoveredModels } from './provider-catalog.js'
 import type { LoadedConnection } from './types.js'
 
+export const CODEX_GENERATION_KEY = 'RERUN_INTERNAL_CODEX_GENERATION'
+
 export function connectionExists(id: string): boolean {
     return existsSync(connectionConfigPath(id))
 }
 
 export async function loadConnectionFromDisk(id: string): Promise<LoadedConnection> {
     const config = connectionConfigSchema.parse(JSON.parse(await readFile(connectionConfigPath(id), 'utf8')))
-    const connEnv = await readEnvFile(connectionEnvPath(id))
-    return { id, config, env: connEnv }
+    const { [CODEX_GENERATION_KEY]: codexGeneration, ...env } = await readEnvFile(connectionEnvPath(id))
+    return { id, config, env, codexGeneration }
 }
 
 export async function listConnectionIds(): Promise<string[]> {

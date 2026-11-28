@@ -106,6 +106,36 @@ class BlockedIntentDrain(Pair):
         self.assertEqual(self.d.control(), "DRAINING")
         self.assertEqual(self.w.sends, [])
 
+    def check_replan_marker(self, repo):
+        line = self.d.lines.get(repo) or self.d.open(repo)
+        world = self.worlds[repo]
+        world.issues.clear()
+        at = D.iso(self.w.clock)
+        fid = line.store.intent('5', '', 'replan', coworker='B1', at=at)
+        run = world.account('send_message', {'agentId': 'b1', 'message': 'synthetic re-plan', 'waitSeconds': 0})['runId']
+        line.store.fired(fid, run)
+        line.store.put_job('5', 'returned', dict(issue=5, state='returned', reason='withdrawn', agent='b1',
+                                                  replan_run=run, run=run, fire_id=fid, relabelled=True, commented=True))
+        self.mark_update()
+        self.tick()
+        left = os.path.join(self.dir.name, 'drain-left')
+        with open(left) as count:
+            self.assertEqual(count.read().strip(), '1')
+        self.tick(fresh=True)
+        with open(left) as count:
+            self.assertEqual(count.read().strip(), '1')
+        world.finish('b1', 'done')
+        self.tick(2)
+        with open(left) as count:
+            self.assertEqual(count.read().strip(), '0')
+        self.assertEqual(world.rows('SELECT status FROM fires WHERE id=?', fid), [('done',)])
+
+    def test_update_marker_counts_active_replan_until_terminal(self):
+        self.check_replan_marker('o/r')
+
+    def test_update_marker_counts_finishing_replan_until_terminal(self):
+        self.check_replan_marker('p/q')
+
     def test_terminal_reservation_on_an_inactive_line_survives_restart(self):
         self.d.open("p/q")
         fid = self.block("p/q")
@@ -155,6 +185,35 @@ class BlockedIntentDrain(Pair):
         self.tick(fresh=True)
         self.assertEqual(self.d.control(), "DRAINING")
         self.assertEqual(self.d.lines["o/r"].unresolved(), {"b2"})
+
+    def test_reconcile_refuses_redirect_then_settles_only_the_direct_response(self):
+        from email.message import Message
+        from urllib.request import HTTPSHandler
+        from test_account_transport import Response
+
+        fid = self.block()
+        self.drain()
+        store = self.d.lines['o/r'].store
+        store.fired(fid, 'synthetic-run')
+        url = 'https://account.invalid/mcp'
+        rpc = D.make_account(url, 'fixture-only')
+        calls = []
+        def transport(handler, req):
+            calls.append(req.full_url)
+            headers = Message()
+            if len(calls) == 1:
+                headers['Location'] = 'https://other.invalid/mcp'
+                return Response(io.BytesIO(b''), headers, req.full_url, 302)
+            body = {'result': {'content': [{'type': 'text', 'text': json.dumps({'runId': 'synthetic-run', 'status': 'done'})}]}}
+            return Response(io.BytesIO(json.dumps(body).encode()), headers, req.full_url, 200)
+
+        with mock.patch.object(HTTPSHandler, 'https_open', transport):
+            result = intent_drain.reconcile(store, rpc, self.decision(fid), self.cfg)
+            self.assertEqual((calls, result['outcome']), ([url], 'read_unavailable'))
+            self.assertEqual((store.get_job('5')['sending'], store.running()[0]['id']), ('build', fid))
+            result = intent_drain.reconcile(store, rpc, self.decision(fid), self.cfg)
+            self.assertEqual((calls, result['outcome']), ([url, url], 'settled'))
+            self.assertIsNone(store.get_job('5')['sending'])
 
     def test_operator_refuses_unbound_wrong_running_empty_and_unavailable_reads(self):
         fid = self.block()

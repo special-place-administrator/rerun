@@ -63,6 +63,10 @@ Rules:
 An engine older than the data-dir it finds leaves it untouched and boots; `/health` reports
 `dataVersion` against `dataVersionTarget` and `GET /doctor` says what is wrong, read-only.
 
+### Codex sign-in rotation (v9)
+
+A connection without a generation marker still uses `connections/<id>/.codex`. An operator key update writes the new keys and an engine-owned generation marker in one atomic `.env` replacement. The next CLI and plan probe use a fresh `.codex-homes/<generation>`; the old CLI cannot write to the new sign-in's `auth.json` through its assigned home. Sessions, threads and per-home CLI settings are not carried across sign-ins. The marker is not a public key and is not returned in the connection environment. The idle sweep removes retired generation homes and the retired legacy auth file; v9 migration itself neither moves nor removes credentials. Do not run two engine writers on one data directory.
+
 ## CLI
 
 ```

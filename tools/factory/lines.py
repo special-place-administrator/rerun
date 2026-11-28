@@ -161,7 +161,7 @@ class Lines:
 
     def finishing(self):
         return [(r, n) for r, d in self.lines.items() if r != self.active
-                and (n := max(len(live(d)), len(intent_drain.blockers(d.store))))]
+                and (n := max(len(live(d)), d.drain_left()))]
 
     def drain_status(self):
         return intent_drain.status({r: d.store for r, d in self.lines.items()}, self.missing)
@@ -825,7 +825,7 @@ class Lines:
         self.drain()
         self.lines[self.active].once()
         for repo in [r for r in self.lines if r != self.active]:
-            if live(self.lines[repo]) or intent_drain.blockers(self.lines[repo].store):
+            if live(self.lines[repo]) or self.lines[repo].drain_left():
                 self.lines[repo].once()
             elif repo != self.home:
                 self.lines.pop(repo).close()

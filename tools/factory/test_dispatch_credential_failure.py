@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch
-from test_dispatch import Base, ready
+from test_dispatch import Base, T0, ready, run_shape
 
 
 class AcceptedCredentialFailure(Base):
@@ -89,6 +89,37 @@ class AcceptedCredentialFailure(Base):
         self.tick(3)
         self.assertEqual(self.attempts(), [("primary", "original")])
         self.assertEqual(self.state(5), "failed")
+
+    def watchdog_race(self, alternate):
+        self.reserve['connected'] = alternate
+        self.w.clock = T0
+        self.tick()
+        self.w.runs['run1'] = run_shape('run1', 7, T0)
+        self.tick()
+        self.w.clock += 601
+        original = self.account
+
+        def cancel(tool, args, **kw):
+            if tool == 'cancel_run':
+                self.w.cancels.append((args['agentId'], args['runId']))
+                self.w.runs['run1'] = {'status': 'error', 'errorCode': 'provider_unauthorized', 'inputTokens': 12, 'outputTokens': 4}
+                return dict(self.w.runs['run1'], runId='run1', wasRunning=True)
+            return original(tool, args, **kw)
+
+        with patch.object(self, 'account', cancel):
+            self.tick()
+        self.tick(3, fresh=True)
+        self.assertEqual(self.w.cancels, [('b1', 'run1')])
+        self.assertEqual(self.attempts(), [('primary', 'original')])
+        self.assertEqual(self.w.order, [('run1', 'b1')])
+        self.assertEqual(self.state(), 'failed')
+        self.assertEqual(self.w.rows("SELECT run_id,status,tokens_in,tokens_out FROM fires WHERE job='5'"), [('run1', 'error', 12, 4)])
+
+    def test_clock_cancel_auth_terminal_wins_with_same_route(self):
+        self.watchdog_race(False)
+
+    def test_clock_cancel_auth_terminal_wins_with_alternate(self):
+        self.watchdog_race(True)
 
     def test_stop_preserves_an_already_terminal_credential_failure(self):
         self.tick()

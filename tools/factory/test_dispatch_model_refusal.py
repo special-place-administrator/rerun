@@ -65,6 +65,15 @@ class ModelRefusal(T.Base):
         self.assertEqual(self.attempts, [("primary", "example/model-a", None), ("primary", "example/model-b", None)])
         self.assertEqual(self.fires(), [("example/model-a", "lost", None), ("example/model-b", "running", "run1")])
 
+    def test_engine_plan_substitution_does_not_disqualify_the_connection(self):
+        self.model = 'anthropic/claude-opus-5.5'
+        self.rows = [dict(row('primary', [self.model, 'zeta/trial']), provider='openrouter')]
+        self.reject = lambda args: self.preflight(dict(args, model='anthropic/claude-sonnet-5.5'))
+        self.tick()
+        self.tick(3, fresh=True)
+        self.assertEqual(self.attempts, [('primary', self.model, None), ('primary', 'zeta/trial', None)])
+        self.assertEqual(self.fires(), [(self.model, 'lost', None), ('zeta/trial', 'running', 'run1')])
+
     def test_tier_override_refusal_does_not_repeat_the_refused_model(self):
         premium = "anthropic/claude-opus-5.5"
         self.rows[0]["models"] = [self.model, premium]

@@ -16,8 +16,7 @@ import { claudeTokenOf, claudeTokenOutlived } from '../connections/claude-token.
 import { ensureCliAuth } from '../connections/cli-auth.js'
 import { syncCodexAuth } from '../connections/codex-auth.js'
 import { forgetCredentialRejected, recordCredentialRejected } from '../connections/credential-rejections.js'
-import { withConnectionLock } from '../connections/lock.js'
-import { findConnection } from '../connections/registry.js'
+import { forInvokedCredential } from '../connections/current-connection.js'
 import { recordRefusedModel } from '../connections/cli-models.js'
 import { refreshCodexPlanLimits } from '../connections/codex-plan-limits.js'
 import { armPlanLimitLatch, clearPlanLimitLatch } from '../connections/plan-limits.js'
@@ -279,6 +278,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
     let contextUsage: (() => ContextOccupancy | undefined) | undefined
     let quickReplies: (() => QuickRepliesCapture | undefined) | undefined
     let cliAuthP: Promise<() => void> | undefined
+    let updateInvoked: ReturnType<typeof forInvokedCredential> | undefined
     let spawnToken: string | undefined
     let codexThreadId: string | undefined
     let steps = 0
@@ -361,10 +361,10 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
             text = redactSecrets(settlement.text, runSecrets(agent))
             usage = settlement.usage
             costMicros = settlement.costMicros
-            if (connection) {
-                forgetCredentialRejected(connection.id)
-                clearPlanLimitLatch(connection.id)
-            }
+            if (updateInvoked) await updateInvoked(current => {
+                forgetCredentialRejected(current.id)
+                clearPlanLimitLatch(current.id)
+            }).catch(err => logger.warn({ err: String(err) }, 'connection health update failed'))
             outcome = { kind: 'done' }
         } else if (settlement.kind === 'cancelled') {
             forgetCodexThread(agent.id, sessionId)
@@ -386,18 +386,14 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
                 : redactSecrets(errorMessageOf(settlement.error), runSecrets(agent))
             forgetCodexThread(agent.id, sessionId)
             logger.error({ err: errorMessage, errorCode, agent: agent.id, run: run.id }, 'run error')
-            if (errorCode === RUN_ERROR_CODES.usageLimit && connection && connection.id !== RERUN_CONNECTION_ID) armPlanLimitLatch(connection.id)
-            if (credentialRejected && connection && connection.id !== RERUN_CONNECTION_ID) {
-                const invoked = connection
-                await withConnectionLock(invoked.id, async () => {
-                    if (await findConnection(invoked.id) === invoked) recordCredentialRejected(invoked.id)
-                }).catch(() => {})
-            }
-            if (errorCode === RUN_ERROR_CODES.modelNotInPlan && provider === 'codex' && connection) {
-                const refusedOn = connection
-                recordRefusedModel(refusedOn.id, model)
-                await repairBoxDefault(refusedOn).catch(err => logger.warn({ err: String(err), connection: refusedOn.id }, 'box default repair failed'))
-            }
+            if (updateInvoked && connection?.id !== RERUN_CONNECTION_ID) await updateInvoked(async current => {
+                if (errorCode === RUN_ERROR_CODES.usageLimit) armPlanLimitLatch(current.id)
+                if (credentialRejected) recordCredentialRejected(current.id)
+                if (errorCode === RUN_ERROR_CODES.modelNotInPlan && provider === 'codex') {
+                    recordRefusedModel(current.id, model)
+                    await repairBoxDefault(current)
+                }
+            }).catch(err => logger.warn({ err: String(err) }, 'connection health update failed'))
             if (settlement.messages) for (const message of redactSecretsDeep(canonicalizeHitlNames(settlement.messages), runSecrets(agent))) await appendMessage(agent.id, sessionId, message).catch(() => {})
             await failRun(agent.id, run.id, errorMessage, errorCode).catch(() => {})
             outcome = { kind: 'error', error: errorMessage, errorCode }
@@ -442,7 +438,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
     const keepCodexThread = async (): Promise<void> => {
         const throughMessageId = codexThreadId ? await lastMessageId(agent.id, sessionId) : undefined
         if (!codexThreadId || !throughMessageId) return forgetCodexThread(agent.id, sessionId)
-        rememberCodexThread(agent.id, sessionId, { threadId: codexThreadId, connectionId: connection?.id ?? RERUN_CONNECTION_ID, throughMessageId })
+        rememberCodexThread(agent.id, sessionId, { threadId: codexThreadId, connectionId: connection?.id ?? RERUN_CONNECTION_ID, generation: connection?.codexGeneration, throughMessageId })
     }
 
     setRunCancel(run.id, () => {
@@ -513,7 +509,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
         const [memories, mcpServers] = await Promise.all([memoriesP, mcpServersP, cliAuthP])
         const recall = recallSection(memories, history)
 
-        const resumeThreadId = provider === 'codex' ? codexThreadToResume(agent.id, sessionId, connection?.id ?? RERUN_CONNECTION_ID, await lastMessageId(agent.id, sessionId)) : undefined
+        const resumeThreadId = provider === 'codex' ? codexThreadToResume(agent.id, sessionId, connection?.id ?? RERUN_CONNECTION_ID, await lastMessageId(agent.id, sessionId), connection?.codexGeneration) : undefined
 
         const suffix = [recall, shared ? '' : userBlock(author?.name), userLanguageBlock(trigger.source === 'chat' ? trigger.userLanguage : undefined), nowBlock()].filter(Boolean).join('\n\n')
         const context = suffix ? [contextTextPart(suffix)] : []
@@ -543,6 +539,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
         const stepGuard = typeof compactAt === 'number' && !CLI_PROVIDERS.has(provider) ? stepContextGuard(ctx, undefined, systemText, toolPayloadChars(sentTools), compactAt, cached.messages.length - 1, onCompact) : undefined
 
         if (pinnedApiRoute && !await isCurrentApiRoute(pinnedApiRoute)) throw noUsableConnection(connection?.id, model)
+        updateInvoked = connection ? forInvokedCredential(connection) : undefined
         spawnToken = claudeTokenOf(connection)
         const resolvedModel = resolveModel(agent, undefined, tools, mcpServers, { system: systemText, screenshots: id => ctx.screenshots?.get(id), sessionId, goal: goalOption, compactAt, onCompact, handover, labels: sessionLabels({ agentId: agent.id, agentName: agent.config.name, sessionId, runId: run.id, jobRef: ctx.lineage?.jobRef, branch: ctx.lineage?.branch, copyIndex: ctx.lineage?.copyIndex }) })
         closeModel = resolvedModel.close

@@ -161,6 +161,19 @@ describe('Factory account send engine invocation', () => {
         expect((await send({ connectionId: routerId })).run).toMatchObject({ status: 'done', provider: 'openrouter', model: originalModel })
     })
 
+    it('does not clear the replacement rejection on an obsolete success', async () => {
+        beforeRouterResponse = async () => {
+            beforeRouterResponse = undefined
+            await updateConnectionKeys(routerId, { set: { OPENROUTER_API_KEY: 'synthetic-B' }, remove: [] })
+            routerStatus = 401
+            expect((await send({ connectionId: routerId })).run?.errorCode).toBe('provider_unauthorized')
+            routerStatus = 200
+        }
+        expect((await send({ connectionId: routerId })).run?.status).toBe('done')
+        expect(await inventory()).toEqual(expect.arrayContaining([expect.objectContaining({ id: routerId, connected: false, credentialRejected: true })]))
+        await updateConnectionKeys(routerId, { set: { OPENROUTER_API_KEY: key }, remove: [] })
+    })
+
     it('does not quarantine replacement credentials when the old request is rejected late', async () => {
         routerStatus = 401
         beforeRouterResponse = async () => {

@@ -790,6 +790,21 @@ describe('run loop paths', () => {
                 expect(isCredentialRejected(cnx.id)).toBe(false)
             })
 
+            it('does not clear the rejection of a token renewed in place', async () => {
+                const cnx = await claudeSignIn()
+                stream.parts = textTurn('previous sign-in succeeded')
+                stream.beforeStream = () => {
+                    cnx.env.CLAUDE_CODE_OAUTH_TOKEN = 'renewed-token'
+                    recordCredentialRejected(cnx.id)
+                }
+                try {
+                    expect((await run('late success', { override: { connectionId: cnx.id } })).outcome.kind).toBe('done')
+                    expect(isCredentialRejected(cnx.id)).toBe(true)
+                } finally {
+                    stream.beforeStream = null
+                }
+            })
+
             it('still flags the connection when the token it ran on is the current one', async () => {
                 const cnx = await claudeSignIn()
                 stream.parts = revoked()

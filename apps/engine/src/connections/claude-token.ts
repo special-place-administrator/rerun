@@ -2,7 +2,7 @@ import { connectionEnvPath } from '../config/paths.js'
 import { readEnvFile, writeEnvFile } from '../lib/env-file.js'
 import { logger } from '../lib/logger.js'
 import { forgetCredentialRejected, isCredentialRejected, recordCredentialRejected } from './credential-rejections.js'
-import { withConnectionLock } from './lock.js'
+import { forInvokedCredential } from './current-connection.js'
 import type { LoadedConnection } from './types.js'
 
 const CLAUDE_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
@@ -16,9 +16,9 @@ const TOKEN_KEY = 'CLAUDE_CODE_OAUTH_TOKEN'
 const REFRESH_KEY = 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN'
 const EXPIRES_KEY = 'CLAUDE_CODE_OAUTH_EXPIRES_AT'
 
-const inFlight = new Map<string, Promise<void>>()
-const leases = new Map<string, number>()
-const lastFailedAt = new Map<string, number>()
+const inFlight = new WeakMap<LoadedConnection, Promise<void>>()
+const leases = new WeakMap<LoadedConnection, number>()
+const lastFailedAt = new WeakMap<LoadedConnection, number>()
 
 function isTransient(status: number): boolean {
     return status === 429 || status >= 500
@@ -42,13 +42,17 @@ async function postRefresh(refreshToken: string): Promise<Response> {
 }
 
 async function refresh(connection: LoadedConnection, refreshToken: string): Promise<void> {
+    const updateInvoked = forInvokedCredential(connection)
     const res = await postRefresh(refreshToken)
     const data = (await res.json().catch(() => ({}))) as { access_token?: string; refresh_token?: string; expires_in?: number; error?: unknown; error_description?: unknown }
     if (!res.ok || !data.access_token) {
         const dead = res.status === 400 || res.status === 401
-        logger[dead ? 'error' : 'warn']({ connection: connection.id, status: res.status, error: data.error, description: data.error_description, hasAccessToken: !!data.access_token }, 'claude token refresh failed')
-        if (dead) recordCredentialRejected(connection.id)
-        lastFailedAt.set(connection.id, Date.now())
+        logger[dead ? 'error' : 'warn']({ connection: connection.id, status: res.status, hasAccessToken: !!data.access_token }, 'claude token refresh failed')
+        await updateInvoked(() => {
+            if (connection.env[REFRESH_KEY] !== refreshToken) return
+            if (dead) recordCredentialRejected(connection.id)
+            lastFailedAt.set(connection, Date.now())
+        })
         return
     }
     logger.info({ connection: connection.id, hasNewRefreshToken: !!data.refresh_token, expiresIn: data.expires_in ?? null }, 'claude token refresh response ok')
@@ -57,7 +61,8 @@ async function refresh(connection: LoadedConnection, refreshToken: string): Prom
     const nextRefresh = data.refresh_token ?? refreshToken
     const expiresAt = typeof data.expires_in === 'number' ? Date.now() + data.expires_in * 1000 : undefined
 
-    await withConnectionLock(connection.id, async () => {
+    await updateInvoked(async () => {
+        if (connection.env[REFRESH_KEY] !== refreshToken) return
         const path = connectionEnvPath(connection.id)
         const env = await readEnvFile(path)
         env[TOKEN_KEY] = nextToken
@@ -70,16 +75,15 @@ async function refresh(connection: LoadedConnection, refreshToken: string): Prom
         connection.env[REFRESH_KEY] = nextRefresh
         if (expiresAt !== undefined) connection.env[EXPIRES_KEY] = String(expiresAt)
         else delete connection.env[EXPIRES_KEY]
+        forgetCredentialRejected(connection.id)
+        lastFailedAt.delete(connection)
+        logger.info({ connection: connection.id, expiresAt }, 'claude token refreshed')
     })
-
-    forgetCredentialRejected(connection.id)
-    lastFailedAt.delete(connection.id)
-    logger.info({ connection: connection.id, expiresAt }, 'claude token refreshed')
 }
 
 export async function ensureFreshClaudeToken(connection: LoadedConnection | null): Promise<void> {
     if (!connection) return
-    const pending = inFlight.get(connection.id)
+    const pending = inFlight.get(connection)
     if (pending) return pending
 
     const refreshToken = connection.env[REFRESH_KEY]
@@ -96,8 +100,8 @@ export async function ensureFreshClaudeToken(connection: LoadedConnection | null
         return
     }
     if (msLeft > REFRESH_SKEW_MS) {
-        const leased = leases.get(connection.id) ?? 0
-        const failedAt = lastFailedAt.get(connection.id)
+        const leased = leases.get(connection) ?? 0
+        const failedAt = lastFailedAt.get(connection)
         const backingOff = failedAt !== undefined && Date.now() - failedAt < IDLE_RETRY_BACKOFF_MS
         if (leased > 0 || backingOff) {
             logger.debug({ connection: connection.id, minutesLeft: Math.round(msLeft / 60_000), leased, backingOff }, 'claude token: refresh deferred')
@@ -109,11 +113,11 @@ export async function ensureFreshClaudeToken(connection: LoadedConnection | null
 
     const task = refresh(connection, refreshToken)
         .catch(err => {
-            lastFailedAt.set(connection.id, Date.now())
+            lastFailedAt.set(connection, Date.now())
             logger.warn({ connection: connection.id, err: (err as Error).message }, 'claude token refresh skipped')
         })
-        .finally(() => inFlight.delete(connection.id))
-    inFlight.set(connection.id, task)
+        .finally(() => inFlight.delete(connection))
+    inFlight.set(connection, task)
     return task
 }
 
@@ -140,17 +144,17 @@ export function claudeTokenOutlived(connection: LoadedConnection | null, spawnTo
 
 export function acquireClaudeLease(connection: LoadedConnection | null): () => void {
     if (!connection) return () => {}
-    leases.set(connection.id, (leases.get(connection.id) ?? 0) + 1)
+    leases.set(connection, (leases.get(connection) ?? 0) + 1)
     let released = false
     return () => {
         if (released) return
         released = true
-        const left = (leases.get(connection.id) ?? 1) - 1
+        const left = (leases.get(connection) ?? 1) - 1
         if (left > 0) {
-            leases.set(connection.id, left)
+            leases.set(connection, left)
             return
         }
-        leases.delete(connection.id)
+        leases.delete(connection)
         void ensureFreshClaudeToken(connection)
     }
 }

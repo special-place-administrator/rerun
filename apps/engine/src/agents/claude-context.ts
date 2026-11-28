@@ -1,5 +1,7 @@
 import type { ContextOccupancy } from '@moldwright/contracts'
 import type { ClaudeCodeSettings, Query } from 'ai-sdk-provider-claude-code'
+import { forInvokedCredential } from '../connections/current-connection.js'
+import type { LoadedConnection } from '../connections/types.js'
 import { cliModelsFresh, recordCliModels } from '../connections/cli-models.js'
 import { planLimitWindowsFromClaude, recordPlanLimits, type ClaudePlanUsage } from '../connections/plan-limits.js'
 
@@ -49,7 +51,8 @@ async function withinTimeout<T>(task: Promise<T>): Promise<T | undefined> {
     }
 }
 
-export function claudeContextCapture(connectionId?: string, onCompact?: CompactListener, handover?: HandoverTarget): ClaudeContextCapture {
+export function claudeContextCapture(connection?: LoadedConnection, onCompact?: CompactListener, handover?: HandoverTarget): ClaudeContextCapture {
+    const update = connection ? forInvokedCredential(connection) : undefined
     let query: Query | undefined
     let snapshot: ContextOccupancy | undefined
     let compactions = 0
@@ -62,18 +65,18 @@ export function claudeContextCapture(connectionId?: string, onCompact?: CompactL
     }
 
     const capturePlanLimits = async (live: Query): Promise<void> => {
-        const readPlanUsage = connectionId ? planUsageReaderOf(live) : undefined
-        if (!connectionId || !readPlanUsage) return
+        const readPlanUsage = update ? planUsageReaderOf(live) : undefined
+        if (!update || !readPlanUsage) return
         const usage = await withinTimeout((async () => readPlanUsage({ skipBehaviors: true }))())
-        recordPlanLimits(connectionId, planLimitWindowsFromClaude(usage))
+        await update(current => recordPlanLimits(current.id, planLimitWindowsFromClaude(usage)))
     }
 
     const captureCliModels = async (live: Query): Promise<void> => {
-        if (!connectionId || cliModelsFresh(connectionId, CLI_MODELS_MAX_AGE_MS)) return
+        if (!connection || !update || cliModelsFresh(connection.id, CLI_MODELS_MAX_AGE_MS)) return
         try {
             const init = await live.initializationResult()
             const models = init.models.flatMap(model => [model.value, model.resolvedModel].filter((id): id is string => typeof id === 'string'))
-            recordCliModels(connectionId, models, init.claude_code_version ?? null, false)
+            await update(current => recordCliModels(current.id, models, init.claude_code_version ?? null, false))
         } catch {
         }
     }

@@ -127,9 +127,13 @@ def pinned_route_refusal(message, args):
         body = json.loads(message[len(prefix):])
     except ValueError:
         return False
-    error = (f"No connection can run this coworker now: {connection} cannot run {model}, "
-             "and the default picked under Providers cannot either. It runs once one of them is connected again.")
-    return body == {"code": NO_ROUTE, "error": error}
+    if not isinstance(body, dict) or body.keys() != {"code", "error"} or body["code"] != NO_ROUTE:
+        return False
+    prefix = f"No connection can run this coworker now: {connection} cannot run "
+    suffix = ", and the default picked under Providers cannot either. It runs once one of them is connected again."
+    text = body["error"]
+    return (isinstance(text, str) and text.startswith(prefix) and text.endswith(suffix)
+            and provider_routes.wire_id(text[len(prefix):-len(suffix)], provider_routes.MODEL) is not None)
 
 
 def legacy_route_refusal(payload):
@@ -970,9 +974,9 @@ class Dispatcher:
             except Error as e:
                 log(j["issue"], "stop: run %s not cancelled yet, tried again next beat: %s" % (run, e))
                 continue
-            if c.get("runId") == run and self.finish_credential_failure(j, c):
+            if not self.cancel_result(j, c):
                 continue
-            self.store.close_run(run, "cancelled", error="stopped by the owner", **self.kept_tokens(run))
+            self.store.close_run(run, c["status"], error="stopped by the owner", **self.kept_tokens(run))
             log(j["issue"], "stopped by the owner: run %s cancelled (wasRunning %s)" % (run, c.get("wasRunning")))
             self.cancel_job(j)
         self.clear_queue()
@@ -1401,7 +1405,7 @@ class Dispatcher:
         return "issue closed or the %s label removed" % self.label
 
     def stop_lost(self):
-        live = [j for j in self.jobs() if j["state"] not in END and not (self.settling_drain() and j.get("sending"))]
+        live = [j for j in self.jobs() if j["state"] not in END and not j.get("sending")]
         if not live:
             return
         labelled = {i["number"] for i in json.loads(self.gh(["issue", "list", "-R", self.repo, "--label", self.label, "--state", "open",
@@ -1424,10 +1428,13 @@ class Dispatcher:
                     continue
                 if j["state"] in RUNNING and j.get("run") and not j.get("sending"):
                     try:
-                        self.account("cancel_run", {"agentId": j["agent"], "runId": j["run"]})
+                        c = self.account("cancel_run", {"agentId": j["agent"], "runId": j["run"]})
                     except Error as e:
                         log(j["issue"], "cancel failed: %s" % e)
-                    self.store.close_run(j["run"], "cancelled", error=why[:200])
+                        continue
+                    if not self.cancel_result(j, c):
+                        continue
+                    self.store.close_run(j["run"], c["status"], error=why[:200], **self.kept_tokens(j["run"]))
                 j.update(relabelled=True, commented=True)
                 log(j["issue"], "stopped: %s" % why)
                 self.end(j, state, why)
@@ -1439,7 +1446,7 @@ class Dispatcher:
             return
         self.stop_lost()
         cands = [j for j in self.jobs() if j["state"] in ("blocked", "failed", "returned") and j.get("relabelled")
-                 and not (self.settling_drain() and j.get("sending")) and "closed_refs" not in self.store.get_all(str(j["issue"]))]
+                 and not j.get("sending") and "closed_refs" not in self.store.get_all(str(j["issue"]))]
         if not cands:
             return
         closed = {c["number"] for c in json.loads(self.gh(["issue", "list", "-R", self.repo, "--state", "closed",
@@ -1625,9 +1632,11 @@ class Dispatcher:
         if j.get("run") is None and j.get("sending"):
             return self.recover_sending(j)
         r = self.account("get_run", {"agentId": j["agent"], "runId": j["run"]})
+        if not isinstance(r, dict) or r.get("runId") != j["run"]:
+            return None
         if r.get("status") == "running":
             return self.clock_check(j, r)
-        if self.finish_credential_failure(j, r):
+        if r.get("status") not in intent_drain.TERMINAL or self.finish_credential_failure(j, r):
             return None
         j.setdefault("warm", {})[j["agent"]] = [j["copy"], self.now()]
         j["handover"] = None if r.get("status") == "done" else r.get("handoverPath")
@@ -1661,6 +1670,14 @@ class Dispatcher:
         if clocks.klass(kind, row) == "plan_limit":
             return self.plan_limit_or_fail(j, why, str(r.get("error") or "-"))
         return self.failed_attempt(j, why, "ended")
+
+    def cancel_result(self, j, row):
+        if not isinstance(row, dict) or row.get('runId') != j['run'] or row.get('status') not in intent_drain.TERMINAL:
+            return False
+        if self.finish_credential_failure(j, row):
+            return False
+        self.record_tokens(j, row)
+        return True
 
     def finish_credential_failure(self, j, r):
         code = r.get("errorCode")
@@ -1705,6 +1722,7 @@ class Dispatcher:
         ids = {n: a for a, n in self.names.items()}
         jobs = self.jobs()
         live = {j.get("run") for j in jobs if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
+        live.update(j["replan_run"] for j in jobs if j.get("replan_run"))
         for j in jobs:
             if j.get("sending"):
                 live.update(r[0] for r in self.store.db.execute(
@@ -1744,13 +1762,13 @@ class Dispatcher:
                 continue
             r = self.account("get_run", {"agentId": j["agent"], "runId": run}) or {}
             status = r.get("status")
-            if status == "running":
+            if r.get("runId") != run or status not in intent_drain.TERMINAL:
                 continue
             counts = planning.tokens(r)
             if counts is None:
                 log(j["issue"], "token counts of run %s unknown: left at 0" % run)
                 counts = {}
-            self.store.close_run(run, "done" if status == "done" else "error", **counts)
+            self.store.close_run(run, status, **counts)
 
     def record_tokens(self, j, r):
         ti, to = r.get("inputTokens"), r.get("outputTokens")
@@ -1821,8 +1839,10 @@ class Dispatcher:
         if kind != "CANCEL":
             return None
         c = self.account("cancel_run", {"agentId": j["agent"], "runId": j["run"]})
+        if not self.cancel_result(j, c) or c["status"] != "cancelled":
+            return None
         log(j["issue"], "%s; cancelled (wasRunning %s)" % (why, c.get("wasRunning")))
-        self.store.close_run(j["run"], "cancelled", error=why[:200])
+        self.store.close_run(j["run"], "cancelled", error=why[:200], **self.kept_tokens(j["run"]))
         self.strike(j, False)
         j["handover"] = r.get("handoverPath")
         return self.failed_attempt(j, why, "cancel")
@@ -2612,7 +2632,10 @@ class Dispatcher:
 
     def drain_left(self):
         sending = sum(j["state"] in RUNNING and bool(j.get("agent")) for j in intent_drain.jobs(self.store))
-        return len(self.ghosts()) - sending + len(intent_drain.blockers(self.store))
+        blockers = intent_drain.blockers(self.store)
+        reserved = {b['fire_id'] for b in blockers}
+        replans = sum(row['stage'] == 'replan' and row['id'] not in reserved for row in self.store.running())
+        return len(self.ghosts()) - sending + len(blockers) + replans
 
     def publish_drain_left(self, base, count):
         path = os.path.join(base, "drain-left")
