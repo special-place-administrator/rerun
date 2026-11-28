@@ -45,9 +45,9 @@ describe('dispatchAccountTool, what a coworker runs on', () => {
         await expect(dispatchAccountTool(workspaceActor(WORKSPACE_ID), 'list_ai_connections', {})).resolves.toEqual({
             default: { connectionId: 'claude-rerun', model: 'claude-opus-5-5', connectionName: 'Moldwright (person@example.com)' },
             connections: [
-                { id: 'codex-clem', name: 'Codex Clem', provider: 'codex', models: ['gpt-6-sol'], connected: true, isDefault: false, planLimits: null, signIn: null },
-                { id: 'claude-clem', name: 'Claude Clem', provider: 'claude', models: ['claude-opus-5-5'], connected: true, isDefault: false, planLimits: null, signIn: null },
-                { id: 'claude-rerun', name: 'Moldwright (person@example.com)', provider: 'claude', models: ['claude-opus-5-5'], connected: true, isDefault: true, planLimits: null, signIn: null },
+                { id: 'codex-clem', name: 'Codex Clem', provider: 'codex', models: ['gpt-6-sol'], connected: true, credentialRejected: false, isDefault: false, planLimits: null, signIn: null },
+                { id: 'claude-clem', name: 'Claude Clem', provider: 'claude', models: ['claude-opus-5-5'], connected: true, credentialRejected: false, isDefault: false, planLimits: null, signIn: null },
+                { id: 'claude-rerun', name: 'Moldwright (person@example.com)', provider: 'claude', models: ['claude-opus-5-5'], connected: true, credentialRejected: false, isDefault: true, planLimits: null, signIn: null },
             ],
         })
     })
@@ -61,26 +61,32 @@ describe('dispatchAccountTool, what a coworker runs on', () => {
         expect(answer.connections.map(c => [c.id, c.isDefault])).toEqual([['rerun', true], ['claude-clem', false]])
     })
 
-    it('carries the plan windows and the sign-in time left of a connection, and nothing more', async () => {
+    it('lists credential rejection independently of connected without leaking error or auth data', async () => {
         const window = { kind: 'weekly' as const, label: null, usedPercent: 62, resetsAt: '2026-11-17T10:00:00.000Z' }
-        vi.mocked(listConnections).mockResolvedValue({
-            connections: [{ ...connection('claude-clem', 'Claude Clem', 'claude', ['claude-opus-5-5']), planLimits: { windows: [window], capturedAt: '2026-11-13T20:00:00.000Z' }, signIn: { minutesLeft: 180, renewalDue: true } }],
+        const rejected = {
+            ...connection('claude-clem', 'Claude Clem', 'claude', ['claude-opus-5-5']),
+            credentialRejected: true,
+            error: 'synthetic-provider-error',
+            auth: { token: 'synthetic-auth-value' },
+            planLimits: { windows: [window], capturedAt: '2026-11-13T20:00:00.000Z' },
+            signIn: { minutesLeft: 180, renewalDue: true, token: 'synthetic-sign-in-value' },
+        }
+        vi.mocked(listConnections).mockResolvedValue({ connections: [rejected], default: null })
+
+        await expect(dispatchAccountTool(workspaceActor(WORKSPACE_ID), 'list_ai_connections', {})).resolves.toStrictEqual({
             default: null,
+            connections: [{
+                id: 'claude-clem',
+                name: 'Claude Clem',
+                provider: 'claude',
+                models: ['claude-opus-5-5'],
+                connected: true,
+                credentialRejected: true,
+                isDefault: false,
+                planLimits: { windows: [window], readAt: '2026-11-13T20:00:00.000Z' },
+                signIn: { minutesLeft: 180, renewalDue: true },
+            }],
         })
-
-        const answer = (await dispatchAccountTool(workspaceActor(WORKSPACE_ID), 'list_ai_connections', {})) as { connections: Record<string, unknown>[] }
-
-        expect(answer.connections[0]).toEqual({
-            id: 'claude-clem',
-            name: 'Claude Clem',
-            provider: 'claude',
-            models: ['claude-opus-5-5'],
-            connected: true,
-            isDefault: false,
-            planLimits: { windows: [window], readAt: '2026-11-13T20:00:00.000Z' },
-            signIn: { minutesLeft: 180, renewalDue: true },
-        })
-        expect(Object.keys(answer.connections[0]).sort()).toEqual(['connected', 'id', 'isDefault', 'models', 'name', 'planLimits', 'provider', 'signIn'])
     })
 
     it('moves a coworker pinned to Codex onto the Claude account it names, and reports what it runs on', async () => {

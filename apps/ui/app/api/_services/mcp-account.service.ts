@@ -602,6 +602,7 @@ export async function dispatchAccountTool(actor: Actor, name: string, args: Reco
                     provider: connection.provider,
                     models: connectionModels(connection),
                     connected: connection.connected,
+                    credentialRejected: connection.credentialRejected,
                     isDefault: effectiveDefault(workspaceDefault ?? null).connectionId === connection.id,
                     planLimits: connection.planLimits ? { windows: connection.planLimits.windows, readAt: connection.planLimits.capturedAt } : null,
                     signIn: connection.signIn ? { minutesLeft: connection.signIn.minutesLeft, renewalDue: connection.signIn.renewalDue } : null,
