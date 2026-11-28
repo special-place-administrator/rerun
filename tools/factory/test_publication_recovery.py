@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 
 import gate as G
 import review_fixture as RF
@@ -154,35 +155,75 @@ class Publication(Batch):
         self.r.tick()
         self.settled()
 
-    def test_isolated_publication_through_real_gate(self):
+    def gate_transport(self):
         head = self.repo.heads['A']
-        check = dict(id=61, name='checks', status='in_progress', conclusion=None, html_url='fixture/checks/61')
+        check = dict(id=61, name='checks', status='in_progress', conclusion=None, html_url='fixture/actions/runs/6/job/61')
         comments = []
         issue = {'body': '## Chunks\n- [ ] A. fixture | builder: code | test: factory A.py | done-test: python3 A.py | paths: A.py | max-lines: 30 | depends on: -'}
-        def api(path, paginate=False, jq='.[]'):
-            prefix = 'repos/' + self.repo.repo
-            self.assertTrue(path.startswith(prefix + '/'))
-            key = path[len(prefix):].split('?')[0]
-            if key == '/pulls/7':
-                return self.repo.get(key)
-            if key == '/pulls/7/files':
-                return [dict(filename='A.py', status='modified', additions=1, deletions=1)]
-            if key == '/pulls/7/commits':
-                return [{'sha': head}]
-            if key == '/issues/71':
-                return issue
-            if key == '/commits/%s/check-runs' % head:
-                return [check]
-            if key == '/issues/7/comments':
-                return comments
-            self.fail(path)
+        root = Path(self.d.name)
+        gh = root / 'gh'
+        gh.write_text(f'#!{sys.executable}\nimport json, pathlib, sys\n'
+                      'responses = json.loads(pathlib.Path(__file__).with_suffix(".json").read_text())\n'
+                      'print(responses[" ".join(sys.argv[1:])])\n')
+        gh.chmod(0o755)
+        self.enterContext(patch.dict(os.environ, dict(PATH=str(root) + os.pathsep + os.defpath, FACTORY_GH=str(gh),
+            FACTORY_DATA_DIR=str(root), FACTORY_WORK=str(root / 'work'),
+            FACTORY_REVIEWER_IDS=json.dumps(RF.IDS)), clear=True))
+
+        def snapshot():
+            repo = 'repos/' + self.repo.repo
+            rows = {'/pulls/7/files': [dict(filename='A.py', status='modified', additions=1, deletions=1)],
+                    '/pulls/7/commits': [{'sha': head}], '/issues/7/comments': comments}
+            answers = {'api --paginate --jq .[] ' + repo + path + '?per_page=100': '\n'.join(map(json.dumps, data))
+                       for path, data in rows.items()}
+            answers.update({'api ' + repo + '/pulls/7': json.dumps(self.repo.pulls[0]),
+                            'api ' + repo + '/issues/71': json.dumps(issue),
+                            'api --paginate --jq .check_runs[] ' + repo + '/commits/' + head + '/check-runs?per_page=100': json.dumps(check),
+                            'api ' + repo + ' --jq .default_branch': 'dev',
+                            'run view 6 -R ' + self.repo.repo + ' --log --job 61': 'OK'})
+            for ref in ('dev', self.repo.base):
+                answers['api -i -H Accept: application/vnd.github.raw+json ' + repo + '/contents/tools/factory/roster.json?ref=' + ref] = 'HTTP/2 404\n\n'
+            gh.with_suffix('.json').write_text(json.dumps(answers))
+
         def evaluate(op):
-            with patch.dict(os.environ, GATE_PUBLICATION=json.dumps(op)):
-                self.gates.append(op['sha'])
-                return 'success' if G.gate(op['repo'], op['number']) == 0 else None
+            snapshot()
+            self.gates.append(op['sha'])
+            return R.Runner.run_gate(self.r, op)
+
+        return evaluate, check, comments
+
+    def test_standalone_and_runner_require_the_same_journal_receipt(self):
+        with patch.object(self.r, 'run_gate', return_value=None):
+            self.r.tick()
+        op = R.PUB.load(self.r.st.get_all('71')[R.PUB.KEY])
+        evaluate, check, comments = self.gate_transport()
+        check.update(status='completed', conclusion='success')
+        comments.extend([RF.comment('LINUS', op['sha']), RF.comment('BRUCE', op['sha'], 1)])
+        for label, receipt, expected in [('valid', op['test'], True), ('conflicting', dict(op['test'], base=0), False)]:
+            with self.subTest(receipt=label):
+                self.r.st.set('71', 'receipt:A', json.dumps(receipt))
+                runner = evaluate(op)
+                standalone = subprocess.run([sys.executable, '-I', G.__file__, op['repo'], str(op['number'])],
+                                            env=dict(os.environ, FACTORY_PUBLICATION_DB=self.r.st.path),
+                                            capture_output=True, text=True, check=False)
+                print(f'{label}: Runner={runner!r} standalone={standalone.returncode}\n{standalone.stdout}', flush=True)
+                self.assertEqual((runner == 'success', standalone.returncode == 0), (expected, expected), standalone.stdout)
+                if expected:
+                    self.assertIn('FAIL_BEFORE PASS', standalone.stdout)
+                else:
+                    self.assertIn('receipt', standalone.stdout)
+
+    def test_isolated_publication_through_real_gate(self):
         self.test_command.side_effect = isolated_done_test
-        with patch.object(G, 'gh_json', api), patch.object(G.F, 'base_roster', return_value=None), RF.assignments(), patch.object(G.F, 'STATE', self.d.name):
-            self.r.run_gate = evaluate
+        self.publication_through_gate()
+
+    def test_recorded_publication_through_real_gate_with_fixture_test_result(self):
+        self.publication_through_gate()
+
+    def publication_through_gate(self):
+        head = self.repo.heads['A']
+        evaluate, check, comments = self.gate_transport()
+        with patch.object(self.r, 'run_gate', evaluate):
             self.r.tick()
             self.assertEqual(self.repo.writes, ['/git/refs', '/pulls'])
             self.reopen()
@@ -207,6 +248,38 @@ class Publication(Batch):
                 row = self.r.st.get_ready('71', chunk)
                 assert row is not None
                 self.assertEqual(row['state'], expected)
+
+    def test_receipt_reader_checks_the_original_fire_and_current_pr(self):
+        with patch.object(self.r, 'run_gate', return_value=None):
+            self.r.tick()
+        op = R.PUB.load(self.r.st.get_all('71')[R.PUB.KEY])
+        p = self.repo.pulls[0]
+        with patch.dict(os.environ, FACTORY_PUBLICATION_DB=self.r.st.path):
+            self.assertEqual(G.publication_receipt(op['repo'], 7, p), op)
+            for row, field, value in [(p, 'id', 55), (p, 'draft', True), (p, 'state', 'closed'), (p, 'title', 'other'),
+                                      (p, 'body', p['body'] + '\n'), (p['base'], 'ref', 'other'), (p['base'], 'sha', op['sha']),
+                                      (p['head'], 'sha', op['base']), (p['head']['repo'], 'full_name', 'other/repo'),
+                                      (p['user'], 'id', 45)]:
+                with self.subTest(field=field, value=value), patch.dict(row, {field: value}), self.assertRaises(G.NoAnswer):
+                    G.publication_receipt(op['repo'], 7, p)
+            changed = dict(op, fire=dict(op['fire'], run_id='other-run'))
+            R.PUB.store(self.r.st, changed)
+            with self.assertRaisesRegex(G.NoAnswer, 'fire'):
+                G.publication_receipt(op['repo'], 7, p)
+
+    def test_matching_records_still_need_isolated_exit_codes(self):
+        with patch.object(self.r, 'run_gate', return_value=None):
+            self.r.tick()
+        op = R.PUB.load(self.r.st.get_all('71')[R.PUB.KEY])
+        p = self.repo.pulls[0]
+        for change in ({'base': 0}, {'base': 126}, {'base': -1}, {'head': False}, {'head': 1}, {'verdict': 'fails_on_head'}):
+            with self.subTest(change=change), patch.dict(os.environ, FACTORY_PUBLICATION_DB=self.r.st.path):
+                op['test'] = dict(verdict='ok', base=1, head=0) | change
+                p['body'] = op['body'] = R.PB.handoff(op)
+                R.PUB.store(self.r.st, op)
+                self.r.st.set('71', 'receipt:A', json.dumps(op['test']))
+                with self.assertRaisesRegex(G.NoAnswer, 'done-test'):
+                    G.publication_receipt(op['repo'], 7, p)
 
     def test_settlement_requires_current_open_evidence(self):
         with patch.object(self.r.st, 'close_fire', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):

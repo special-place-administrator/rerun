@@ -442,6 +442,7 @@ class Runner:
 
     def run_gate(self, op):
         env = dict(os.environ, GATE_POST_STATUS='0', GATE_CMD='gate', FACTORY_GH='gh',
+                   FACTORY_PUBLICATION_DB=os.path.abspath(self.st.path),
                    GATE_PUBLICATION=json.dumps(op), FACTORY_WORK=os.path.join(os.environ.get('FACTORY_DATA_DIR', '/state'), 'work'))
         evaluated = subprocess.run([sys.executable, os.path.join(HERE, 'gate.py'), op['repo'], str(op['number'])],
                                    env=env, capture_output=True, text=True, timeout=600)

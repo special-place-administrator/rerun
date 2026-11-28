@@ -43,9 +43,8 @@ class TestBuilderFromLedger(unittest.TestCase):
         self.assertIn("builder not bound", line)
 
     def test_job_branch_of_another_issue_is_not_bound(self):
-        line = reviews("factory/job-71", "Job: special-place-ai-heaven/rerun#78, chunk O1", CHUNKS, ["LINUS"])
-        self.assertTrue(line.startswith("REVIEWS FAIL"), line)
-        self.assertIn("builder not bound", line)
+        with self.assertRaisesRegex(G.NoAnswer, 'recorded one-shot branch'):
+            reviews("factory/job-71", "Job: special-place-ai-heaven/rerun#78, chunk O1", CHUNKS, ["LINUS"])
 
     def test_chunk_branch_keeps_its_line_builder(self):
         line = reviews("chunk/78-O2", "Job: special-place-ai-heaven/rerun#78, chunk O2", CHUNKS, ["HOPPER"])

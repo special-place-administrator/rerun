@@ -32,6 +32,14 @@ sudo docker compose -f deploy/vps/stub-model.yml up -d
 
 The runner needs to be up for step 6, since the key reaches only that container.
 
+If you enable a build trigger, set `FACTORY_REVIEWER_IDS` in the operator-owned `deploy/vps/.env` read by Compose. Use a single-quoted JSON object mapping uppercase reviewer roles to their assigned GitHub numeric account IDs. Each role needs a distinct positive integer, not a login name, a string or the publisher's account. Do not commit the assignments. Recreate the service with the command below after changing them.
+
+Compose passes the value through; it assigns no reviewers itself. An unset or empty map authorizes nobody. An invalid map, a missing required reviewer or a review by the wrong account cannot pass the gate or earn build credit.
+
+For a Factory job PR, standalone `gate <repo> <PR>` (also called by `merge-dev`) needs the **same current Runner SQLite ledger**. By default it uses `store_file` in the installed `tools/factory/runner.json` (`/state/ledger.db` in this service). For a separate gate process, expose the trusted ledger directory read-only, including its WAL and shared-memory files. If mounted elsewhere, set `FACTORY_PUBLICATION_DB` to the absolute ledger path in that process's environment. Supply the same reviewer assignments there. Never use a PR checkout, an exported receipt, a stale database copy or dispatcher state as the source.
+
+The reader does not initialize or migrate the ledger. A missing ledger, legacy job branch, invalid receipt or PR that no longer matches the recorded publication holds the gate. Neither PR text nor CI logs can replace that receipt. CI, review and scope checks still apply.
+
 ```sh
 sudo docker compose -f deploy/vps/factory-runner.yml up -d
 ```

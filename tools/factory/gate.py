@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-import fnmatch, json, os, re, subprocess, sys
+import fnmatch, json, os, re, sqlite3, subprocess, sys
+from contextlib import closing
+from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import publication
+import publish
+import trigger
 import authors
 import cutshape
 import factory as F
@@ -253,13 +257,59 @@ def chunk_limits(full, n, jobrepo, jobn, ids):
     return why
 
 
-RECEIPT_RE = re.compile(r"^\s*Receipt (\w+): done-test (\w+) \(base exit (-?\d+), head exit (-?\d+)\)\s*$", re.M)
+def recorded_receipt(job):
+    path = os.environ.get('FACTORY_PUBLICATION_DB')
+    if path is None:
+        from runner_loop import store_path
+        path = store_path(trigger.load_config())
+    if not os.path.isabs(path):
+        raise NoAnswer('publication receipt requires an absolute runner ledger path')
+    with closing(sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True)) as db:
+        def record(key):
+            row = db.execute('SELECT v FROM kv WHERE job=? AND k=?', (job, key)).fetchone()
+            if row is None:
+                raise NoAnswer('publication receipt missing from runner ledger')
+            return row[0]
+
+        db.execute('BEGIN')
+        op = publication.load(record(publication.KEY))
+        fire = op['fire']
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM fires WHERE job=? AND id=? AND stage='build' AND status IN ('running','done')",
+                         (job, fire['id'])).fetchone()
+        if (row is None or not row['dispatch_key'] or not row['run_id'] or type(fire['id']) is not int
+                or publication.owner(row) != fire):
+            raise NoAnswer('publication receipt does not match its original build fire')
+        return op, json.loads(record('receipt:' + fire['chunk']))
 
 
-def receipts(body, ref):
-    if not re.fullmatch(r"factory/job-\d+", ref or ""):
-        return {}
-    return {c: (v == "ok" and int(h) == 0, int(b) != 0) for c, v, b, h in RECEIPT_RE.findall(body or "")}
+def publication_receipt(full, n, pr):
+    ref = pr['head']['ref']
+    expected = os.environ.get('GATE_PUBLICATION')
+    if expected is None and not ref.startswith('factory/job-') and '<!-- factory-publication:' not in (pr.get('body') or ''):
+        return None
+    branch = re.fullmatch(r'factory/job-([0-9]+)-[0-9a-f]{32}', ref)
+    if not branch:
+        raise NoAnswer('publication receipt requires the recorded one-shot branch')
+    job = branch[1]
+    try:
+        op, test = recorded_receipt(job)
+        if (op['phase'] not in ('published', 'status_attempted', 'gated') or op['fire']['job'] != job
+                or not re.fullmatch(r'\w+', op['fire']['chunk']) or not all(publication.oid(op[k]) for k in ('base', 'sha', 'tree'))
+                or not all(type(op[k]) is int and op[k] > 0 for k in ('number', 'pr_id', 'actor_id'))
+                or (expected is not None and json.loads(expected) != op)
+                or op['repo'] != full or str(op['number']) != str(n)):
+            raise NoAnswer('publication receipt has no matching journaled operation')
+        if (type(pr['user']['id']) is not int or not publication.pr_matches(pr, op)
+                or pr['base']['sha'] != op['base'] or pr['state'] != 'open' or pr.get('draft') is not False or pr.get('merged_at')
+                or op['body'] != publish.handoff(op)):
+            raise NoAnswer('publication receipt does not match the current PR')
+        if (type(test['base']) is not int or not 0 < test['base'] < 126 or type(test['head']) is not int or test['head'] != 0
+                or test['verdict'] != 'ok' or json.dumps(test, sort_keys=True) != json.dumps(op['test'], sort_keys=True)):
+            raise NoAnswer('publication receipt does not confirm the recorded done-test')
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise NoAnswer('unreadable publication receipt in runner ledger') from e
+    return op
 
 
 def _list(x):
@@ -325,19 +375,9 @@ def gate(repo, n):
     pr = gh_json("repos/%s/pulls/%s" % (full, n))
     if not isinstance(pr, dict):
         raise NoAnswer("unreadable pull request")
-    revision = None
-    receipt_branch = pr['head']['ref']
-    if 'GATE_PUBLICATION' in os.environ:
-        op = json.loads(os.environ['GATE_PUBLICATION'])
-        if not isinstance(op, dict):
-            raise NoAnswer('missing publication identity')
-        if (full != op['repo'] or str(n) != str(op['number']) or pr['state'] != 'open' or pr.get('draft') is not False
-                or pr['base'].get('sha') != op['base'] or not publication.pr_matches(pr, op)):
-            raise NoAnswer('pull request no longer matches the recorded publication')
-        receipt_branch = 'factory/job-' + op['fire']['job']
-        if not re.fullmatch(re.escape(receipt_branch) + r'-[0-9a-f]{32}', pr['head']['ref']):
-            raise NoAnswer('unexpected publication branch')
-        revision = op['base']
+    op = publication_receipt(full, n, pr)
+    revision = op['base'] if op else None
+
     head = pr["head"]["sha"]
     s8 = head[:8]
     files = gh_json("repos/%s/pulls/%s/files?per_page=100" % (full, n), paginate=True)
@@ -366,13 +406,9 @@ def gate(repo, n):
     put("CI_GREEN", st == "GREEN", "%s: %d check-runs on %s, e.g. %s" % (st, len(cs), s8, cs[0]["url"] if cs else "none"))
 
     dt = fld.get("done-test")
-    jobpr = re.fullmatch(r"factory/job-\d+", receipt_branch) is not None
-    rc = receipts(pbody, receipt_branch)
-    want = ids or sorted(rc)
-    if jobpr:
-        for i, (key, what) in enumerate((("DONE_TEST", "done-test"), ("FAIL_BEFORE", "fail-before"))):
-            bad = [c for c in want if not rc.get(c, (False, False))[i]]
-            put(key, want and not bad, ("%s receipt ok for chunk %s" % (what, ", ".join(want))) if want and not bad else "no %s receipt line that holds for chunk: %s" % (what, ", ".join(bad) or "none named"))
+    if op:
+        put('DONE_TEST', True, 'done-test receipt: head exit 0 for chunk ' + op['fire']['chunk'])
+        put('FAIL_BEFORE', True, 'fail-before receipt: base exit %d for chunk %s' % (op['test']['base'], op['fire']['chunk']))
     elif idconf:
         put("DONE_TEST", False, "chunk id mismatch: " + idconf)
     elif not dt:
@@ -399,7 +435,7 @@ def gate(repo, n):
 
     tfiles = [f["filename"] for f in files if f["status"] in ("added", "modified") and (re.search(TESTF, f["filename"]) or inline_rust_test(f))]
     commits = [c["sha"] for c in gh_json("repos/%s/pulls/%s/commits?per_page=100" % (full, n), paginate=True) if c["sha"] != head]
-    if jobpr:
+    if op:
         pass
     elif not tfiles:
         put("FAIL_BEFORE", False, "PR touches no test file: nothing that failed before")
@@ -431,7 +467,7 @@ def gate(repo, n):
     builder = (fld.get("builder") or "").strip().lower() or None
     builders, unbound = ([builder] if builder else []), None
     if m and not mb:
-        builders, unbound = ledger_builders(full, jobrepo, jobn, ids, receipt_branch)
+        builders, unbound = ledger_builders(full, jobrepo, jobn, ids, pr['head']['ref'])
         builder = builders[0] if builders else None
     roster_err, ro = None, None
     try:
