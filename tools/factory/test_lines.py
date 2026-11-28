@@ -659,6 +659,11 @@ class Controls(Pair):
         self.assertEqual((self.state(), len(self.w.sends)), ("building", 1))
         self.w.hide_runs = False
         self.tick(2)
+        line = self.d.lines["o/r"]
+        job = line.store.get_job("5")
+        self.assertEqual((job["run"], job["sending"]), (None, "build"))
+        line.store.fired(job["fire_id"], "run1")
+        self.tick(2)
         self.assertEqual(self.d.lines["o/r"].store.get_job("5")["run"], "run1")
         self.assertEqual(len(self.w.sends), 1)
 

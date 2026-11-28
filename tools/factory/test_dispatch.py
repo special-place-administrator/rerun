@@ -860,21 +860,17 @@ class Cut(BaseException):
 
 
 class Restart(Base):
-    def test_delegator_stopped_during_a_send_adopts_the_run_after_restart(self):
-        real = self.w.account
-        def cut(tool, args):
-            r = real(tool, args)
-            if tool == "send_message":
-                raise Cut()
-            return r
+    def test_delegator_stopped_after_writing_a_receipt_recovers_it_after_restart(self):
         self.d = self.new()
-        self.d.account = cut
-        with self.assertRaises(Cut), contextlib.redirect_stdout(self.out):
+        with self.assertRaises(Cut), contextlib.redirect_stdout(self.out), unittest.mock.patch.object(self.d, "ack_send", side_effect=Cut):
             self.d.once()
+        self.assertEqual(self.d.store.get_job("5")["sending"], "build")
+        self.assertEqual(self.w.rows("SELECT run_id FROM fires"), [("run1",)])
         self.close()
         self.tick(3, fresh=True)
         self.assertEqual(len(self.w.sends), 1)
         self.assertEqual(self.state(), "building")
+        self.assertEqual(self.d.store.get_job("5")["run"], "run1")
         self.assertEqual(self.w.rows("SELECT run_id FROM fires")[0][0], "run1")
 
     def import_state(self, job):
@@ -915,13 +911,14 @@ class Restart(Base):
         self.assertEqual(len(self.w.issue(5)["comments"]), 2)
         self.assertEqual(len(self.w.edits(5)), 1)
 
-    def test_send_cut_off_after_it_went_out_is_found_in_the_run_list_and_never_sent_again(self):
+    def test_send_cut_off_before_a_receipt_is_never_adopted_or_sent_again(self):
         self.w.cut_off_next_send = True
         self.tick()
         self.tick(3, fresh=True)
         self.assertEqual(len(self.w.sends), 1)
         self.assertEqual(self.state(), "building")
-        self.assertEqual(self.w.rows("SELECT run_id, status FROM fires")[0], ("run1", "running"))
+        self.assertEqual(self.w.rows("SELECT run_id, status FROM fires")[0], (None, "intent"))
+        self.assertIn("b1", self.d.unresolved())
 
     def test_send_not_found_in_three_beats_stays_reserved_without_retry(self):
         self.w.cut_off_next_send = True

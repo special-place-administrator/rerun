@@ -79,6 +79,9 @@ class Replan(Base):
         self.tick(fresh=True)
         self.assertNotIn("replans", self.data())
         self.tick()
+        self.assertNotIn("replans", self.data())
+        self.d.store.fired(self.data()["fire_id"], "run2")
+        self.tick(fresh=True)
         self.assertEqual(self.data()["replans"], 1)
         self.assertEqual(len(self.planner_sends()), 1)
 

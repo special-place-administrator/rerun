@@ -1600,6 +1600,19 @@ class Dispatcher:
             return self.record_replan(j, j.get("replans", 0) + 1)
         self.save(j, why)
 
+    def send_receipt(self, j):
+        fid, agent, step, at = (j.get(k) for k in ("fire_id", "agent", "sending", "intent_at"))
+        if type(fid) is not int or fid < 1 or j.get("run") or not all(
+                isinstance(v, str) and v for v in (agent, step, at)):
+            return None
+        row = self.store.db.execute(
+            "SELECT f.run_id FROM fires f WHERE f.id=? AND f.job=? AND f.chunk='' AND f.stage=? "
+            "AND f.coworker=? AND f.intent_at=? AND f.status='running' AND f.run_id IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id)",
+            (fid, str(j["issue"]), step, self.names.get(agent, agent), at)).fetchone()
+        rid = row[0] if row else None
+        return rid if isinstance(rid, str) and rid and rid == rid.strip() else None
+
     def recover_sending(self, j):
         if self.settling_drain():
             rid = intent_drain.receipt(self.store, j)
@@ -1611,30 +1624,13 @@ class Dispatcher:
                 why = "sending '%s' was cut off before its intent was recorded; reserved without replay" % j["sending"]
                 return self.to(j, "blocked", "blocked: " + why, reason=why, ended_at=ledger_store.now())
             return
-        receipt = self.store.db.execute("SELECT run_id FROM fires WHERE id=?", (j["fire_id"],)).fetchone()
-        if receipt and receipt[0]:
-            return self.ack_send(j, receipt[0], "recovered run " + receipt[0])
-        try:
-            got = self.account("list_runs", {"agentId": j["agent"]})
-        except Error:
-            return
-        runs = got.get("runs", []) if isinstance(got, dict) else got or []
-        if not isinstance(runs, list):
-            return
-        known, since = self.store.known_run_ids(), j.get("intent_at")
-        mine = {rid for r in runs if isinstance(r, dict) and isinstance(rid := r.get("runId") or r.get("id"), str)
-                and rid and rid not in known and isinstance(r.get("startedAt"), str)
-                and clocks.L.ts(r["startedAt"]) and clocks.L.ts(r["startedAt"]) >= clocks.L.ts(since)}
-        if len(mine) == 1:
-            rid = mine.pop()
-            self.store.fired(j["fire_id"], rid)
-            self.ack_send(j, rid, "adopted run " + rid)
-            return log(j["issue"], "%s: run %s found in the run list" % (j["state"], rid))
+        if rid := self.send_receipt(j):
+            return self.ack_send(j, rid, "recovered run " + rid)
         if j.get("lost_beats", 0) < LOST_BEATS:
             j["lost_beats"] = j.get("lost_beats", 0) + 1
             if j["lost_beats"] == LOST_BEATS:
                 return self.save(j, "send outcome unknown; reserved without replay")
-            return self.save(j, "no run yet for '%s' (beat %d)" % (j["sending"], j["lost_beats"]))
+            return self.save(j, "no owned receipt for '%s' (beat %d)" % (j["sending"], j["lost_beats"]))
 
     def finished_run(self, j):
         if j.get("run") is None and j.get("sending"):
@@ -1718,7 +1714,12 @@ class Dispatcher:
 
     def close_stale(self):
         ids = {n: a for a, n in self.names.items()}
-        live = {j.get("run") for j in self.jobs() if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
+        jobs = self.jobs()
+        live = {j.get("run") for j in jobs if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
+        for j in jobs:
+            if j.get("sending"):
+                live.update(r[0] for r in self.store.db.execute(
+                    "SELECT run_id FROM fires WHERE job=? AND status='running' AND run_id IS NOT NULL", (str(j["issue"]),)))
         if self.settling_drain():
             pinned = {j.get("fire_id") for j in intent_drain.jobs(self.store) if type(j.get("fire_id")) is int}
             live.update(r["run_id"] for r in self.store.running() if r["id"] in pinned)

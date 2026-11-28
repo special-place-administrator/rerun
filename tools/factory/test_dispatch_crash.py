@@ -64,6 +64,10 @@ class Crash(Base):
       self.w.sent_at["r_adopt"] = self.w.clock
       self.tick()
       j_a = self.d.store.get_job("5")
+      self.assertEqual((j_a["run"], j_a["sending"]), (None, "build"))
+      self.d.store.fired(fid_a, "r_adopt")
+      self.tick(fresh=True)
+      j_a = self.d.store.get_job("5")
       self.assertEqual((j_a["state"], j_a["run"], j_a["sending"]), ("building", "r_adopt", None))
       self.assertEqual(self.w.rows("SELECT status, run_id FROM fires WHERE id=?", fid_a), [("running", "r_adopt")])
       self.assertFalse(j_a.get("errors"))
