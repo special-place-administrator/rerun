@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, base64, hashlib, json, os, signal, subprocess, sys, tempfile, threading, time, uuid
+import argparse, base64, hashlib, json, math, os, signal, subprocess, sys, tempfile, threading, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -149,6 +149,18 @@ def ingest(st, inbox):
         n += 1
     return n
 
+def wire_numbers(value):
+    if isinstance(value, dict):
+        return {k: wire_numbers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [wire_numbers(v) for v in value]
+    if type(value) in (float, int):
+        if abs(value) > 2**53 - 1 or not math.isfinite(value):
+            raise ValueError('number outside interoperable trigger range')
+        return int(value) if int(value) == value else value
+    return value
+
+
 class ChainFailed(Exception):
     pass
 
@@ -295,9 +307,10 @@ class Runner:
             ev = self.evidence(f) if self.evidence else ('NONE' if build else 'OK', '')
             if not ev or ev[0] != 'OK':
                 return
-            if f["stage"] == "build" and f["chunk"] and "published:" + f["chunk"] not in self.st.get_all(f["job"]):
+            if build:
                 try:
-                    self.finish_build(f)
+                    if not self.finish_build(f, ev[1]):
+                        return
                 except ChainFailed as e:
                     return self.chain_failed(f, str(e), tin, tout)
             if f["stage"] == "review" and self.issues and isinstance(ev[1], str):
@@ -337,30 +350,54 @@ class Runner:
         self.st.set_ready_state(f["job"], f["chunk"], "needs_boss")
         log("chunk %s of job %s escalated: %s" % (f["chunk"], f["job"], note))
 
-    def finish_build(self, f):
-        job, chunk = f["job"], f["chunk"]
-        kv, paths = self.st.get_all(job), self.st.get_ready(job, chunk)["paths"]
-        if "repo_url" not in kv:
-            return log("chunk %s: job %s has no repo_url, nothing to publish" % (chunk, job))
-        d = self.cfg.get("work_dir") or os.path.join(os.path.dirname(store_path(self.cfg)), "work")
+    def finish_build(self, f, proof):
+        job, chunk = f['job'], f['chunk']
+        kv, ready = self.st.get_all(job), self.st.get_ready(job, chunk)
+        if not ready or not isinstance(proof, dict):
+            return False
+        patch = proof.get('patch')
+        if (not isinstance(patch, str) or not patch or proof.get('base') != kv.get('base')
+                or (proof.get('job'), proof.get('chunk')) != (job, chunk)
+                or kv.get('repo_url', '').rstrip('/').removesuffix('.git') != 'https://github.com/' + str(proof.get('repo'))
+                or kv.get('patch:' + chunk, patch) != patch):
+            return False
+        identity = {k: proof[k] for k in ('job', 'chunk', 'base', 'sha', 'repo')}
+        identity.update(fire=f['id'], digest=hashlib.sha256(patch.encode()).hexdigest())
+        published = json.dumps(identity, sort_keys=True)
+        if 'published:' + chunk in kv:
+            return kv['published:' + chunk] == published
+        paths = ready['paths']
+        d = self.cfg.get('work_dir') or os.path.join(os.path.dirname(store_path(self.cfg)), 'work')
+        os.makedirs(d, exist_ok=True)
         try:
-            base, head = (CO.Checkout(os.path.join(d, job, n), kv["repo_url"], kv["base"]).ensure() for n in ("base", "head"))
-            if "patch:" + chunk not in kv and self.compare_diff:
-                kv["patch:" + chunk] = self.compare_diff(kv["base"], "chunk/%s-%s" % (job, chunk))
-                self.st.set(job, "patch:" + chunk, kv["patch:" + chunk])
-            if (r := AP.apply(head, kv["patch:" + chunk], paths)) != "applied":
-                raise ChainFailed("patch %s" % r)
-            res = TR.run(base, head, kv["test:" + chunk].split())
-            if res["verdict"] != "ok":
-                raise ChainFailed("done-test %s" % res["verdict"])
-            self.st.set(job, "receipt:" + chunk, json.dumps(res))
-            repo = kv["repo_url"].replace("https://github.com/", "", 1)
-            text = pr_body("%s#%s" % (repo, job), unmerged_receipts(self.st, job))
-            PB.publish(head, job, kv["title"], kv["base_branch"], lambda t, h, b, _="": self.open_pr(t, h, b, text), paths)
-            self.st.set(job, "published:" + chunk, "1")
-            self.run_gate(repo, job)
+            with tempfile.TemporaryDirectory(dir=d) as work:
+                base, head = (CO.Checkout(os.path.join(work, n), kv['repo_url'], proof['base']) for n in ('base', 'head'))
+                try:
+                    base_dir, head_dir = base.ensure(), head.ensure()
+                except (OSError, subprocess.CalledProcessError):
+                    return False
+                if not head.proves_patch(proof['sha'], patch):
+                    return False
+                if (r := AP.apply(head_dir, patch, paths)) != 'applied':
+                    raise ChainFailed('patch %s' % r)
+                if not head.matches(proof['sha']):
+                    return False
+                res = TR.run(base_dir, head_dir, kv['test:' + chunk].split())
+                if res['verdict'] != 'ok':
+                    raise ChainFailed('done-test %s' % res['verdict'])
+                if not head.matches(proof['sha']):
+                    return False
+                receipt = dict(res, source=identity)
+                receipts = dict(unmerged_receipts(self.st, job), **{chunk: receipt})
+                text = pr_body('%s#%s' % (proof['repo'], job), receipts)
+                PB.publish(head_dir, job, kv['title'], kv['base_branch'], lambda t, h, b, _='': self.open_pr(t, h, b, text), paths)
+                self.st.set_many(job, (('receipt:' + chunk, json.dumps(receipt)), ('published:' + chunk, published)))
+                self.run_gate(proof['repo'], job)
+                return True
+        except CO.UnverifiedCheckout:
+            return False
         except (KeyError, ValueError, OSError, subprocess.CalledProcessError, GH.GhError) as e:
-            raise ChainFailed("publish chain stopped: %s" % type(e).__name__) from e
+            raise ChainFailed('publish chain stopped: %s' % type(e).__name__) from e
 
     def run_gate(self, repo, job):
         try:
@@ -379,8 +416,11 @@ class Runner:
         if not self.pr_by_head:
             return
         for (job,) in self.st.db.execute("SELECT DISTINCT job FROM ready_chunks WHERE state='running'").fetchall():
-            done = [r[0] for r in self.st.db.execute("SELECT chunk FROM ready_chunks WHERE job=? AND state='running'", (job,))
-                    if "published:" + r[0] in self.st.get_all(job)]
+            kv = self.st.get_all(job)
+            eligible = self.st.db.execute("""SELECT chunk FROM ready_chunks c WHERE job=? AND state='running'
+                AND NOT EXISTS (SELECT 1 FROM fires f WHERE f.job=c.job AND f.chunk=c.chunk AND f.stage='build'
+                                AND f.status IN ('intent', 'running'))""", (job,))
+            done = [c for (c,) in eligible if 'published:' + c in kv]
             try:
                 pr = done and self.pr_by_head("factory/job-%s" % job)
             except GH.GhError as e:
@@ -465,7 +505,12 @@ class Runner:
                 self.st.dequeue(q["id"])
                 continue
             key = uuid.uuid4().hex
-            payload = dict(q['payload'], factoryReceipt=key)
+            try:
+                payload = wire_numbers(dict(q['payload'], factoryReceipt=key))
+            except ValueError:
+                log('job %s refused: trigger number outside supported range' % job)
+                self.st.dequeue(q['id'])
+                continue
             if L.packet_oversize(json.dumps(payload), self.cfg):
                 log("job %s stage %s: packet over the cap, refused" % (job, stage))
                 self.st.dequeue(q["id"])
@@ -616,7 +661,15 @@ def stage_evidence(gh, st, f):
             not all(kv.get(k, '').strip() for k in ('repo_url', 'base', 'base_branch', 'title', 'test:' + f['chunk']))):
         return 'NONE', 'missing build metadata'
     try:
-        return EV.stage_check(gh.get, f, kv, ready)
+        verdict, proof = EV.stage_check(gh.get, f, kv, ready)
+        if verdict != 'OK':
+            return verdict, proof
+        if not isinstance(proof, dict) or proof['repo'] != gh.repo:
+            return 'NONE', 'different repository'
+        patch = gh.compare_diff(proof['base'], proof['sha'])
+        if not isinstance(patch, str) or not patch:
+            return 'NONE', 'missing comparison diff'
+        return 'OK', dict(proof, patch=patch)
     except GH.GhError as e:
         return "NONE", str(e)
     except (AttributeError, KeyError, TypeError, ValueError):

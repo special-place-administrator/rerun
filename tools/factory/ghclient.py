@@ -1,6 +1,9 @@
 import json, os, re, urllib.parse, urllib.request, urllib.error
 
 
+from engine import direct_opener
+
+
 class GhError(Exception):
     def __init__(self, msg, status=None):
         super().__init__(msg)
@@ -15,6 +18,10 @@ class Client:
         return "Client(%s, %s)" % (self.base, self.repo)
 
     def _open(self, method, url, body=None, accept="application/json", raw=False):
+        root = self.base + '/repos/' + self.repo + '/'
+        path = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+        if not url.startswith(root) or any(part in ('.', '..') for part in path.split('/')):
+            raise GhError('request outside repository')
         tok = os.environ.get(self.token_env)
         if not tok:
             raise GhError("no token in environment variable %s" % self.token_env)
@@ -22,9 +29,11 @@ class Client:
                                      "Accept": accept, "Content-Type": "application/json"},
                                      data=None if body is None else json.dumps(body).encode())
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with direct_opener()(req, timeout=30) as r:
+                if r.geturl() != url or not 200 <= r.status < 300:
+                    raise GhError('unverified repository response')
                 data = r.read()
-                return (data.decode("utf-8", "replace") if raw else json.loads(data or b"null")), r.headers.get("Link")
+                return (data.decode("utf-8") if raw else json.loads(data or b"null")), r.headers.get("Link")
         except urllib.error.HTTPError as e:
             e.close()
             raise GhError("%s %s failed: HTTP %d" % (method, url.split("?")[0], e.code), e.code) from None

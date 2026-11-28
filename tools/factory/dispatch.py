@@ -1,5 +1,7 @@
 import argparse, contextlib, datetime, fnmatch, hashlib, json, os, re, signal, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
+import uuid
+
 import acceptance
 import affinity
 import apptoken
@@ -483,6 +485,15 @@ def problem_brief(repo, key, p):
     ])
 
 
+def account_json(text):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('ambiguous response object')
+        return result
+    return json.loads(text, object_pairs_hook=unique)
+
+
 def make_account(url, key, opener=None, fetcher=None):
     hub = "%s://%s" % urllib.parse.urlsplit(url)[:2]
     no_redirect = direct_opener()
@@ -494,7 +505,8 @@ def make_account(url, key, opener=None, fetcher=None):
         return fetch(req, timeout=timeout)
 
     def call(tool, args, timeout=30):
-        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}).encode()
+        request_id = uuid.uuid4().hex
+        body = json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {"name": tool, "arguments": args}}).encode()
         req = urllib.request.Request(url, data=body, method="POST", headers={"Authorization": "Bearer " + key,
                                      "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
         try:
@@ -505,21 +517,34 @@ def make_account(url, key, opener=None, fetcher=None):
             raise Error("account %s failed: HTTP %d" % (tool, e.code)) from None
         except (urllib.error.URLError, OSError) as e:
             raise Error("account %s failed: %s" % (tool, type(getattr(e, "reason", e)).__name__)) from None
-        if not text.lstrip().startswith("{"):
-            m = re.search(r"(?m)^data: (.*)$", text)
-            text = m.group(1) if m else text
+        if not text.lstrip().startswith('{'):
+            frames = [frame for block in re.split(r'\r?\n\r?\n', text.strip())
+                      if (frame := [line for line in block.splitlines() if line and not line.startswith(':')])]
+            if len(frames) != 1 or any(not line.startswith(('event:', 'id:', 'data:')) for line in frames[0]):
+                raise Error('ambiguous account event stream')
+            events = [line[6:].strip() for line in frames[0] if line.startswith('event:')]
+            if events not in ([], ['message']):
+                raise Error('unrelated account event')
+            text = '\n'.join(line[5:].lstrip(' ') for line in frames[0] if line.startswith('data:'))
         try:
-            msg = json.loads(text)
+            msg = account_json(text)
         except ValueError:
             raise Error("account %s failed: answer is not JSON" % tool) from None
-        if msg.get("error"):
-            named = " invalid_goal" if "invalid_goal" in json.dumps(msg["error"]) else ""
-            raise Error("account %s failed: error %s%s" % (tool, msg["error"].get("code"), named))
-        res = msg.get("result") or {}
-        out = "".join(p.get("text", "") for p in res.get("content") or [] if p.get("type") == "text")
+        if (not isinstance(msg, dict) or msg.get('jsonrpc') != '2.0' or msg.get('id') != request_id
+                or 'method' in msg or ('error' in msg) == ('result' in msg)):
+            raise Error('uncorrelated account response')
+        if 'error' in msg:
+            raise Error('account %s failed: RPC error' % tool)
+        res = msg['result']
+        content = res.get('content') if isinstance(res, dict) else None
+        if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+                or content[0].get('type') != 'text' or not isinstance(content[0].get('text'), str)
+                or type(res.get('isError', False)) is not bool):
+            raise Error('unrecognized account result')
+        out = content[0]['text']
         if res.get("isError"):
             try:
-                payload = json.loads(out)
+                payload = account_json(out)
             except ValueError:
                 payload = None
             code = payload.get("code") if isinstance(payload, dict) else None
@@ -540,7 +565,10 @@ def make_account(url, key, opener=None, fetcher=None):
                     raise RouteRefused(failure, "model")
             raise Error(failure)
         try:
-            return json.loads(out)
+            payload = account_json(out)
+            if 'structuredContent' in res and res['structuredContent'] != payload:
+                raise Error('conflicting account result')
+            return payload
         except ValueError:
             raise Error("account %s failed: result is not JSON" % tool) from None
     call.archive = archive
@@ -571,7 +599,8 @@ def make_gh(source, run=subprocess.run, shared=None):
     def call(args):
         token = get()
         p = once(args, token)
-        if p.returncode != 0 and shared and not p.stdout and APP_REFUSED.search(p.stderr or ""):
+        readonly = args[:2] in (['issue', 'view'], ['issue', 'list'], ['pr', 'view'], ['pr', 'list'], ['repo', 'view'])
+        if readonly and p.returncode != 0 and shared and not p.stdout and APP_REFUSED.search(p.stderr or ""):
             fallback = shared()
             if fallback and fallback != token:
                 token = fallback
@@ -995,6 +1024,13 @@ class Dispatcher:
             self.resolver.owner_stop(self, log)
         except Exception as e:
             log("-", "stop: resolver not stopped yet, tried again next beat: %s" % str(e)[:200])
+
+    def terminal_strike(self, j, ran_ok):
+        with self.store._tx():
+            updated = self.store.db.execute('UPDATE fires SET strike_applied=1 WHERE id=? AND run_id=? AND strike_applied IS NULL',
+                                            (j['fire_id'], j['run']))
+            if updated.rowcount:
+                self.strike(j, ran_ok)
 
     def strike(self, j, ran_ok):
         agent = j.get("agent")
@@ -1556,10 +1592,11 @@ class Dispatcher:
         j["intent_at"] = iso(self.now())
         coworker = self.names.get(agent, agent)
         j["intent_owner"] = [agent, coworker]
-        j["fire_id"] = self.store.intent(str(j["issue"]), "", step, coworker=coworker, at=j["intent_at"],
-                                         model=model, thinking=thinking, agent_id=agent)
-        self.save(j, step)
-        self.store.set(str(j["issue"]), "seen", "")
+        with self.store._tx():
+            j["fire_id"] = self.store.intent(str(j["issue"]), "", step, coworker=coworker, at=j["intent_at"],
+                                             model=model, thinking=thinking, agent_id=agent)
+            self.save(j, step)
+            self.store.set(str(j["issue"]), "seen", "")
         args = {"agentId": agent, "message": message, "waitSeconds": WAIT_S, "connectionId": route["id"], "model": model}
         if isinstance(copy, int) and not isinstance(copy, bool) and copy >= 1:
             args["copyIndex"] = copy
@@ -1658,7 +1695,7 @@ class Dispatcher:
         if not self.close_job_fire(j, r["status"], r, remember=True, at=ended if isinstance(ended, str) and ended else None):
             return None
         if r.get("status") == "done":
-            self.strike(j, True)
+            self.terminal_strike(j, True)
             j["attempt"] = 1
             g = r.get("goal")
             j["not_met"] = None
@@ -1674,14 +1711,16 @@ class Dispatcher:
                 j["not_met"] = "goal not met after %s answers: %s" % (len(verdicts) or "its", why)
             return r.get("output") or ""
         why = "run %s of %s ended %s: %s" % (j["run"], self.names.get(j["agent"], j["agent"][:8]), r.get("status"), str(r.get("error") or "-")[:120])
-        self.strike(j, False)
+        self.terminal_strike(j, False)
         row = dict(r, runId=r.get("runId") or j["run"], startedAt=r.get("startedAt") or "1970-01-01T00:00:00Z")
         kind, _ = clocks.outcome(row, None, self.now(), self.cfg.get("clocks"))
         if clocks.klass(kind, row) == "transient":
-            self.close_job_fire(j, "held", error=why[:200])
-            return self.transient(j, why)
+            with self.store._tx():
+                self.close_job_fire(j, "held", error=why[:200])
+                return self.transient(j, why)
         if clocks.klass(kind, row) == "plan_limit":
-            return self.plan_limit_or_fail(j, why, str(r.get("error") or "-"))
+            with self.store._tx():
+                return self.plan_limit_or_fail(j, why, str(r.get("error") or "-"))
         return self.failed_attempt(j, why, "ended")
 
     def cancel_result(self, j, row):

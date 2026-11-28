@@ -297,11 +297,27 @@ class Station:
             if (not isinstance(issue, dict) or issue.get('number') != n or issue.get('state') not in ('OPEN', 'CLOSED')
                     or not isinstance(issue.get('comments'), list)):
                 return False
+            for c in issue['comments']:
+                author = c.get('author') if isinstance(c, dict) else None
+                if (not isinstance(author, dict) or not isinstance(author.get('login'), str) or not author['login']
+                        or not isinstance(c.get('body'), str) or not c['body'].strip()
+                        or (marker in c['body'] and (c['body'] != body or not authors.trusted_author(c)))):
+                    return False
             seen = any(authors.trusted_author(c) and c.get('body') == body for c in issue['comments'])
             if seen and (action == 'comment' or issue['state'] == 'CLOSED'):
                 return True
             if not seen and (issue['state'] == 'CLOSED' or len(issue['comments']) >= 100):
                 return False
+            if action == 'close':
+                raw = self.gh(['api', '--paginate', '--slurp', 'repos/%s/issues/%d/events?per_page=100' % (self.repo, n)])
+                try:
+                    pages = json.loads(raw)
+                except (ValueError, TypeError):
+                    return False
+                if (not isinstance(pages, list) or not pages or not all(isinstance(p, list) for p in pages)
+                        or any(not isinstance(e, dict) or not isinstance(e.get('event'), str) or not e['event']
+                               or e['event'] in ('closed', 'reopened') for p in pages for e in p)):
+                    return False
             include_body = not seen
         self.store.set(job, 'effect', marker)
         self.gh(command + (['--comment' if action == 'close' else '--body', body] if include_body else []))

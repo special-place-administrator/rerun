@@ -8,6 +8,24 @@ def issue(n):
 
 
 class Strikes(Base):
+    def test_restart_between_strike_and_retry_records_one_of_each(self):
+        import json
+        from unittest.mock import patch
+        self.tick()
+        self.w.finish('b1', None, status='error')
+        self.cfg['held'] = True
+        job = self.d.store.get_job('5')
+        assert job is not None
+        self.w.runs[job['run']].update(inputTokens=17, outputTokens=2)
+        with patch.object(self.d, 'failed_attempt', side_effect=RuntimeError('cut')), self.assertRaises(RuntimeError):
+            self.d.step(job)
+        self.close()
+        self.d = self.new()
+        self.d.step(self.d.store.get_job('5'))
+        self.assertEqual(json.loads(self.d.store.get_all('-')['strike:b1'])['n'], 1)
+        self.assertEqual(self.d.store.get_job('5')['retry_attempt'], 2)
+        self.assertEqual(self.w.rows('SELECT status,tokens_in,tokens_out FROM fires'), [('error',17,2)])
+
     def fail_twice(self):
         self.tick()
         self.w.finish("b1", None, status="error")

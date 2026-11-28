@@ -385,7 +385,7 @@ class BlockedIntentDrain(Pair):
             if len(calls) == 1:
                 headers['Location'] = 'https://other.invalid/mcp'
                 return Response(io.BytesIO(b''), headers, req.full_url, 302)
-            body = {'result': {'content': [{'type': 'text', 'text': json.dumps({'runId': 'synthetic-run', 'status': 'done'})}]}}
+            body = {'jsonrpc': '2.0', 'id': json.loads(req.data)['id'], 'result': {'content': [{'type': 'text', 'text': json.dumps({'runId': 'synthetic-run', 'status': 'done'})}]}}
             return Response(io.BytesIO(json.dumps(body).encode()), headers, req.full_url, 200)
 
         with mock.patch.object(HTTPSHandler, 'https_open', transport):

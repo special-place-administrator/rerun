@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS changes(
 JOB_STATES = states.NAMES
 FIRE_COLUMNS = (("cache_read", "INTEGER"), ("cache_write", "INTEGER"), ("seconds", "INTEGER"),
                 ("steps", "INTEGER"), ("steps_at", "TEXT"), ("model", "TEXT"), ("thinking", "TEXT"), ("agent_id", "TEXT"),
-                ("dispatch_key", "TEXT"), ("packet_hash", "TEXT"), ("terminal_reply", "TEXT"))
+                ("dispatch_key", "TEXT"), ("packet_hash", "TEXT"), ("terminal_reply", "TEXT"), ("strike_applied", "INTEGER"))
 FAILURE_COLUMNS = (("runs", "INTEGER"), ("cost", "REAL"))
 OPEN = ("intent", "running")
 CHANGE_COLUMNS = {"live_at", "after", "verdict", "revert", "told"}

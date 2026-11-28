@@ -29,7 +29,7 @@ class ModelRefusal(T.Base):
 
     def open_reply(self, req, timeout):
         args = json.loads(req.data)["params"]["arguments"]
-        return io.BytesIO(json.dumps({"jsonrpc": "2.0", "id": 1, "result": self.reject(args)}).encode())
+        return io.BytesIO(json.dumps({"jsonrpc": "2.0", "id": json.loads(req.data)["id"], "result": self.reject(args)}).encode())
 
     def account(self, tool, args):
         if tool == "list_ai_connections":

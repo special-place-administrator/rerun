@@ -6,27 +6,30 @@ from test_runner_loop import T0
 
 
 class ChunkProof(Batch):
-    def configured(self, expire):
+    def configured(self, expire, stale=False):
         st = self.r.st
-        st.set_many('j', dict(repo_url='https://github.com/fixture/repo', title='fixture', base='base', base_branch='dev').items())
+        st.set_many('j', dict(repo_url='https://github.com/fixture/repo', title='fixture', base='a'*40, base_branch='dev').items())
         for chunk in 'AB':
             st.add_ready('j', chunk, paths=[chunk + '.py'])
             st.set('j', 'test:' + chunk, 'python ' + chunk + '.py')
-            st.set('j', 'patch:' + chunk, 'fixture')
+            st.set('j', 'patch:' + chunk, 'old' if stale else 'fixture')
         rid = self.r.fire_batch(st.ready_list())
         self.eng.runs[rid].update(status='done', inputTokens=17, outputTokens=2)
         def read(path):
             if path.endswith('chunk/j-B'):
                 return []
             if '/git/matching-refs/' in path:
-                return [{'ref': 'refs/heads/chunk/j-A', 'object': {'sha': 'candidate'}}]
-            self.assertTrue(path.endswith('/compare/job/j...chunk/j-A'))
-            return dict(commits=[{'commit': {'committer': {'date': '2099-01-01T00:00:00Z'}}}], files=[{'filename': 'A.py'}])
+                return [{'ref': 'refs/heads/chunk/j-A', 'object': {'sha': 'b'*40}}]
+            self.assertTrue(path.endswith('/compare/' + 'a'*40 + '...' + 'b'*40))
+            return dict(base_commit={'sha':'a'*40}, merge_base_commit={'sha':'a'*40}, commits=[{'sha':'b'*40, 'commit': {'committer': {'date': '2099-01-01T00:00:00Z'}}}], files=[{'filename': 'A.py'}])
         gh = R.GH.Client('https://api.invalid', 'fixture/repo')
         prefix = 'https://api.invalid/repos/fixture/repo/'
-        def response(method, url, body=None):
+        def response(method, url, body=None, **kw):
             self.assertEqual(method, 'GET')
             self.assertTrue(url.startswith(prefix), url)
+            if kw.get('raw'):
+                self.assertEqual(url, prefix + 'compare/' + 'a'*40 + '...' + 'b'*40)
+                return 'fixture', None
             return read('/' + url[len(prefix):]), None
         self.enterContext(patch.object(gh, '_open', side_effect=response))
         self.r.evidence = lambda f: R.stage_evidence(gh, st, f)
@@ -42,6 +45,13 @@ class ChunkProof(Batch):
         else:
             self.r.tick()
         rows = st.db.execute('SELECT chunk,status,tokens_in,tokens_out FROM fires ORDER BY id')
+        if stale:
+            self.assertEqual(list(map(tuple, rows)), [(c, 'running', 0, 0) for c in 'AB'])
+            apply.assert_not_called()
+            publish.assert_not_called()
+            gate.assert_not_called()
+            self.assertNotIn('receipt:A', st.get_all('j'))
+            return
         self.assertEqual(list(map(tuple, rows)), [('A', 'done', 17, 2), ('B', 'running', 0, 0)])
         self.assertIn('receipt:A', st.get_all('j'))
         self.assertNotIn('receipt:B', st.get_all('j'))
@@ -53,6 +63,12 @@ class ChunkProof(Batch):
         self.assertEqual(st.get_ready('j', 'B')['attempts'], 0)
         self.assertIn('B', [l['chunk'] for l in st.open_leases()])
         self.assertEqual(len(self.eng.fires), 1)
+
+    def test_stale_patch_on_tick(self):
+        self.configured(False, stale=True)
+
+    def test_stale_patch_on_expiry(self):
+        self.configured(True, stale=True)
 
     def test_normal_tick_checks_the_chunk_before_effects(self):
         self.configured(False)

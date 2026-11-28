@@ -11,7 +11,7 @@ from test_runner_loop import FakeEngine, T0
 
 
 class PacketRecovery(unittest.TestCase):
-    def exercise(self, custom):
+    def exercise(self, custom, number: float=1):
         path = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), 'ledger.db')
         eng = FakeEngine()
         entry = dict(stage='wake-jez', slug='factory-wake', agent='a')
@@ -20,7 +20,7 @@ class PacketRecovery(unittest.TestCase):
         self.enterContext(patch.object(store, 'now', return_value=R.iso(T0)))
         with closing(store.Store(path)) as st:
             event, = repo_events.wakes(st, None, [dict(branch='dev', ci='RED', sha='original')], [], [])
-            packet = {'custom': ['request', 1]} if custom else event['payload']
+            packet = {'custom': ['request', number]} if custom else event['payload']
             st.enqueue(event['job'], event['stage'], '', packet)
             send = eng.fire_trigger
             def lose(*args):
@@ -36,7 +36,7 @@ class PacketRecovery(unittest.TestCase):
             eng.fires[0] = (original[0], dict(original[1], sha='different'))
             r.resolve_pending()
             self.assertEqual(len(st.pending()), 1)
-            eng.fires[0] = original
+            eng.fires[0] = ((original[0], dict(original[1], custom=['request', int(number)])) if custom else original)
             r.resolve_pending()
             for row in st.running():
                 r.check(row)
@@ -48,4 +48,4 @@ class PacketRecovery(unittest.TestCase):
         self.exercise(False)
 
     def test_exact_custom_packet_survives_reopen(self):
-        self.exercise(True)
+        self.exercise(True, 1.0)

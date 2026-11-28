@@ -44,6 +44,56 @@ class LostAcknowledgement(Pair):
         self.assertEqual((len(self.w.sends), len(self.p.sends), self.w.cancels), (3, 0, []))
         self.assertFalse(any(a[0] == 'issue' and a[1] in ('close', 'comment', 'edit') for a in self.w.gh_calls))
 
+    def test_retired_run_still_has_its_original_owner(self):
+        self.w.issues.clear()
+        self.p.issues.clear()
+        self.start()
+        self.select('p/q')
+        self.tick(2)
+        former = self.d.lines['p/q'].store
+        fid = former.intent('classify:8', '', 'classify', agent_id='a')
+        former.fired(fid, 'r')
+        former.close_fire(fid, 'r', 'done', tokens_in=11, tokens_out=3)
+        self.select('o/r')
+        self.tick(3)
+        self.close()
+        self.d = self.new()
+        self.assertNotIn('p/q', self.d.lines)
+        line = self.d.lines['o/r']
+        st = line.store
+        fid = st.intent('classify:9', '', 'classify', agent_id='a')
+        st.fired(fid, 'r')
+        st.set_many('classify:9', [('fire', fid), ('run', 'r')])
+        with patch.object(line.classifier, 'account', return_value=dict(runId='r', agentId='a', status='done')) as rpc:
+            line.classifier.once(False)
+            line.classifier.owner_stop(lambda *_: None)
+            rpc.assert_not_called()
+        self.assertEqual(tuple(st.db.execute('SELECT status,tokens_in,tokens_out FROM fires').fetchone()), ('running',0,0))
+        self.assertTrue(st.unique_claim(fid, 'other', 'a'))
+        self.assertTrue(st.unique_claim(fid, 'r', 'different'))
+
+    def test_malformed_project_or_finishing_is_not_an_empty_inventory(self):
+        self.start()
+        for key, bad in [('finishing', 'null'), ('finishing', '[42]'), ('project', '{}')]:
+            with self.subTest(key=key, bad=bad):
+                old = self.d.kv.get_all('-').get(key)
+                self.d.kv.set('-', key, bad)
+                self.close()
+                self.d = self.new()
+                self.assertFalse(self.d.kv.unique_claim(1, 'r', 'a'))
+                self.assertTrue(self.d.drain_status())
+                self.d.kv.set('-', key, old or '[]')
+
+    def test_lost_project_inventory_after_project_history_is_removed(self):
+        self.start()
+        self.select('p/q')
+        self.tick(2)
+        self.d.kv.db.execute("DELETE FROM events WHERE key='project'")
+        self.d.kv.db.execute("DELETE FROM kv WHERE job='-' AND k='project'")
+        self.close()
+        self.d = self.new()
+        self.assertFalse(self.d.kv.unique_claim(1, 'run', 'a'))
+
     def test_one_receipt_in_two_reopened_projects_stays_reserved(self):
         self.w.issues.clear()
         self.p.issues.clear()

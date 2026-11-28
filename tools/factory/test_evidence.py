@@ -63,16 +63,16 @@ class TestEvidence(unittest.TestCase):
 class TestBuild(unittest.TestCase):
     FIRED = "2026-11-12T08:05:00Z"
     REFS = "repos/%s/git/matching-refs/heads/chunk/209-2" % FULL
-    CMP = "repos/%s/compare/job/209...chunk/209-2" % FULL
+    CMP = "repos/%s/compare/%s...%s" % (FULL, "a"*40, "b"*40)
     CHUNK = {"id": "2", "test": "tools/factory/test_x.py", "paths": ["tools/factory/x.py", "tools/factory/test_x.py", "tools/factory/systemd/**"], "max_lines": 300}
 
     def compare(self, dates, files):
-        return {"commits": [{"sha": "c%d" % i, "commit": {"committer": {"date": d}}} for i, d in enumerate(dates)],
+        return {"base_commit":{"sha":"a"*40}, "merge_base_commit":{"sha":"a"*40}, "commits": [{"sha": "b"*40 if i == len(dates)-1 else "c"*40, "commit": {"committer": {"date": d}}} for i, d in enumerate(dates)],
                 "files": [{"filename": f, "additions": n, "deletions": 0} for f, n in files]}
 
     def run_build(self, cmp, refs=None):
-        refs = [{"ref": "refs/heads/chunk/209-2", "object": {"sha": "c9"}}] if refs is None else refs
-        return E.build(fake({self.REFS: refs, self.CMP: cmp}), FULL, 209, "job/209", self.CHUNK, self.FIRED)
+        refs = [{"ref": "refs/heads/chunk/209-2", "object": {"sha": "b"*40}}] if refs is None else refs
+        return E.build(fake({self.REFS: refs, self.CMP: cmp}), FULL, 209, "a"*40, self.CHUNK, self.FIRED)
 
     def test_branch_not_pushed(self):
         self.assertEqual(self.run_build({}, refs=[{"ref": "refs/heads/chunk/209-20", "object": {"sha": "x"}}]),
@@ -92,7 +92,7 @@ class TestBuild(unittest.TestCase):
 
     def test_ok_flags_size_only(self):
         verdict, d = self.run_build(self.compare(["2026-11-12T08:06:00Z"], [("tools/factory/test_x.py", 200), ("tools/factory/systemd/a/b.timer", 150)]))
-        self.assertEqual((verdict, d["sha"], d["lines"]), ("OK", "c9", 350))
+        self.assertEqual((verdict, d["sha"], d["lines"]), ("OK", "b"*40, 350))
         self.assertEqual(d["flags"], ["350 changed lines > max-lines 300"])
 
 

@@ -16,11 +16,11 @@ class Client(ghclient.Client):
 class E2EJob(unittest.TestCase):
     def test_issue_to_second_chunk_ready(self):
         f = fakegh.Fake(issues={71: {"title": "t", "body": plan(OK1, OK2.replace("depends on: -", "depends on: A1").replace("/a.py", "/b.py").replace("/test_a.py", "/test_b.py")), "author_association": "OWNER"}},
-                        diffs={("basesha", "chunk/71-A1"): "DIFF"})
+                        diffs={("basesha", "b"*40): "DIFF"})
         f.start(); os.environ["GH_TOKEN_TEST"] = "t"; applied = []
         saved = (R.CO, R.AP, R.TR, R.PB, R.EV)
-        R.EV = NS(stage_check=lambda *a: ("OK", ""))
-        R.CO = NS(Checkout=lambda p, u, b: NS(ensure=lambda: "p"))
+        R.EV = NS(stage_check=lambda get, f, kv, ready: ("OK", dict(repo="o/r", base=kv["base"], sha="b"*40, job=f["job"], chunk=f["chunk"])))
+        R.CO = NS(Checkout=lambda p, u, b: NS(ensure=lambda: "p", matches=lambda sha: True, proves_patch=lambda head, data: True))
         R.AP = NS(apply=lambda w, p, a: applied.append(p) or "applied")
         R.TR = NS(run=lambda b, h, c: {"verdict": "ok"})
         R.PB = NS(publish=lambda *a: None)

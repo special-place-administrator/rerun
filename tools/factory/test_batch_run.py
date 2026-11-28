@@ -46,6 +46,7 @@ class BatchRun(Batch):
         run = self.r.fire_batch(st.ready_list())
         other = st.intent('5', '', 'replan', coworker='planner', agent_id='p1')
         st.fired(other, run)
+        self.r.finish_build = lambda f, proof: True
         self.r.evidence = lambda f: ('OK', f['chunk'])
         self.eng.runs[run].update(status='done', inputTokens=17, outputTokens=2)
         self.r.tick()
@@ -81,6 +82,7 @@ class BatchRun(Batch):
         original = self.eng.runs.pop('run1')
         self.r.tick()
         self.assertEqual(len(self.r.st.pending()), 2)
+        self.r.finish_build = lambda f, proof: True
         self.r.evidence = lambda f: ('OK', f['chunk'])
         self.eng.runs['run1'] = dict(original, status='done', inputTokens=17, outputTokens=2)
         self.r.tick()
@@ -99,6 +101,7 @@ class BatchRun(Batch):
         self.r.sweep_leases()
         self.assertEqual(len(self.r.st.open_leases()), 2)
         self.assertEqual(len(self.r.st.running()), 2)
+        self.r.finish_build = lambda f, proof: True
         self.r.evidence = lambda _: ('OK', '')
         self.r.sweep_leases()
         rows = self.r.st.db.execute('SELECT chunk,status,tokens_in,tokens_out FROM fires ORDER BY chunk')
@@ -110,6 +113,7 @@ class BatchRun(Batch):
         self.r.st.add_ready('j', 'A', paths=['a.py'])
         rid = self.r.fire_batch(self.r.st.ready_list())
         self.r.clock = lambda: T0 + 5000
+        self.r.finish_build = lambda f, proof: True
         self.r.evidence = lambda f: ('OK', f['chunk'])
         self.r.by_slug['factory-build'] = {'agent': 'replacement'}
         self.eng.cancel = Mock(return_value=True)

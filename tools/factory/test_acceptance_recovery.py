@@ -16,18 +16,28 @@ class Recovery(unittest.TestCase):
         comments, closes, attempts = [], [], []
         unreadable = [True]
         def gh(args):
+            if args[0] == 'api':
+                self.assertEqual(args[1:], ['--paginate', '--slurp', 'repos/fixture/repo/issues/5/events?per_page=100'])
+                return json.dumps([[{'event':'closed'}, {'event':'reopened'}]] if after == 'reopen' else [[]])
             if args[:2] == ['issue', 'view']:
+                if after == 'partial' and unreadable:
+                    unreadable.pop()
+                    return json.dumps(dict(number=5, comments=[dict(author=dict(login='fixture'))], state='OPEN'))
+                if after in ('redacted', 'unknown-author') and unreadable:
+                    unreadable.pop()
+                    item = dict(comments[0], body='') if after == 'redacted' else dict(comments[0], author={'login':'unknown'})
+                    return json.dumps(dict(number=5, comments=[item], state='OPEN'))
                 if after == 'read' and unreadable:
                     unreadable.pop()
                     return 'null'
-                return json.dumps(dict(number=int(args[2]), comments=comments, state='CLOSED' if closes else 'OPEN', body=''))
+                return json.dumps(dict(number=int(args[2]), comments=comments, state='CLOSED' if closes and after != 'reopen' else 'OPEN', body=''))
             attempts.append(args)
             if len(attempts) == 1 and after == 'before':
                 raise TimeoutError()
             for flag in ('--comment', '--body'):
                 if flag in args:
                     comments.append(dict(author=dict(login='moldwright-factory[bot]'), body=args[args.index(flag) + 1]))
-            if len(attempts) == 1 and after == 'comment':
+            if len(attempts) == 1 and after in ('comment', 'partial', 'redacted', 'unknown-author'):
                 raise TimeoutError()
             if args[1] == 'close':
                 closes.append(args[2])
@@ -52,7 +62,14 @@ class Recovery(unittest.TestCase):
         try:
             s = station(st)
             s.once(3, [])
-            if after == 'read':
+            if after == 'reopen':
+                s.once(4, [])
+                self.assertEqual((len(comments), len(closes), len(attempts)), (1, 1, 1))
+                self.assertEqual(st.get_all('accept:5')['state'], 'running')
+                self.assertEqual(first, tuple(st.db.execute('SELECT status,tokens_in,tokens_out,ended_at FROM fires').fetchone()))
+                self.assertEqual(rpc.call_count, 2)
+                return
+            if after in ('read', 'partial', 'redacted', 'unknown-author'):
                 self.assertEqual(st.get_all('accept:5')['state'], 'running')
                 self.assertEqual(len(attempts), 1)
             s.once(4, [])
@@ -66,7 +83,7 @@ class Recovery(unittest.TestCase):
             st.close()
 
     def test_close_failure_before_or_after_remote_commit(self):
-        for window in ('before', 'comment', 'after', 'read'):
+        for window in ('before', 'comment', 'after', 'read', 'partial', 'redacted', 'unknown-author', 'reopen'):
             with self.subTest(window=window):
                 self.exercise(window)
 

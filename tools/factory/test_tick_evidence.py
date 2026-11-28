@@ -28,9 +28,9 @@ class TickEvidence(unittest.TestCase):
 
     def test_build_sets_evidence_callable(self):
         from types import SimpleNamespace as NS
-        gh = NS(get=lambda p: None, open_pr=lambda *a: None, create_issue=lambda *a: None)
+        gh = NS(repo="o/r", compare_diff=lambda *a: "patch", get=lambda p: None, open_pr=lambda *a: None, create_issue=lambda *a: None)
         seen, saved = [], R.EV
-        R.EV = NS(stage_check=lambda get, f, kv, ready: seen.append((get, f["chunk"], kv["repo_url"], ready["paths"])) or ("OK", "x"))
+        R.EV = NS(stage_check=lambda get, f, kv, ready: seen.append((get, f["chunk"], kv["repo_url"], ready["paths"])) or ("OK",dict(repo="o/r", base="a"*40, sha="b"*40)))
         with tempfile.TemporaryDirectory() as d:
             cfg = {"poll_s": 30, "run_limit_s": 600, "stall_s": 0, "token_file": os.path.join(d, "t.json"),
                    "store_file": os.path.join(d, "l.db"),
@@ -43,7 +43,7 @@ class TickEvidence(unittest.TestCase):
                 r.st.close()
             finally:
                 R.EV = saved
-        self.assertEqual((got, seen), (("OK", "x"), [(gh.get, "A", "u", ["a.py"])]))
+        self.assertEqual((got, seen), (("OK", dict(repo="o/r", base="a"*40, sha="b"*40, patch="patch")), [(gh.get, "A", "u", ["a.py"])]))
 
 
 if __name__ == "__main__":

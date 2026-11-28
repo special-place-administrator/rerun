@@ -6,7 +6,7 @@ from test_dispatch import Base
 
 def hub_tool_error(payload):
     answer = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": True}}
-    return D.make_account("https://hub/mcp", "k", opener=lambda req, timeout: io.BytesIO(json.dumps(answer).encode()))
+    return D.make_account("https://hub/mcp", "k", opener=lambda req, timeout: io.BytesIO(json.dumps(dict(answer, id=json.loads(req.data)["id"])).encode()))
 
 
 def engine_refusal(prose):

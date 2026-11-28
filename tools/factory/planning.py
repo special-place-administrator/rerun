@@ -1217,11 +1217,14 @@ class Station:
                 reset = True
         if reset:
             records = self.records()
+        for i in issues:
+            if records.get(i['number'], {}).get('state') == 'preflight':
+                i['labels'] = [label for label in i.get('labels', []) if label.get('name') != LABEL]
         for item in unplanned(issues, self.held_children()):
             if room <= 0:
                 break
             n = item["number"]
-            if n in records and records[n].get("state") != "unsent":
+            if n in records and records[n].get("state") not in ("unsent", "preflight"):
                 continue
             if self.open_children(n):
                 continue
@@ -1234,7 +1237,12 @@ class Station:
                 got = pools.pick_copy(self.cfg, "planner", running)
             if got is None:
                 break
-            self.send(item, got, records.get(n))
+            row = records.get(n) or {}
+            if row.get('state') == 'preflight':
+                self.send(item, got, row, row.get('sent_retry'), row.get('sent_review'),
+                          json.loads(row.get('sent_answers') or '[]'), row.get('sent_cut_notes'))
+            else:
+                self.send(item, got, row)
             room -= 1
 
     def again(self, item, row):
@@ -1349,28 +1357,30 @@ class Station:
         live = "planning" if staged else "running"
         at = stamp(self.now())
         names = pools.names(self.cfg)
-        with self.store._tx():
-            fire = self.store.intent(job, "", "plan", coworker=names.get(agent, agent), at=at, agent_id=agent)
-            self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("title", item["title"]), ("run", ""),
-                                      ("why", ""), ("intent", at), ("fire", fire), ("sent_retry", retry or ""), ("sent_review", review or ""),
-                                      ("sent_answers", json.dumps(answers or [])), ("sent_cut_notes", cut_notes or ""),
-                                      ("rules", rules_version(self.cfg.get("planning", {}))), ("state", "sending")))
+        self.store.set_many(job, (('title', item['title']), ('intent', ''), ('sent_retry', retry or ''),
+                                  ('sent_review', review or ''), ('sent_answers', json.dumps(answers or [])),
+                                  ('sent_cut_notes', cut_notes or ''), ('state', 'preflight')))
+        self.gh(["issue", "edit", str(n), "-R", self.repo, "--add-label", LABEL])
+        if staged:
+            args = {"agentId": agent, "message": plan_brief(item, self.repo, retry, reader=self.cfg.get("planning", {}), review=review,
+                                                            answers=answers, cut_notes=cut_notes), "waitSeconds": 1,
+                    "goal": {"lastLineForms": PLAN_GOAL, "turnLimit": 3}}
+        else:
+            args = {"agentId": agent, "message": brief(item, self.repo), "waitSeconds": 1,
+                    "goal": {"lastLineForms": GOAL, "turnLimit": 3}}
+        args["message"] = self.noted(job, args["message"], "plan")
         try:
-            self.gh(["issue", "edit", str(n), "-R", self.repo, "--add-label", LABEL])
-            if staged:
-                args = {"agentId": agent, "message": plan_brief(item, self.repo, retry, reader=self.cfg.get("planning", {}), review=review,
-                                                                answers=answers, cut_notes=cut_notes), "waitSeconds": 1,
-                        "goal": {"lastLineForms": PLAN_GOAL, "turnLimit": 3}}
-            else:
-                args = {"agentId": agent, "message": brief(item, self.repo), "waitSeconds": 1,
-                        "goal": {"lastLineForms": GOAL, "turnLimit": 3}}
-            args["message"] = self.noted(job, args["message"], "plan")
-            try:
-                model = tiers.model_for("plan", tiers.tier_for("plan", "medium", self.cfg.get("tiers")), self.cfg.get("tier_models"))
-            except ValueError:
-                model = None
-            if model:
-                args.update(model)
+            model = tiers.model_for("plan", tiers.tier_for("plan", "medium", self.cfg.get("tiers")), self.cfg.get("tier_models"))
+        except ValueError:
+            model = None
+        if model:
+            args.update(model)
+        with self.store._tx():
+            fire = self.store.intent(job, '', 'plan', coworker=names.get(agent, agent), at=at, agent_id=agent)
+            self.store.set_many(job, (('agent', agent), ('copy', copy), ('started', at), ('run', ''),
+                                      ('why', ''), ('intent', at), ('fire', fire),
+                                      ('rules', rules_version(self.cfg.get('planning', {}))), ('state', 'sending')))
+        try:
             rid = stops.send(self.account, args)
         except stops.Refused as e:
             with self.store._tx():

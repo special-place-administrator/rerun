@@ -132,6 +132,26 @@ class Start(unittest.TestCase):
         r2.station.once(1)
         self.assertEqual((r.calls, r.sends, r2.calls, r2.sends), ([], [], [], []))
 
+    def test_label_ack_lost_before_account_send_can_resume(self):
+        r = Rig(self)
+        r.seat({'One': 1, 'Two': 0})
+        def fail(args):
+            if args[:2] == ['issue','edit']:
+                raise TimeoutError('label reply')
+            return r.gh(args)
+        r.station.gh = fail
+        with self.assertRaises(TimeoutError):
+            r.station.once(1)
+        self.assertEqual(r.sends, [])
+        def restored(args):
+            if args[:2] == ['issue', 'list'] and '--search' not in args:
+                return json.dumps([dict(BACKLOG[1], labels=BACKLOG[1]['labels'] + [{'name':planning.LABEL}])])
+            return r.gh(args)
+        station = planning.Station(r.cfg, r.store, r.account, restored, lambda: 2000)
+        station.once(6)
+        station.once(11)
+        self.assertEqual(r.numbers(), [12])
+
     def test_send_that_raised_after_the_run_started_is_not_replayed(self):
         r = Rig(self)
         r.seat({"One": 1, "Two": 0})

@@ -991,7 +991,7 @@ class Secrets(Base):
             if send and args.get("agentId") == "b1":
                 raise urllib.error.HTTPError(req.full_url, 500, "echo " + self.KEY, {}, io.BytesIO(self.KEY.encode()))
             fake = self.w.account(json.loads(req.data)["params"]["name"], args)
-            body = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps(fake)}]}}
+            body = {"jsonrpc": "2.0", "id": json.loads(req.data)["id"], "result": {"content": [{"type": "text", "text": json.dumps(fake)}]}}
             return Resp("event: message\ndata: " + json.dumps(body) + "\n\n")
 
         class Proc:

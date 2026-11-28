@@ -588,7 +588,7 @@ class Controls(Pair):
 
         def opener(req, timeout):
             refused.append(json.loads(req.data)["params"]["arguments"]["agentId"])
-            return io.BytesIO(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps(why)}], "isError": True}}).encode())
+            return io.BytesIO(json.dumps({"jsonrpc": "2.0", "id": json.loads(req.data)["id"], "result": {"content": [{"type": "text", "text": json.dumps(why)}], "isError": True}}).encode())
 
         engine = D.make_account("https://acct.example/mcp", "k", opener)
         self.run_on({"b1": "95h6", "b2": "95h6", "r1": "95h6", "r2": "95h6"}, off=["95h6"], default="opus")
@@ -617,7 +617,7 @@ class Controls(Pair):
         self.run_on({"b1": None}, default="opus", inventory=inventory)
         listed, refused = self.w.account, []
         reply = {"result": {"content": [{"type": "text", "text": json.dumps({"code": "no_usable_connection"})}], "isError": True}}
-        engine = D.make_account("https://acct.example/mcp", "synthetic", lambda req, timeout: io.BytesIO(json.dumps(reply).encode()))
+        engine = D.make_account("https://acct.example/mcp", "synthetic", lambda req, timeout: io.BytesIO(json.dumps(dict(reply, jsonrpc="2.0", id=json.loads(req.data)["id"])).encode()))
 
         def account(tool, args, **kw):
             if tool == "send_message" and args.get("connectionId") != "new":

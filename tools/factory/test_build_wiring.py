@@ -11,8 +11,10 @@ class BuildWiring(unittest.TestCase):
         class CK:
             def __init__(s, path, url, base): calls.append("checkout")
             def ensure(s): return "p"
+            def proves_patch(s, head, data): return True
+            def matches(s, sha): return True
         saved = (R.CO, R.AP, R.TR, R.PB, R.EV)
-        R.EV = NS(stage_check=lambda *a: ("OK", ""))
+        R.EV = NS(stage_check=lambda get, f, kv, ready: ("OK", dict(repo="o/r", base=kv["base"], sha="b"*40, job=f["job"], chunk=f["chunk"])))
         R.CO = NS(Checkout=CK)
         R.AP = NS(apply=lambda w, p, a: calls.append("apply %s" % a) or "applied")
         R.TR = NS(run=lambda b, h, c: calls.append("testrun") or {"verdict": "ok"})
@@ -22,10 +24,10 @@ class BuildWiring(unittest.TestCase):
                    "store_file": os.path.join(d, "l.db"),
                    "triggers": [{"stage": "build", "coworker": "CODE", "agent": "ag1", "slug": "factory-build"}]}
             eng = Eng(); eng.now = T0
-            r = R.build(cfg, eng, clock=lambda: T0, gh=NS(open_pr=lambda *a: None, get=lambda *_: None, pr_by_head=lambda _: None))
+            r = R.build(cfg, eng, clock=lambda: T0, gh=NS(repo="o/r", compare_diff=lambda *args:"x", open_pr=lambda *a: None, get=lambda *_: None, pr_by_head=lambda _: None))
             try:
                 r.st.add_ready("j", "A", paths=["a.py"])
-                for k, v in dict(repo_url="u", base="b", base_branch="dev", title="t", **{"patch:A": "x", "test:A": "t a"}).items():
+                for k, v in dict(repo_url="https://github.com/o/r", base="b", base_branch="dev", title="t", **{"patch:A": "x", "test:A": "t a"}).items():
                     r.st.set("j", k, v)
                 r.tick()
                 eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2)

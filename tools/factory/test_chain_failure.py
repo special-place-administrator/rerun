@@ -32,7 +32,7 @@ class ChainFailure(unittest.TestCase):
         return f
 
     def test_first_failure_requeues_second_escalates(self):
-        def boom(f):
+        def boom(f, proof):
             raise R.ChainFailed("done-test fail")
         self.r.finish_build = boom
         self.r.st.add_ready("j", "A", paths=["A.py"])

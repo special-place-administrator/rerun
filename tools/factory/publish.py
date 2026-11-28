@@ -39,6 +39,6 @@ def publish(worktree, issue, title, base, open_pr, paths, remote="origin", body=
         _git(worktree, "add", "--", *stage)
     if _git(worktree, "diff", "--cached", "--name-only"):
         _git(worktree, "commit", "-qm", title)
-    _git(worktree, "push", "-q", remote, "%s:refs/heads/%s" % (head, head))
+    _git(worktree, "-c", "http.followRedirects=false", "push", "-q", remote, "%s:refs/heads/%s" % (head, head))
     open_pr(title, head, base, body)
     return _git(worktree, "rev-parse", "HEAD")
