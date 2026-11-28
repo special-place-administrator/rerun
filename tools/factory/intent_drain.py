@@ -47,7 +47,7 @@ def receipt(store, job, cfg, account=None):
     rid, coworker = row
     if not isinstance(coworker, str) or not coworker.strip() or not isinstance(rid, str) or not rid or rid != rid.strip():
         return None
-    return rid if owns_fire(job, agent, coworker, cfg, account) else None
+    return rid if store.unique_claim(fid, rid, agent) and owns_fire(job, agent, coworker, cfg, account) else None
 
 
 def owns_fire(job, agent, coworker, cfg, account=None):

@@ -26,7 +26,7 @@ class RunGate(unittest.TestCase):
                 for k, v in dict(repo_url="https://github.com/o/r", base="b", base_branch="dev", title="t", **{"patch:A": "x", "test:A": "t a"}).items():
                     r.st.set("j", k, v)
                 r.tick()
-                eng.runs["run1"]["status"] = "done"
+                eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2)
                 r.tick()
                 return r.st.get_all("j")
             finally:

@@ -71,13 +71,13 @@ class World:
             self.send_args.append(dict(args))
             if "goal" in args and not self.goal_ok(args["goal"]):
                 self.sends.append((args["agentId"], args["message"], args["waitSeconds"]))
-                raise D.Error("account send_message failed: the tool reported an error invalid_goal")
+                raise D.InvalidGoal("account send_message failed: the tool reported an error invalid_goal")
             if getattr(self, "invalid_goal", False) and args.get("goal"):
                 self.sends.append((args["agentId"], args["message"], args["waitSeconds"]))
-                raise D.Error("account send_message failed: error invalid_goal")
+                raise D.InvalidGoal("account send_message failed: error invalid_goal")
             if self.ledger:
                 self.intent_seen.append(self.rows("SELECT status, run_id FROM fires ORDER BY id DESC LIMIT 1"))
-            rid = "run%d" % (len(self.sends) + 1)
+            rid = '%s%d' % (getattr(self, 'run_prefix', 'run'), len(self.sends) + 1)
             self.sends.append((args["agentId"], args["message"], args["waitSeconds"]))
             self.runs[rid] = {"status": "running"}
             self.order.append((rid, args["agentId"]))

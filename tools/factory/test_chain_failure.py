@@ -26,7 +26,8 @@ class ChainFailure(unittest.TestCase):
     def end_run(self):
         self.r.tick()
         f = self.r.st.running()[0]
-        self.eng.runs[f["run_id"]]["status"] = "done"
+        self.r.evidence = lambda f: ("OK", f["chunk"])
+        self.eng.runs[f["run_id"]].update(status="done", inputTokens=5, outputTokens=2)
         self.r.check(f)
         return f
 

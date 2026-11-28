@@ -126,7 +126,7 @@ class Resend(Cut):
         self.assertEqual(self.w.sends[0][0], "ike")
         self.assertEqual(self.w.sends[0][1].split("\n")[0], LINE)
 
-    def test_a_send_that_failed_keeps_the_note_for_the_next_try(self):
+    def test_a_send_with_unknown_outcome_keeps_the_note_and_does_not_replay(self):
         self.build(TWO_STAGE)
         self.seed(5, "cutting", "ss", "c1")
         self.lose("ss", "c1", note=NOTE)
@@ -135,10 +135,12 @@ class Resend(Cut):
         self.w.hide_runs = True
         self.station.once(3)
         rec = self.store.get_all("plan:5")
-        self.assertEqual((rec["state"], rec["handover"]), ("planned", NOTE))
+        self.assertEqual((rec["state"], rec["handover"]), ("cutting", NOTE))
+        count = len(self.w.sends)
         self.station.once(4)
         self.assertEqual(self.w.sends[-1][1].split("\n")[0], LINE)
-        self.assertEqual(self.store.get_all("plan:5")["handover"], "")
+        self.assertEqual(len(self.w.sends), count)
+        self.assertEqual(self.store.get_all("plan:5")["handover"], NOTE)
 
     def test_an_unstaged_plan_lost_forgets_its_intent_so_no_other_run_is_adopted(self):
         self.build({})

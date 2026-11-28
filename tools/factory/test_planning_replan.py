@@ -98,13 +98,13 @@ class Replan(unittest.TestCase):
         self.assertNotIn(planning.REPLAN, removed(r))
         self.assertEqual(r.store.get_all("plan:12")["review_round"], "3")
 
-    def test_an_unsent_record_keeps_its_takeover_check(self):
+    def test_a_legacy_unsent_intent_is_not_replayed_or_adopted(self):
         r = rig(self, ["P0", planning.REPLAN], "unsent")
         r.runs.append({"runId": "run9", "agentId": T.P1, "startedAt": "1970-01-01T00:00:05Z"})
         r.station.once(1)
-        self.assertEqual(removed(r), [planning.REPLAN])
         self.assertEqual(r.sends, [])
-        self.assertEqual(r.store.get_all("plan:12")["run"], "run9")
+        self.assertEqual(r.store.get_all("plan:12")["state"], "sending")
+        self.assertFalse(r.store.known_run_ids())
 
 
 def notes_of(r):

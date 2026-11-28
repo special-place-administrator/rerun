@@ -35,6 +35,12 @@ class Client:
         return self._open(method, self.base + "/repos/" + self.repo + path, body)[0]
 
     def get(self, path):
+        # Evidence lookups name the repository; other callers are repo-relative.
+        if path.startswith('repos/'):
+            prefix = 'repos/' + self.repo + '/'
+            if not path.startswith(prefix):
+                raise GhError('evidence belongs to another repository')
+            path = '/' + path[len(prefix):]
         return self.req("GET", path)
 
     def pages(self, path, per_page=100):

@@ -38,7 +38,7 @@ class TickEvidence(unittest.TestCase):
             try:
                 r = R.build(cfg, Eng(), clock=lambda: T0, gh=gh)
                 r.st.add_ready("j", "A", paths=["a.py"])
-                r.st.set("j", "repo_url", "u")
+                r.st.set_many("j", dict(repo_url="u", base="base", base_branch="dev", title="t", **{"test:A": "t a"}).items())
                 got = r.evidence({"stage": "build", "job": "j", "chunk": "A"})
                 r.st.close()
             finally:

@@ -28,7 +28,7 @@ class PatchSource(unittest.TestCase):
                 for k, v in dict(repo_url="u", base="b", base_branch="dev", title="t", **{"test:A": "t a"}, **kv).items():
                     r.st.set("j", k, v)
                 r.tick()
-                eng.runs["run1"]["status"] = "done"
+                eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2)
                 r.tick()
                 seen["kv"] = r.st.get_all("j")
             finally:

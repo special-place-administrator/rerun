@@ -13,6 +13,7 @@ import clocks
 import cutshape
 import digest
 import drift
+from engine import direct_opener
 import escapes
 import factory
 import failures
@@ -99,7 +100,11 @@ class Error(Exception):
     pass
 
 
-class RouteRefused(Error):
+class InvalidGoal(Error, stops.Refused):
+    pass
+
+
+class RouteRefused(Error, stops.Refused):
     def __init__(self, message, scope="connection"):
         super().__init__(message)
         self.scope = scope
@@ -478,14 +483,9 @@ def problem_brief(repo, key, p):
     ])
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def make_account(url, key, opener=None, fetcher=None):
     hub = "%s://%s" % urllib.parse.urlsplit(url)[:2]
-    no_redirect = urllib.request.build_opener(_NoRedirect).open
+    no_redirect = direct_opener()
     opener = opener or no_redirect
     fetch = fetcher or no_redirect
 
@@ -531,6 +531,8 @@ def make_account(url, key, opener=None, fetcher=None):
             if (tool == "send_message" and res["isError"] is True and "structuredContent" not in res
                     and isinstance(payload, dict) and payload.keys() <= {"code", "error"}):
                 message = payload.get("error")
+                if code == 'invalid_goal' or (code is None and isinstance(message, str) and message.startswith('invalid_goal: ')):
+                    raise InvalidGoal(failure)
                 if named == " " + NO_ROUTE:
                     scope = "check_connection" if code == NO_ROUTE and pinned_route_refusal(message, args) else "connection"
                     raise RouteRefused(failure, scope)
@@ -1584,15 +1586,15 @@ class Dispatcher:
             rejected = f"model {model} on connection {route['id']}" if model_only else f"connection {route['id']}"
             log(j["issue"], f"{step} not sent: {rejected} rejected it before execution")
             return
+        except InvalidGoal as e:
+            self.store.abandon(j["fire_id"], str(e)[:200])
+            return self.end(j, "failed", str(e)[:200])
         except Error as e:
-            if "invalid_goal" in str(e):
-                self.store.abandon(j["fire_id"], str(e)[:200])
-                return self.end(j, "failed", str(e)[:200])
             self.save(j, "send of '%s' raised" % step)
             log(j["issue"], "send of '%s' raised: %s" % (step, e))
             return
-        rid = r.get("runId") if isinstance(r, dict) else None
-        if not isinstance(rid, str) or not rid:
+        rid = stops.send_id(r, agent)
+        if not rid:
             log(j["issue"], "%s returned no run id; awaiting confirmation" % step)
             return
         self.store.fired(j["fire_id"], rid)
@@ -1639,9 +1641,11 @@ class Dispatcher:
     def finished_run(self, j):
         if j.get("run") is None and j.get("sending"):
             return self.recover_sending(j)
-        if self.job_fire(j) is None:
+        fire = self.job_fire(j, running=False)
+        if fire is None:
             return None
-        r = self.account("get_run", {"agentId": j["agent"], "runId": j["run"]})
+        r = (self.account('get_run', {'agentId': j['agent'], 'runId': j['run']}) if fire['status'] == 'running'
+             else stops.saved_terminal(fire, j))
         if not stops.matched(r, j):
             return None
         if r.get("status") == "running":
@@ -1651,7 +1655,7 @@ class Dispatcher:
         j.setdefault("warm", {})[j["agent"]] = [j["copy"], self.now()]
         j["handover"] = None if r.get("status") == "done" else r.get("handoverPath")
         ended = r.get("finishedAt")
-        if not self.close_job_fire(j, r["status"], r, at=ended if isinstance(ended, str) and ended else None):
+        if not self.close_job_fire(j, r["status"], r, remember=True, at=ended if isinstance(ended, str) and ended else None):
             return None
         if r.get("status") == "done":
             self.strike(j, True)
@@ -1694,7 +1698,7 @@ class Dispatcher:
             return False
         why = "Provider authentication failed after run %s was accepted; not resent" % j["run"]
         ended = r.get("finishedAt")
-        if not self.close_job_fire(j, "error", r, at=ended if isinstance(ended, str) and ended else None, error=why):
+        if not self.close_job_fire(j, "error", r, remember=True, at=ended if isinstance(ended, str) and ended else None, error=why):
             return True
         j.pop("retry_attempt", None)
         self.end(j, "failed", why, credential_failure=True, not_before=None, handover=None)
@@ -1757,7 +1761,7 @@ class Dispatcher:
                                       "WHERE id=? AND run_id=? AND status='running' AND stage<>'replan'",
                                       (iso(self.now()), "coworker %s is not in the pools: the run cannot be read" % who, fid, run))
                 continue
-            if len(agents) != 1:
+            if len(agents) != 1 or not self.store.unique_claim(fid, run, next(iter(agents)), ids):
                 continue
             r, _ = intent_drain.terminal(self.account, next(iter(agents)), run)
             if r is None:
@@ -1783,7 +1787,7 @@ class Dispatcher:
     def close_replans(self):
         for fire in self.store.running_replans():
             agent, run = self.replan_agent(fire), fire['run_id']
-            if not agent:
+            if not agent or not self.store.unique_claim(fire['id'], run, agent):
                 continue
             r, _ = intent_drain.terminal(self.account, agent, run)
             if r is None:
@@ -1804,7 +1808,7 @@ class Dispatcher:
                                      "WHERE other.id<>fires.id AND other.run_id=fires.run_id "
                                      "AND (other.agent_id IS NULL OR other.agent_id=?))",
                                      (fid, str(j['issue']), run, at, agent)).fetchone()
-        if not fire or (running and fire['status'] != 'running'):
+        if not fire or (running and fire['status'] != 'running') or not self.store.unique_claim(fid, run, agent):
             return None
         if fire['stage'] != stage and not ('intent_stage' not in j and j.get('attempt') == 2 and fire['stage'] == stage + ' again'):
             return None
@@ -1814,11 +1818,17 @@ class Dispatcher:
             return None
         return fire
 
-    def close_job_fire(self, j, status, result=None, **details):
+    def close_job_fire(self, j, status, result=None, *, remember=False, **details):
         fire = self.job_fire(j, running=False)
         if not fire or (result is not None and not stops.matched(result, j)):
             return False
         fid, run = fire['id'], fire['run_id']
+        if remember and result is not None and result.get('status') in intent_drain.TERMINAL:
+            if fire['terminal_reply']:
+                return result == stops.saved_terminal(fire, j)
+            details['terminal_reply'] = {k: result[k] for k in ('runId', 'agentId', 'status', 'output', 'error', 'errorCode',
+                                         'handoverPath', 'finishedAt', 'startedAt', 'goal', 'inputTokens', 'outputTokens',
+                                         'cachedInputTokens') if k in result}
         counts = planning.tokens(result or {})
         if counts is None:
             if result is not None:
@@ -2678,7 +2688,15 @@ class Dispatcher:
         blockers = intent_drain.blockers(self.store)
         reserved = {b['fire_id'] for b in blockers}
         replans = sum(row['stage'] == 'replan' and row['id'] not in reserved for row in self.store.running())
-        return len(self.ghosts()) - sending + len(blockers) + replans
+        represented = {(r['job'], str(r['id'])) for r in self.classifier.outstanding()}
+        represented.update((str(r['issue']), str(r.get('fire'))) for r in self.resolver.records(self).values() if r['state'] == 'resolving')
+        for prefix, rows in [('accept:', self.acceptance.live()), ('plan:', self.station.live()), ('', self.station.live_rechecks()),
+                             ('instr:', {n: r for n, r in self.instructions.records().items() if r.get('state') == 'review'})]:
+            represented.update((prefix + str(n), str(r.get('fire'))) for n, r in rows.items() if r.get('agent'))
+        if self.causes.running():
+            represented.add((causes.JOB, str(self.causes.row().get('fire'))))
+        extra = sum((b['job'], str(b['fire_id'])) not in represented for b in blockers)
+        return len(self.ghosts()) - sending + extra + replans
 
     def publish_drain_left(self, base, count):
         path = os.path.join(base, "drain-left")

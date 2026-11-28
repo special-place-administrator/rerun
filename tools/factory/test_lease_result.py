@@ -30,7 +30,8 @@ class LeaseResult(unittest.TestCase):
         self.assertEqual(self.status(), "discarded")
 
     def test_result_under_open_lease_kept(self):
-        self.eng.runs["run1"]["status"] = "done"
+        self.r.evidence = lambda f: ("OK", f["chunk"])
+        self.eng.runs["run1"].update(status="done", inputTokens=4, outputTokens=2)
         self.r.tick()
         self.assertEqual(self.status(), "done")
 

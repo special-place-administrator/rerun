@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, base64, json, os, signal, subprocess, sys, tempfile, threading, time, uuid
+import argparse, base64, hashlib, json, os, signal, subprocess, sys, tempfile, threading, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -175,6 +175,29 @@ class Runner:
         self.start_queued()
         self.start_ready()
 
+    @staticmethod
+    def packet_hash(members, payload):
+        binding = [(f['id'], f['job'], f['stage'], f['chunk'], f['agent_id'], f['slug']) for f in members]
+        encoded = json.dumps([binding, payload], sort_keys=True, separators=(',', ':')).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    def members(self, key):
+        return self.st.db.execute('SELECT * FROM fires WHERE dispatch_key=? ORDER BY id', (key,)).fetchall()
+
+    def bind_packet(self, key, payload):
+        digest = self.packet_hash(self.members(key), payload)
+        self.st.db.execute('UPDATE fires SET packet_hash=? WHERE dispatch_key=?', (digest, key))
+
+    def packet_matches(self, members, payload):
+        first = members[0]
+        if not payload or payload.get('factoryReceipt') != first['dispatch_key']:
+            return False
+        if any(f['packet_hash'] is not None for f in members):
+            digest = self.packet_hash(members, payload)
+            return all(f['packet_hash'] == digest for f in members)
+        return ((payload.get('job'), payload.get('stage')) == (first['job'], first['stage']) and
+                payload.get('chunks', [payload.get('chunk', '')]) == [f['chunk'] for f in members])
+
     def resolve_pending(self):
         groups = {}
         for fire in self.st.pending():
@@ -194,10 +217,7 @@ class Runner:
                             or row['trigger_source'] != 'trigger' or row['trigger_slug'] != slug):
                         continue
                     payload = T.fire_payload(self.eng.session_messages(agent, row['session_id']), row['session_id'])
-                    if not payload or payload.get('factoryReceipt') != key:
-                        continue
-                    if ((payload.get('job'), payload.get('stage')) == (first['job'], first['stage'])
-                            and payload.get('chunks', [payload.get('chunk', '')]) == [f['chunk'] for f in members]):
+                    if self.packet_matches(members, payload):
                         matches.add(row['id'])
             except (E.EngineError, T.TriggerError) as e:
                 log('cannot confirm trigger receipt: %s' % e)
@@ -237,7 +257,7 @@ class Runner:
             if not f['dispatch_key'] or not row['session_id']:
                 return None
             payload = T.fire_payload(self.eng.session_messages(agent, row['session_id']), row['session_id'])
-            if not payload or payload.get('factoryReceipt') != f['dispatch_key']:
+            if not self.packet_matches(self.members(f['dispatch_key']), payload):
                 return None
         return row
 
@@ -269,14 +289,17 @@ class Runner:
             self.st.close_fire(f["id"], rid, "discarded", iso(self.clock()), tin, tout, "result under a closed lease")
             log("run %s result discarded: lease of chunk %s closed" % (rid, f["chunk"]))
         elif what == "DONE":
+            build = f['stage'] == 'build'
+            if build and any(type(row.get(k)) is not int or row[k] < 0 for k in ('input_tokens', 'output_tokens')):
+                return
+            ev = self.evidence(f) if self.evidence else ('NONE' if build else 'OK', '')
+            if not ev or ev[0] != 'OK':
+                return
             if f["stage"] == "build" and f["chunk"] and "published:" + f["chunk"] not in self.st.get_all(f["job"]):
                 try:
                     self.finish_build(f)
                 except ChainFailed as e:
                     return self.chain_failed(f, str(e), tin, tout)
-            ev = self.evidence(f) if self.evidence else ("OK", "")
-            if ev[0] != "OK":
-                return
             if f["stage"] == "review" and self.issues and isinstance(ev[1], str):
                 self.follow_up(f["job"], ev[1])
             self.st.close_fire(f["id"], rid, "done", iso(self.clock()), tin, tout)
@@ -455,6 +478,7 @@ class Runner:
             with self.st._tx():
                 fid = self.st.dequeue_to_intent(q['id'], job, q['chunk'], stage, ent.get('coworker', ''), ent['slug'], agent_id=ent['agent'])
                 self.st.db.execute('UPDATE fires SET dispatch_key=? WHERE id=?', (key, fid))
+                self.bind_packet(key, payload)
             busy.add(job)
             try:
                 run_id, _ = T.fire(self.eng, ent["agent"], ent["slug"], token, payload)
@@ -523,6 +547,7 @@ class Runner:
                 self.st.grant_lease(job, c["chunk"], c["paths"], exp, attempt=self.st.attempts(job, c["chunk"]))
                 fids.append(self.st.intent(job, c["chunk"], "build", ent.get("coworker", ""), ent["slug"], agent_id=ent["agent"]))
             self.st.db.executemany('UPDATE fires SET dispatch_key=? WHERE id=?', [(key, fid) for fid in fids])
+            self.bind_packet(key, payload)
             for c in ids:
                 self.st.set_ready_state(job, c, "running")
         try:
@@ -584,12 +609,18 @@ def unmerged_receipts(st, job):
 
 def stage_evidence(gh, st, f):
     kv = st.get_all(f["job"])
-    if f["stage"] != "build" or "repo_url" not in kv:
-        return "OK", ""
+    if f['stage'] != 'build':
+        return 'OK', ''
+    ready = st.get_ready(f['job'], f['chunk'])
+    if (not f['chunk'] or not ready or not ready['paths'] or
+            not all(kv.get(k, '').strip() for k in ('repo_url', 'base', 'base_branch', 'title', 'test:' + f['chunk']))):
+        return 'NONE', 'missing build metadata'
     try:
-        return EV.stage_check(gh.get, f, kv, st.get_ready(f["job"], f["chunk"]))
+        return EV.stage_check(gh.get, f, kv, ready)
     except GH.GhError as e:
         return "NONE", str(e)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return 'NONE', 'unreadable repository evidence'
 
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 FACTORY_LOGINS = ("special-place-administrator", "moldwright-factory[bot]")

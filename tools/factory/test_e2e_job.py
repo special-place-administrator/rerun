@@ -35,7 +35,7 @@ class E2EJob(unittest.TestCase):
                     self.assertEqual(R.intake_issue(r.st, gh, "o/r", 71)[1], [])
                     r.tick()
                     self.assertEqual([x["chunk"] for x in r.st.running()], ["A1"])
-                    eng.runs["run1"]["status"] = "done"
+                    eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2)
                     r.tick()
                     self.assertEqual(applied, ["DIFF"])
                     self.assertIn("published:A1", r.st.get_all("71"))

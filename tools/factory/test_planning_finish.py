@@ -194,11 +194,11 @@ class Finish(unittest.TestCase):
         rec = r.record()
         self.assertEqual((rec["state"], rec["resent"], rec["handover"]), ("unsent", '["plan"]', "/d/n.md"))
 
-    def test_sending_is_lost(self):
+    def test_sending_without_receipt_stays_reserved(self):
         r = Rig(self, state="sending")
         r.station.once(2)
         self.assertEqual(r.acalls, [])
-        self.assertEqual(r.record()["state"], "lost")
+        self.assertEqual(r.record()["state"], "sending")
 
     def test_finished_not_read_again(self):
         r = Rig(self)

@@ -135,6 +135,16 @@ class Replan(Base):
         self.assertEqual(named({"code": "", "error": "No connection can run this coworker now"}), (False, True))
         self.assertEqual(named({"error": "Timeout after receiving: No connection can run this coworker now"}), (False, False))
 
+    def test_only_definitive_goal_errors_release_the_intent(self):
+        for payload, refused in [({'code': 'invalid_goal', 'error': 'goal rejected'}, True),
+                                 ({'error': 'invalid_goal: missing form'}, True),
+                                 ({'error': 'timeout after invalid_goal response'}, False),
+                                 ({'code': 'different', 'error': 'invalid_goal: missing form'}, False),
+                                 ({'code': 'invalid_goal', 'runId': 'accepted'}, False)]:
+            with self.subTest(payload=payload), self.assertRaises(D.Error) as error:
+                hub_tool_error(payload)('send_message', {'agentId': 'a'})
+            self.assertEqual(isinstance(error.exception, D.stops.Refused), refused)
+
     def test_a_re_plan_never_goes_to_a_planner_without_issue_access(self):
         self.tick()
         self.w.finish("b1", "BLOCKED: plan: a file outside its paths")

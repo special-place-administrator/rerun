@@ -1,7 +1,30 @@
+import json
+
 import intent_drain
 
 WHY = "stopped by the owner"
 CANCELLED = "cancelled"
+
+
+class Refused(Exception):
+    pass
+
+
+def send(account, args):
+    try:
+        reply = account('send_message', args)
+    except Refused:
+        raise
+    except Exception:
+        return None
+    return send_id(reply, args['agentId'])
+
+
+def send_id(reply, agent):
+    if not isinstance(reply, dict) or reply.get('agentId', agent) != agent:
+        return None
+    run = reply.get('runId')
+    return run if isinstance(run, str) and run and run == run.strip() else None
 
 
 def owned(store, job, row, stage, cfg):
@@ -32,6 +55,16 @@ def interrupted(store, job, row, stage, cfg):
 def matched(reply, row):
     return (isinstance(reply, dict) and reply.get('runId') == row['run']
             and reply.get('agentId', row['agent']) == row['agent'])
+
+
+def saved_terminal(fire, row):
+    if not fire or not fire['terminal_reply']:
+        return None
+    try:
+        reply = json.loads(fire['terminal_reply'])
+    except ValueError:
+        return None
+    return reply if matched(reply, row) and reply.get('status') in intent_drain.TERMINAL else None
 
 
 def terminal(account, store, job, row, stage, cfg, expired=None):

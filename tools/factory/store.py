@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS changes(
 JOB_STATES = states.NAMES
 FIRE_COLUMNS = (("cache_read", "INTEGER"), ("cache_write", "INTEGER"), ("seconds", "INTEGER"),
                 ("steps", "INTEGER"), ("steps_at", "TEXT"), ("model", "TEXT"), ("thinking", "TEXT"), ("agent_id", "TEXT"),
-                ("dispatch_key", "TEXT"))
+                ("dispatch_key", "TEXT"), ("packet_hash", "TEXT"), ("terminal_reply", "TEXT"))
 FAILURE_COLUMNS = (("runs", "INTEGER"), ("cost", "REAL"))
 OPEN = ("intent", "running")
 CHANGE_COLUMNS = {"live_at", "after", "verdict", "revert", "told"}
@@ -70,6 +70,7 @@ class Refused(RuntimeError):
 class Store:
     def __init__(self, path):
         self.path = path
+        self.account_ledgers = lambda: (self,)
         self._lock = open(path + ".lock", "a")
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -135,28 +136,45 @@ class Store:
                         (run_id, fire_id))
 
     def close_fire(self, fire_id, run_id, status, at=None, tokens_in=0, tokens_out=0, error=None,
-                   cache_read=None, cache_write=None, *, replan_agent=None):
+                   cache_read=None, cache_write=None, *, replan_agent=None, terminal_reply=None):
         at = at or now()
         return self.db.execute("UPDATE fires SET status=?, ended_at=?, tokens_in=?, tokens_out=?, error=?, cache_read=?, "
-                        "cache_write=?, seconds=MAX(0, CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', intent_at) AS INTEGER)) "
+                        "cache_write=?, terminal_reply=COALESCE(terminal_reply,?), seconds=MAX(0, CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', intent_at) AS INTEGER)) "
                         "WHERE id=? AND run_id=? AND (stage<>'replan' OR (agent_id=? AND status='running' AND chunk='' "
                         "AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=fires.run_id AND other.id<>fires.id)))",
-                        (status, at, tokens_in, tokens_out, error, cache_read, cache_write, at, fire_id, run_id, replan_agent)).rowcount == 1
+                        (status, at, tokens_in, tokens_out, error, cache_read, cache_write,
+                         json.dumps(terminal_reply) if terminal_reply is not None else None, at, fire_id, run_id, replan_agent)).rowcount == 1
 
-    def station_fire(self, job, row, stage):
+    def unique_claim(self, fid, run, agent, legacy=None):
+        ledgers = self.account_ledgers()
+        if ledgers is None:
+            return False
+        for ledger in ledgers:
+            for other in ledger.db.execute('SELECT id,agent_id,coworker,stage FROM fires WHERE run_id=?', (run,)):
+                if ledger is self and other['id'] == fid:
+                    continue
+                names = legacy if ledger is self else None
+                owners = {other['agent_id']} if other['agent_id'] else (names or {}).get(other['coworker'])
+                if names and not owners and other['stage'] == 'replan' and other['coworker']:
+                    continue
+                if not owners or not agent or agent in owners:
+                    return False
+        return True
+
+    def station_fire(self, job, row, stage, resume=False):
         fid, run = row.get('fire'), row.get('run')
         if fid is not None and not ((type(fid) is int and fid > 0) or
                                     (isinstance(fid, str) and fid.isascii() and fid.isdecimal() and not fid.startswith('0'))):
             return None
         if not stage or stage == 'replan' or not isinstance(run, str) or not run or run != run.strip():
             return None
-        return self.db.execute("""
+        fire = self.db.execute("""
             SELECT f.* FROM fires f
-            WHERE f.job=? AND f.run_id=? AND f.stage=? AND f.chunk='' AND f.slug='' AND f.status='running'
+            WHERE f.job=? AND f.run_id=? AND f.stage=? AND f.chunk='' AND f.slug=''
+              AND (f.status='running' OR (? AND f.terminal_reply IS NOT NULL))
               AND (? IS NULL OR f.id=?)
-              AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id
-                              AND (? IS NULL OR other.agent_id IS NULL OR other.agent_id=?))
-            """, (job, run, stage, fid, fid, fid, row.get('agent'))).fetchone()
+            """, (job, run, stage, resume, fid, fid)).fetchone()
+        return fire if fire and self.unique_claim(fire['id'], run, row.get('agent') if fid is not None else None) else None
 
     def stage_cost(self, run_id):
         r = self.db.execute("SELECT job,chunk,stage,status,tokens_in,tokens_out,cache_read,cache_write,seconds "

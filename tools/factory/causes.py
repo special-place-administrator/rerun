@@ -349,25 +349,24 @@ class Station:
             model = None
         if model:
             args.update(model)
-        fire = self.store.intent(JOB, "", JOB, coworker=self.name, agent_id=agent)
+        with self.store._tx():
+            fire = self.store.intent(JOB, "", JOB, coworker=self.name, agent_id=agent)
+            self.store.set_many(JOB, (("state", "running"), ("agent", agent), ("copy", copy), ("run", ""),
+                                      ("started", now), ("fire", fire),
+                                      ("upto", max((e["id"] for e in events), default=int(cur.get("last_id") or 0))),
+                                      ("groups", json.dumps(sorted({group(e) for e in events} | {c["grp"] for c in pending})))))
         try:
-            res = self.account("send_message", args) or {}
-        except Exception as e:
-            self.store.abandon(fire, str(e)[:200])
-            return self.log("-", "causes: send to %s raised: %s" % (self.name, str(e)[:200]))
-        rid = res.get("runId")
+            rid = stops.send(self.account, args)
+        except stops.Refused as e:
+            with self.store._tx():
+                self.store.abandon(fire, str(e)[:200])
+                self.put('state', cur.get('state') or 'idle')
+            return
         if not rid:
-            self.store.abandon(fire, "no run id after send")
-            return self.log("-", "causes: no run id from %s" % self.name)
-        self.store.fired(fire, rid)
-        self.put("state", "running")
-        self.put("agent", agent)
-        self.put("copy", copy)
-        self.put("run", rid)
-        self.put("started", now)
-        self.put("fire", fire)
-        self.put("upto", max((e["id"] for e in events), default=int(cur.get("last_id") or 0)))
-        self.put("groups", json.dumps(sorted({group(e) for e in events} | {c["grp"] for c in pending})))
+            return
+        with self.store._tx():
+            self.store.fired(fire, rid)
+            self.put('run', rid)
         for c in pending:
             self.store.set_change(c["id"], told=1)
         self.put("asks", int(cur.get("asks") or 0) + 1)

@@ -46,8 +46,7 @@ class Rig:
         if tool == "send_message":
             n = len(self.sends) + 1
             if self.fail:
-                self.fail.pop(0)
-                raise RuntimeError("TimeoutError")
+                raise self.fail.pop(0)
             self.sends.append((args["agentId"], args["message"], args["goal"]))
             self.runs.append({"runId": "run%d" % n, "agentId": args["agentId"], "startedAt": STAMP})
             if self.fail_after_run:
@@ -112,9 +111,9 @@ class Start(unittest.TestCase):
         r.station.once(6)
         self.assertEqual(len(r.sends), 3)
 
-    def test_failed_send_is_retried(self):
+    def test_preacceptance_refusal_is_retried(self):
         r = Rig(self)
-        r.fail = [1]
+        r.fail = [planning.stops.Refused("fixture route refused")]
         r.station.once(1)
         self.assertEqual(r.store.get_all("plan:12")["state"], "unsent")
         self.assertIn(("12", "-factory-plan"), [(c[2], "-" + c[c.index("--remove-label") + 1]) for c in r.calls
@@ -133,7 +132,7 @@ class Start(unittest.TestCase):
         r2.station.once(1)
         self.assertEqual((r.calls, r.sends, r2.calls, r2.sends), ([], [], [], []))
 
-    def test_send_that_raised_after_the_run_started_is_adopted(self):
+    def test_send_that_raised_after_the_run_started_is_not_replayed(self):
         r = Rig(self)
         r.seat({"One": 1, "Two": 0})
         r.fail_after_run = [1]
@@ -141,22 +140,22 @@ class Start(unittest.TestCase):
         r.station.once(6)
         self.assertEqual(len(r.sends), 1)
         rec = r.store.get_all("plan:12")
-        self.assertEqual((rec["state"], rec["run"]), ("running", "run1"))
+        self.assertEqual((rec["state"], rec["run"]), ("sending", ""))
 
-    def test_next_beat_adoption_records_run_and_label(self):
+    def test_unrelated_runs_cannot_be_adopted_on_the_next_beat(self):
         r = Rig(self)
         r.seat({"One": 1, "Two": 0})
-        r.fail = [1]
+        r.fail = [TimeoutError()]
         r.station.once(1)
         r.runs.append({"runId": "late1", "agentId": P2, "startedAt": STAMP})
         r.runs.append({"runId": "late1", "agentId": P1, "startedAt": STAMP})
         r.station.once(6)
         rec = r.store.get_all("plan:12")
-        self.assertEqual((rec["state"], rec["run"]), ("running", "late1"))
-        self.assertIn("late1", r.store.known_run_ids())
+        self.assertEqual((rec["state"], rec["run"]), ("sending", ""))
+        self.assertNotIn("late1", r.store.known_run_ids())
         self.assertEqual(len(r.sends), 0)
         self.assertEqual([e for e in r.edits() if e[0] == "12"],
-                         [("12", "factory-plan"), ("12", "-factory-plan"), ("12", "factory-plan")])
+                         [("12", "factory-plan")])
 
     def test_set_many_rolls_back_all_kv_fields_if_interrupted_mid_write(self):
         r = Rig(self)

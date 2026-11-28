@@ -22,13 +22,13 @@ class BuildWiring(unittest.TestCase):
                    "store_file": os.path.join(d, "l.db"),
                    "triggers": [{"stage": "build", "coworker": "CODE", "agent": "ag1", "slug": "factory-build"}]}
             eng = Eng(); eng.now = T0
-            r = R.build(cfg, eng, clock=lambda: T0)
+            r = R.build(cfg, eng, clock=lambda: T0, gh=NS(open_pr=lambda *a: None, get=lambda *_: None, pr_by_head=lambda _: None))
             try:
                 r.st.add_ready("j", "A", paths=["a.py"])
                 for k, v in dict(repo_url="u", base="b", base_branch="dev", title="t", **{"patch:A": "x", "test:A": "t a"}).items():
                     r.st.set("j", k, v)
                 r.tick()
-                eng.runs["run1"]["status"] = "done"
+                eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2)
                 r.tick()
             finally:
                 R.CO, R.AP, R.TR, R.PB, R.EV = saved

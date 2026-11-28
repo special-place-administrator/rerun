@@ -189,6 +189,8 @@ class Pass:
         for row in self.outstanding():
             job, run = row["job"], row["run_id"]
             held = self.receipt(row)
+            if held is None:
+                continue
             fid, got = stops.terminal(self.account, self.store, job, held, 'classify', self.cfg)
             if got is None:
                 continue
@@ -218,9 +220,19 @@ class Pass:
         return calls
 
     def outstanding(self):
-        return [row for row in self.store.running() if row['stage'] == 'classify' and not row['slug']]
+        return [row for row in self.store.pending() + self.store.running() if row['stage'] == 'classify' and not row['slug']]
 
     def receipt(self, row):
+        if not row['run_id']:
+            return None
+        state = self.store.get_all(row['job'])
+        fid, run = state.get('fire'), state.get('run')
+        if fid or run:
+            pointer = self.store.db.execute("SELECT 1 FROM fires WHERE job=? AND chunk='' AND stage='classify' AND slug='' "
+                                            "AND (?='' OR CAST(id AS TEXT)=?) AND (?='' OR run_id=?)",
+                                            (row['job'], fid or '', fid, run or '', run)).fetchone()
+            if not pointer:
+                return None
         return dict(agent=row['agent_id'], run=row['run_id'], fire=row['id'])
 
     def current(self, row):
@@ -233,7 +245,8 @@ class Pass:
     def owner_stop(self, log):
         if self.account:
             for row in self.outstanding():
-                if stops.cancel(self.account, self.store, row['job'], self.receipt(row), log, 'classify', self.cfg) and self.current(row):
+                held = self.receipt(row)
+                if held and stops.cancel(self.account, self.store, row['job'], held, log, 'classify', self.cfg) and self.current(row):
                     self.store.set(row['job'], 'run', '')
 
     def send(self, issue, rules, settings):
@@ -246,17 +259,16 @@ class Pass:
             if settings.get(key):
                 args[key] = settings[key]
         try:
-            result = self.account("send_message", args)
-            run = result["runId"]
-        except Exception as e:
+            run = stops.send(self.account, args)
+        except stops.Refused as e:
             self.store.abandon(fire, str(e)[:200])
             return False
-        self.store.fired(fire, run)
-        self.store.set(job, "run", run)
-        self.store.set(job, "fire", fire)
-        self.store.set(job, "hash", digest(issue))
-        self.store.set(job, "issue", json.dumps({"number": issue["number"], "title": issue.get("title"),
-                                                  "body": issue.get("body"), "labels": labels(issue)}))
+        if not run:
+            return False
+        with self.store._tx():
+            self.store.fired(fire, run)
+            self.store.set_many(job, [('run', run), ('fire', fire), ('hash', digest(issue)),
+                                      ('issue', json.dumps({k: issue.get(k) for k in ('number', 'title', 'body')} | {'labels': labels(issue)}))])
         return True
 
     def once(self, admit=True):
@@ -332,7 +344,8 @@ class Pass:
             self.store.set(job, "priority", where["priority"])
             self.store.set(job, "at", int(self.now()))
             self.store.set(job, "how", "rules")
-        self.similar_pass(repo, rules, [i for i in listed if i["number"] not in joined], cap, calls)
+        held_jobs = {row['job'] for row in self.outstanding()}
+        self.similar_pass(repo, rules, [i for i in listed if i['number'] not in joined and 'classify:%s' % i['number'] not in held_jobs], cap, calls)
 
     def similar_counts(self):
         counts = {}

@@ -149,6 +149,7 @@ class Lines:
             raise RuntimeError("saved ledger is unavailable")
         self.lines[repo] = self.make(line_cfg(self.cfg, repo))
         self.lines[repo].aggregated_drain = True
+        self.lines[repo].store.account_ledgers = lambda: None if self.missing else tuple(d.store for d in self.lines.values())
         self.missing.discard(repo)
         return self.lines[repo]
 
