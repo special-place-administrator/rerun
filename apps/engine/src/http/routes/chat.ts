@@ -1,6 +1,6 @@
 import { chatRequestSchema, runGoalSchema, ENGINE_SESSION_NOT_FOUND, type SessionSource } from '@moldwright/contracts'
 import { Hono } from 'hono'
-import { isUsable, resolveRunModel } from '../../agents/availability.js'
+import { isCurrentApiRoute, isUsable, resolveRunModel } from '../../agents/availability.js'
 import { getAgent } from '../../agents/registry.js'
 import { holdHubToken } from '../../bus/secrets.js'
 import { claimInstallSession } from '../../agents/setup.js'
@@ -35,8 +35,10 @@ chatRoutes.post('/chat', async c => {
     const runAgentView = body.thinkingLevel ? { ...briefedAgent, config: { ...briefedAgent.config, thinkingLevel: body.thinkingLevel } } : briefedAgent
     const source = body.source ?? 'dashboard'
     const override = { connectionId: body.connectionId, provider: body.provider, model: body.model }
-    const { connection, provider, model } = await resolveRunModel(agent, override)
-    if (!isUsable(connection, model)) throw noUsableConnection(connection?.id, model)
+    const route = await resolveRunModel(agent, override)
+    const { connection, provider, model } = route
+    const pinnedApiRoute = source === 'api' && body.connectionId ? route : undefined
+    if (!(pinnedApiRoute ? await isCurrentApiRoute(route) : isUsable(connection, model))) throw noUsableConnection(connection?.id, model)
     const claim = body.install && !body.sessionId ? await claimInstallSession(agentId, () => createSession(agentId, undefined, undefined, source)) : null
     if (claim && 'inFlight' in claim) return c.json({ error: 'the installation is already under way in another conversation', code: 'install_in_flight', sessionId: claim.inFlight }, 409)
     const session = claim ? claim.session : await resolveSession(agentId, body.sessionId, source)
@@ -54,7 +56,7 @@ chatRoutes.post('/chat', async c => {
     })
     const response = toResumableStreamResponse(run.id, async writer => {
         try {
-            const agentRun = await runAgent(runAgentView, session.id, body.message, override, writer, run.id, { source: 'chat', author: body.author, userLanguage: claim ? body.userLanguage : undefined, callableAgentIds: body.callableAgentIds, goal: body.goal, contextSize: body.contextSize, lineage: body.copyIndex === undefined ? undefined : { copyIndex: body.copyIndex } })
+            const agentRun = await runAgent(runAgentView, session.id, body.message, override, writer, run.id, { source: 'chat', author: body.author, userLanguage: claim ? body.userLanguage : undefined, callableAgentIds: body.callableAgentIds, goal: body.goal, contextSize: body.contextSize, lineage: body.copyIndex === undefined ? undefined : { copyIndex: body.copyIndex } }, pinnedApiRoute)
             mergeRunStream(writer, agentRun, meta)
         } catch (err) {
             releaseSession(run.id)

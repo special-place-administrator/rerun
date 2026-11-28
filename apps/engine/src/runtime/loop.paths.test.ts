@@ -112,7 +112,7 @@ vi.mock('../agents/providers.js', async importOriginal => {
 
 const { afterEach, beforeAll, describe, expect, it } = await import('vitest')
 const { mkdir } = await import('node:fs/promises')
-const { APICallError } = await import('ai')
+const { APICallError, LoadAPIKeyError } = await import('ai')
 const { migrate } = await import('../db/migrate.js')
 const { agentConfigSchema } = await import('../agents/types.js')
 const { writeAgentConfig } = await import('../agents/config-write.js')
@@ -724,7 +724,7 @@ describe('run loop paths', () => {
     describe('a credential the provider turns away', () => {
         const unauthorized = () => [
             { type: 'stream-start', warnings: [] },
-            { type: 'error', error: new Error('401 Unauthorized: invalid x-api-key') },
+            { type: 'error', error: new APICallError({ message: '401 Unauthorized: invalid x-api-key', url: 'https://provider.test', statusCode: 401, requestBodyValues: {} }) },
         ]
         const anthropicKey = () => createConnection({ name: 'Anthropic', provider: 'anthropic', models: ['claude-sonnet-5'], extraModels: [], keys: { ANTHROPIC_API_KEY: 'sk-ant-api-revoked' } })
 
@@ -748,10 +748,23 @@ describe('run loop paths', () => {
             expect(isCredentialRejected(cnx.id)).toBe(false)
         })
 
+        it('does not make a connection unavailable from unstructured failure text', async () => {
+            const cnx = await anthropicKey()
+            stream.parts = [
+                { type: 'stream-start', warnings: [] },
+                { type: 'error', error: new Error('A tool received 401 Unauthorized from an unrelated service') },
+            ]
+
+            await run('tool failed', { override: { connectionId: cnx.id } })
+
+            expect(isCredentialRejected(cnx.id)).toBe(false)
+            expect(stream.calls).toHaveLength(1)
+        })
+
         describe('on a Claude sign-in', () => {
             const revoked = () => [
                 { type: 'stream-start', warnings: [] },
-                { type: 'error', error: new Error('AI_LoadAPIKeyError: Failed to authenticate. API Error: 401 OAuth access token has been revoked.') },
+                { type: 'error', error: new LoadAPIKeyError({ message: 'Failed to authenticate. API Error: 401 OAuth access token has been revoked.' }) },
             ]
             const claudeSignIn = () =>
                 createConnection({

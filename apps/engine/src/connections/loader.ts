@@ -41,11 +41,12 @@ export function isConnected(connection: LoadedConnection): boolean {
 }
 
 export function toSummary(connection: LoadedConnection): ConnectionSummary {
+    const credentialRejected = isCredentialRejected(connection.id)
     return {
         id: connection.id,
         ...connection.config,
-        connected: isConnected(connection),
-        credentialRejected: isCredentialRejected(connection.id),
+        connected: !credentialRejected && isConnected(connection),
+        credentialRejected,
         planLimits: readPlanLimits(connection.id),
         signIn: connection.config.provider === 'claude' ? claudeSignInLeft(connection) : null,
         cliModels: readCliModels(connection.id),

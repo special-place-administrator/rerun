@@ -1,5 +1,6 @@
 import { DEFAULT_PROVIDER_MODEL, RERUN_CONNECTION_ID, RERUN_MODEL, cliServesModel, opencodeServesModel, type AgentConfig, type Provider } from '@moldwright/contracts'
 import { liveOpencodeProviderModels } from '../connections/opencode-catalog.js'
+import { isCredentialRejected } from '../connections/credential-rejections.js'
 import { readCliModels } from '../connections/cli-models.js'
 import { readBoxDefault, writeBoxDefault } from '../connections/default.js'
 import { allowedModel } from '../connections/plan.js'
@@ -22,6 +23,11 @@ function servedByProvider(connection: LoadedConnection, model: string): boolean 
 export function isUsable(connection: LoadedConnection | null, model: string | null | undefined): boolean {
     if (!connection || !model) return false
     return isConnected(connection) && servesModel(connection, model) && servedByProvider(connection, model)
+}
+
+export async function isCurrentApiRoute({ connection, provider, model }: RunModel): Promise<boolean> {
+    if (!connection || await findConnection(connection.id) !== connection) return false
+    return !isCredentialRejected(connection.id) && allowedModel(provider, model) === model && isUsable(connection, model)
 }
 
 export function defaultModelOf(connection: LoadedConnection): string {

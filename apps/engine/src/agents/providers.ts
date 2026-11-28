@@ -418,7 +418,7 @@ export type ResolvedModel = { model: ReturnType<typeof wrapLanguageModel>; close
 const noClose = async (): Promise<void> => {}
 
 export function resolveModel(agent: LoadedAgent, override?: ModelOverride, tools?: ToolSet, mcpServers?: RunMcpServer[], { system, screenshots, sessionId, labels, goal, compactAt, onCompact, handover }: ResolveModelOptions = {}): ResolvedModel {
-    const { provider, model } = pairFor(agent, override)
+    const { provider, model } = override?.model ? pairFor(agent, override) : agent.resolved
     const replies = createQuickRepliesCapture()
     const cardTags = createCardTagGuard(agent.id, provider)
     const guard = createFakeToolCallGuard(agent.id)

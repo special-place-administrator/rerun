@@ -76,6 +76,7 @@ export async function patchConnection(id: string, patch: UpdateConnectionInput):
         if (next.baseUrl !== current.config.baseUrl) assertNoInlineCredentials(next.baseUrl)
         await writeConfig(id, next)
         if (next.baseUrl !== current.config.baseUrl) {
+            forgetCredentialRejected(id)
             forgetCustomCatalog(id)
             forgetProviderCatalog(id)
         }
