@@ -30,7 +30,7 @@ class RunGate(unittest.TestCase):
                     r.st.set("j", k, v)
                 r.tick()
                 r.issues = effects
-                eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2, output=effects.report(r.st, "A"))
+                eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2, finalOutput=effects.report(r.st, "A"))
                 r.tick()
                 return r.st.get_all("j")
             finally:
@@ -47,11 +47,11 @@ class RunGate(unittest.TestCase):
         self.assertTrue(seen["cmd"][-3].endswith("gate.py"))
         self.assertEqual((seen["env"]["GATE_POST_STATUS"], seen["env"]["FACTORY_GH"]), ("0", "gh"))
         self.assertTrue(seen["env"]["FACTORY_WORK"].startswith(os.environ.get("FACTORY_DATA_DIR", "/state") + "/"))
-        self.assertEqual(json.loads(kv[R.PUB.KEY])['phase'], 'gated')
+        self.assertEqual(R.PUB.load(kv[R.PUB.KEY])['phase'], 'gated')
 
     def test_gate_crash_keeps_chunk_published(self):
         def run(cmd, **kw): raise OSError("boom")
-        self.assertEqual(json.loads(self.finish(run)[R.PUB.KEY])['phase'], 'published')
+        self.assertEqual(R.PUB.load(self.finish(run)[R.PUB.KEY])['phase'], 'published')
 
 
 if __name__ == "__main__":

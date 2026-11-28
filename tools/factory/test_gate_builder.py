@@ -2,6 +2,7 @@ import contextlib, io, os, sys, tempfile, unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gate as G
+import review_fixture as RF
 
 H = "abcdef0123456789abcdef0123456789abcdef01"
 S8 = H[:8]
@@ -20,10 +21,10 @@ def reviews(ref, body, issue, who):
         if p.endswith("/issues/78"):
             return {"body": issue}
         if p.endswith("/issues/5/comments"):
-            return [{"created_at": "2026-11-12T10:0%d" % i, "html_url": "u/%d" % i, "body": "Review ACCEPT @%s: %s ACCEPT ok" % (S8, w)} for i, w in enumerate(who)]
+            return [RF.comment(w, H, i) for i, w in enumerate(who)]
         return {"sha": H}
     out = io.StringIO()
-    with tempfile.TemporaryDirectory() as td, mock.patch.object(G, "gh_json", fake), mock.patch.object(G, "head_checks", lambda *a: []), \
+    with RF.assignments(), tempfile.TemporaryDirectory() as td, mock.patch.object(G, "gh_json", fake), mock.patch.object(G, "head_checks", lambda *a: []), \
             mock.patch.object(G.F, "STATE", td), mock.patch.object(G.F, "base_roster", lambda *a: None), contextlib.redirect_stdout(out):
         G.gate("special-place-ai-heaven/rerun", "5")
     return next(l for l in out.getvalue().splitlines() if l.startswith("REVIEWS "))

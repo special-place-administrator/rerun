@@ -38,11 +38,12 @@ class E2EJob(unittest.TestCase):
                     r.tick()
                     self.assertEqual([x["chunk"] for x in r.st.running()], ["A1"])
                     r.issues = effects
-                    eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2, output=effects.report(r.st, "A1"))
+                    eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2, finalOutput=effects.report(r.st, "A1"))
                     r.tick()
                     self.assertEqual(applied, ["DIFF"])
                     self.assertIn("receipt:A1", r.st.get_all("71"))
-                    effects.pr.update(state='closed', merged_at='2099-01-01T00:00:00Z', merge_commit_sha=effects.sha)
+                    assert effects.pr is not None
+                    effects.pr.update(state='closed', merged=True, merged_at='2099-01-01T00:00:00Z', merge_commit_sha=effects.sha)
                     effects.refs['refs/heads/dev'] = effects.sha
                     r.tick(); r.tick()
                     self.assertEqual(r.st.get_ready("71", "A1")["state"], "merged")

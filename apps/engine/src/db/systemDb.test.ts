@@ -208,6 +208,20 @@ describe('run error code migration', () => {
     })
 })
 
+describe('terminal output migration', () => {
+    it('leaves completed runs from version 11 without a terminal receipt', async () => {
+        const agent = 'v11output'
+        mkdirSync(agentDataDir(agent), { recursive: true })
+        const old = createClient({ url: `file:${systemDbPath(agent)}` })
+        await migrateSqlite(old, SYSTEM_DB_MIGRATIONS.filter(step => step.version <= 11), systemDbPath(agent))
+        await old.execute("INSERT INTO runs (id, agent_id, session_id, started_at, status) VALUES ('r1', 'v11output', 's', 'x', 'done')")
+        old.close()
+        const { client } = await getSystemDb(agent)
+        expect((await client.execute("SELECT final_output FROM runs WHERE id = 'r1'")).rows[0].final_output).toBeNull()
+        closeSystemDb(agent)
+    })
+})
+
 describe('getSystemDb pooling', () => {
     it('shares one open between concurrent callers', async () => {
         const [a, b, c] = await Promise.all([getSystemDb('pooled'), getSystemDb('pooled'), getSystemDb('pooled')])

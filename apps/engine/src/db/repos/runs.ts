@@ -99,6 +99,7 @@ export async function startRun(agentId: string, sessionId: string, id: string = 
         compactSummaryChars: null,
         compactAtTokens: null,
         handoverPath: null,
+        finalOutput: null,
     }
     const { db } = await getSystemDb(agentId)
     await db.insert(runs).values(row)
@@ -181,7 +182,7 @@ export async function updateRunLive(agentId: string, id: string, { stepCount, us
 
 type UsageTokens = { inputTokens?: number; outputTokens?: number; totalTokens?: number; reasoningTokens?: number; cachedInputTokens?: number }
 
-export async function finishRun(agentId: string, id: string, usage: UsageTokens | null | undefined, stepCount: number, costMicros: number | null = null, context?: ContextOccupancy, goalState?: 'met' | 'not_met'): Promise<void> {
+export async function finishRun(agentId: string, id: string, usage: UsageTokens | null | undefined, stepCount: number, costMicros: number | null = null, context?: ContextOccupancy, goalState?: 'met' | 'not_met', finalOutput: string | null = null): Promise<void> {
     const { db } = await getSystemDb(agentId)
     await db.update(runs).set({
         status: 'done',
@@ -195,7 +196,8 @@ export async function finishRun(agentId: string, id: string, usage: UsageTokens 
         reasoningTokens: usage?.reasoningTokens ?? null,
         totalTokens: usage?.totalTokens ?? null,
         ...(goalState ? { goalState } : {}),
-    }).where(eq(runs.id, id))
+        finalOutput,
+    }).where(and(eq(runs.id, id), eq(runs.agentId, agentId), eq(runs.status, 'running')))
 }
 
 export async function failRun(agentId: string, id: string, error: string, errorCode: string | null = null): Promise<void> {

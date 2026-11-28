@@ -86,7 +86,7 @@ runRoutes.get('/', async c => {
     const branch = c.req.query('branch') || undefined
     if (branch !== undefined && branch.length > 200) return c.json({ error: 'branch must be at most 200 characters' }, 400)
     const rows = await listRunsByAgent(agentId, { limit, sessionId, status, job, branch })
-    return c.json({ runs: rows.map(({ goalJson, goalState, goalTurns: _turns, goalVerdictsJson, ...rest }) => ({ ...rest, goal: goalRecord(goalJson, goalState, goalVerdictsJson) })) })
+    return c.json({ runs: rows.map(({ finalOutput: _finalOutput, goalJson, goalState, goalTurns: _turns, goalVerdictsJson, ...rest }) => ({ ...rest, goal: goalRecord(goalJson, goalState, goalVerdictsJson) })) })
 })
 
 runRoutes.get('/:rid/steps', async c => {
@@ -112,5 +112,5 @@ runRoutes.get('/:rid', async c => {
     if (!run || run.agentId !== agentId) return c.json({ error: 'run not found' }, 404)
     const output = await collectAssistantText(agentId, run.sessionId, run.startedAt, run.finishedAt)
     const { goalJson, goalState, goalTurns: _turns, goalVerdictsJson, ...rest } = run
-    return c.json({ ...rest, output, goal: goalRecord(goalJson, goalState, goalVerdictsJson) })
+    return c.json({ ...rest, finalOutput: run.status === 'done' ? run.finalOutput : null, output, goal: goalRecord(goalJson, goalState, goalVerdictsJson) })
 })

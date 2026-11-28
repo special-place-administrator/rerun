@@ -1,6 +1,7 @@
 import os, sys, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import evidence as E
+import review_fixture as RF
 import gate as G
 
 FULL = "special-place-ai-heaven/testpilot"
@@ -101,10 +102,13 @@ class TestReview(unittest.TestCase):
     FIRED = "2026-11-12T08:05:00Z"
 
     def test_sha_bound_verdict_after_fired(self):
-        rv = lambda i, t, sha, name, v: cm(i, t, "Review %s @%s: %s %s @%s: note" % (v, sha, name, v, sha))
-        c = [rv(1, "08:04", "abcdef01", "LINUS", "ACCEPT"), rv(2, "08:06", "11111111", "LINUS", "ACCEPT"), rv(3, "08:07", "abcdef01", "BRUCE", "ACCEPT")]
+        self.enterContext(RF.assignments())
+        def rv(i, t, sha, name, v):
+            row = cm(i, t, "Review %s @%s: %s %s @%s: note" % (v, sha, name, v, sha))
+            return dict(row, **RF.author(name, row['created_at']))
+        c = [rv(1, "08:04", self.HEAD, "LINUS", "ACCEPT"), rv(2, "08:06", "1" * 40, "LINUS", "ACCEPT"), rv(3, "08:07", self.HEAD, "BRUCE", "ACCEPT")]
         self.assertEqual(E.review(fake({COMMENTS: c}), FULL, 209, self.HEAD, "LINUS", self.FIRED)[0], "NONE")
-        verdict, d = E.review(fake({COMMENTS: c + [rv(4, "08:08", "abcdef01", "LINUS", "REJECT")]}), FULL, 209, self.HEAD, "linus", self.FIRED)
+        verdict, d = E.review(fake({COMMENTS: c + [rv(4, "08:08", self.HEAD, "LINUS", "REJECT")]}), FULL, 209, self.HEAD, "linus", self.FIRED)
         self.assertEqual((verdict, d["comment"], d["url"]), ("REJECT", 4, "https://github.com/x/4"))
         self.assertEqual(E.review(fake({COMMENTS: c}), FULL, 209, self.HEAD, "BRUCE", self.FIRED)[0], "ACCEPT")
 

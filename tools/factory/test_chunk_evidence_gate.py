@@ -17,7 +17,7 @@ class ChunkProof(Batch):
         rid = self.r.fire_batch(st.ready_list())
         effects = Effects('fixture/repo', 'a'*40, 'b'*40, 'c'*40)
         self.r.issues = effects
-        self.eng.runs[rid].update(status='done', inputTokens=17, outputTokens=2, output=effects.report(st, 'A'))
+        self.eng.runs[rid].update(status='done', inputTokens=17, outputTokens=2, finalOutput=effects.report(st, 'A'))
         def read(path):
             if path.endswith('chunk/j-B'):
                 return []
@@ -61,7 +61,7 @@ class ChunkProof(Batch):
         self.assertNotIn('published:B', st.get_all('j'))
         self.assertEqual(effects.writes, ['/git/refs', '/pulls', '/statuses/' + effects.sha])
         self.assertEqual([c.args[-1] for c in apply.call_args_list], [['A.py']])
-        self.assertEqual(gate.call_count, 1)
+        self.assertEqual(gate.call_count, 2)
         self.assertEqual(st.queued(), [])
         self.assertEqual(st.get_ready('j', 'B')['attempts'], 0)
         self.assertIn('B', [l['chunk'] for l in st.open_leases()])

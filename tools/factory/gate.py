@@ -2,12 +2,13 @@
 import fnmatch, json, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import publication
+import authors
 import cutshape
 import factory as F
 
 GH = F.GH
 TESTF = cutshape.TESTF
-REVIEW_RE = re.compile(r"^\s*Review (ACCEPT|REJECT) @([0-9a-f]{8}): ([A-Za-z][A-Za-z0-9_-]*) (ACCEPT|REJECT)\b")
+REVIEW_RE = re.compile(r"^\s*Review (ACCEPT|REJECT) @([0-9a-f]{40}): ([A-Za-z][A-Za-z0-9_-]*) (\1) @\2:")
 ANSI = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
 
 
@@ -16,6 +17,26 @@ LAST = {}
 
 class NoAnswer(Exception):
     pass
+
+
+def reviewer_identity(user, role):
+    try:
+        principals = json.loads(os.environ.get('FACTORY_REVIEWER_IDS', '{}'))
+    except ValueError as e:
+        raise NoAnswer('invalid reviewer principal configuration') from e
+    if not isinstance(principals, dict) or not all(re.fullmatch('[A-Z][A-Z0-9_-]*', key) and
+            type(uid) is int and uid > 0 for key, uid in principals.items()) or len(set(principals.values())) != len(principals):
+        raise NoAnswer('invalid reviewer principal configuration')
+    return (isinstance(user, dict) and type(user.get('id')) is int and user['id'] == principals.get(role.upper())
+            and user.get('type') in ('User', 'Bot') and bool(user.get('login')) and not authors.is_factory({'user': user}))
+
+
+def authenticated_review(comment, head):
+    match = REVIEW_RE.match(comment.get('body') or '')
+    if (not match or match[2] != head or not reviewer_identity(comment.get('user'), match[3])
+            or not comment.get('created_at') or comment.get('updated_at') != comment['created_at']):
+        return None
+    return match
 
 
 def gh_json(path, paginate=False, jq=".[]"):
@@ -302,11 +323,21 @@ def ledger_builders(full, jobrepo, jobn, ids, ref):
 def gate(repo, n):
     full = F.repo_full(repo)
     pr = gh_json("repos/%s/pulls/%s" % (full, n))
+    if not isinstance(pr, dict):
+        raise NoAnswer("unreadable pull request")
+    revision = None
+    receipt_branch = pr['head']['ref']
     if 'GATE_PUBLICATION' in os.environ:
         op = json.loads(os.environ['GATE_PUBLICATION'])
-        if (not isinstance(pr, dict) or full != op['repo'] or str(n) != str(op['number']) or pr['state'] != 'open'
-                or not publication.pr_matches(pr, op)):
+        if not isinstance(op, dict):
+            raise NoAnswer('missing publication identity')
+        if (full != op['repo'] or str(n) != str(op['number']) or pr['state'] != 'open' or pr.get('draft') is not False
+                or pr['base'].get('sha') != op['base'] or not publication.pr_matches(pr, op)):
             raise NoAnswer('pull request no longer matches the recorded publication')
+        receipt_branch = 'factory/job-' + op['fire']['job']
+        if not re.fullmatch(re.escape(receipt_branch) + r'-[0-9a-f]{32}', pr['head']['ref']):
+            raise NoAnswer('unexpected publication branch')
+        revision = op['base']
     head = pr["head"]["sha"]
     s8 = head[:8]
     files = gh_json("repos/%s/pulls/%s/files?per_page=100" % (full, n), paginate=True)
@@ -335,8 +366,8 @@ def gate(repo, n):
     put("CI_GREEN", st == "GREEN", "%s: %d check-runs on %s, e.g. %s" % (st, len(cs), s8, cs[0]["url"] if cs else "none"))
 
     dt = fld.get("done-test")
-    jobpr = re.fullmatch(r"factory/job-\d+", pr["head"]["ref"]) is not None
-    rc = receipts(pbody, pr["head"]["ref"])
+    jobpr = re.fullmatch(r"factory/job-\d+", receipt_branch) is not None
+    rc = receipts(pbody, receipt_branch)
     want = ids or sorted(rc)
     if jobpr:
         for i, (key, what) in enumerate((("DONE_TEST", "done-test"), ("FAIL_BEFORE", "fail-before"))):
@@ -400,11 +431,13 @@ def gate(repo, n):
     builder = (fld.get("builder") or "").strip().lower() or None
     builders, unbound = ([builder] if builder else []), None
     if m and not mb:
-        builders, unbound = ledger_builders(full, jobrepo, jobn, ids, pr["head"]["ref"])
+        builders, unbound = ledger_builders(full, jobrepo, jobn, ids, receipt_branch)
         builder = builders[0] if builders else None
     roster_err, ro = None, None
     try:
         ro = F.base_roster(full)
+        if revision is not None and F.base_roster(full, revision) != ro:
+            raise F.RosterError('target revision and repository review policy differ')
     except F.RosterError as e:
         roster_err = str(e)
     for f in files:
@@ -426,8 +459,8 @@ def gate(repo, n):
         need.add("ADA")
     verdict, refused = {}, []
     for cm in sorted(gh_json("repos/%s/issues/%s/comments?per_page=100" % (full, n), paginate=True), key=lambda c: c["created_at"]):
-        mm = REVIEW_RE.match(cm.get("body") or "")
-        if mm and mm.group(2) == s8:
+        mm = authenticated_review(cm, head)
+        if mm:
             if mm.group(3).lower() in builders and mm.group(4) == "ACCEPT":
                 refused.append(mm.group(3).upper())
                 continue
@@ -485,7 +518,7 @@ def gate(repo, n):
     for k, v in res.items():
         print("%s %s %s" % (k, "PASS" if v["ok"] else "FAIL", v["receipt"]))
     os.makedirs(F.STATE + "/gate", exist_ok=True)
-    json.dump({"repo": full, "pr": int(n), "head": head, "verdict": "FAIL" if failed else "PASS", "checks": res},
+    json.dump({"repo": full, "pr": int(n), "head": head, "base": pr.get("base", {}).get("sha"), "verdict": "FAIL" if failed else "PASS", "checks": res},
               open(F.STATE + "/gate/%s-%s-%s.json" % (F.folder(full), n, head), "w"), indent=1)
     return 3 if failed else 0
 
@@ -511,7 +544,7 @@ NOTE_MAX = 60000
 
 def review(a):
     if len(a) < 3 or a[2] not in ("ACCEPT", "REJECT") or "--as" not in a or "--note" not in a:
-        print("usage: review <repo> <PR> ACCEPT|REJECT --as <NAME> --note '<text>' [--sha <head commit you read>]")
+        print("usage: review <repo> <PR> ACCEPT|REJECT --as <NAME> --note '<text>' --sha <full head commit you read>")
         return 2
     full, n = F.repo_full(a[0]), a[1].lstrip("#")
     name = a[a.index("--as") + 1].upper()
@@ -519,18 +552,23 @@ def review(a):
     if not re.fullmatch(r"[A-Z][A-Z0-9_-]*", name):
         print("--as must be a name like LINUS, BRUCE")
         return 2
-    read = None
-    if "--sha" in a:
-        read = (a[a.index("--sha") + 1:] or [""])[0].lower()
-        if not re.fullmatch(r"[0-9a-f]{7,40}", read):
-            print("--sha must be the 7 to 40 hex characters of the head commit you read")
-            return 2
+    if "--sha" not in a:
+        print("--sha must name the full head commit you reviewed")
+        return 2
+    read = (a[a.index("--sha") + 1:] or [""])[0].lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", read):
+        print("--sha must be the 40 hex characters of the head commit you read")
+        return 2
     pr = gh_json("repos/%s/pulls/%s" % (full, n))
-    if read and not pr["head"]["sha"].startswith(read):
+    if not isinstance(pr, dict):
+        raise NoAnswer("unreadable pull request")
+    if read != pr["head"]["sha"]:
         print("REFUSED: PR head is now %s, you read %s. Read the new head and review again. Nothing posted." % (pr["head"]["sha"][:8], read[:8]))
         return 2
-    s8 = pr["head"]["sha"][:8]
-    body = "Review %s @%s: %s %s @%s: %s" % (a[2], s8, name, a[2], s8, note)
+    if not reviewer_identity(gh_json('user'), name):
+        print("REFUSED: the authenticated account is not the assigned reviewer. Nothing posted.")
+        return 2
+    body = "Review %s @%s: %s %s @%s: %s" % (a[2], read, name, a[2], read, note)
     r = subprocess.run([GH, "pr", "comment", n, "-R", full, "--body", body], capture_output=True, text=True)
     if r.returncode:
         print("review not posted: " + (r.stderr or r.stdout)[-200:])

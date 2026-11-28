@@ -258,7 +258,7 @@ export async function runAgent(agent: LoadedAgent, sessionId: string, userText: 
 }
 
 type Settlement =
-    | { kind: 'done'; text: string; usage: LanguageModelUsage | undefined; costMicros: number | null; messages: ModelMessage[] }
+    | { kind: 'done'; text: string; finalAnswer: boolean; usage: LanguageModelUsage | undefined; costMicros: number | null; messages: ModelMessage[] }
     | { kind: 'error'; error: unknown; errorCode?: RunErrorCode | null; messages?: ModelMessage[]; fromProvider?: boolean }
     | { kind: 'cancelled' }
 
@@ -356,9 +356,9 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
                     goalChecked = verdict.met ? 'met' : 'not_met'
                 }
             }
-            await finishRun(agent.id, run.id, plusDelegated(settlement.usage, delegated), stepsToWrite(), settlement.costMicros, contextUsage?.(), goalChecked).catch(() => {})
-            await touchSession(agent.id, sessionId).catch(() => {})
             text = redactSecrets(settlement.text, runSecrets(agent))
+            await finishRun(agent.id, run.id, plusDelegated(settlement.usage, delegated), stepsToWrite(), settlement.costMicros, contextUsage?.(), goalChecked, trigger.source === 'trigger' && settlement.finalAnswer && !pending ? text : null).catch(() => {})
+            await touchSession(agent.id, sessionId).catch(() => {})
             usage = settlement.usage
             costMicros = settlement.costMicros
             if (updateInvoked) await updateInvoked(current => {
@@ -619,7 +619,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
                     })
                     return
                 }
-                await settle({ kind: 'done', text, usage: totalUsage, costMicros: runCostMicros ?? costMicrosFrom(providerMetadata), messages: response.messages })
+                await settle({ kind: 'done', text, finalAnswer: finishReason === 'stop' && !toolCallWithheld, usage: totalUsage, costMicros: runCostMicros ?? costMicrosFrom(providerMetadata), messages: response.messages })
             },
         })
 

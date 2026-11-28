@@ -319,7 +319,7 @@ class Runner:
             if build and any(type(row.get(k)) is not int or row[k] < 0 for k in ('input_tokens', 'output_tokens')):
                 return
             if build:
-                f = dict(f, produced=produced(row.get('output'), f['dispatch_key'], f['chunk']), usage=[tin, tout])
+                f = dict(f, produced=produced(row.get('final_output'), f['dispatch_key'], f['chunk']), usage=[tin, tout])
             ev = self.evidence(f) if self.evidence else ('NONE' if build else 'OK', '')
             if not ev or ev[0] != 'OK':
                 return
@@ -407,27 +407,34 @@ class Runner:
                 tree = head.tree(proof['sha'])
                 op = dict(phase='prepared', fire=PUB.owner(f), test=res, repo=proof['repo'], base=proof['base'],
                           sha=proof['sha'], tree=tree, digest=hashlib.sha256(patch.encode()).hexdigest(),
-                          branch='factory/job-' + job, target=kv['base_branch'], title=kv['title'], usage=f['usage'])
-                op['body'] = (PB.body('%s#%s' % (proof['repo'], job), {chunk: res}) +
-                              '\n\n<!-- factory-publication:%s:%s -->' % (f['dispatch_key'], f['id']))
+                          branch='factory/job-' + job + '-' + uuid.uuid4().hex, target=kv['base_branch'], title=kv['title'], usage=f['usage'])
+                op['body'] = PB.handoff(op)
                 if op['branch'] == op['target']:
                     return False
-                self.st.set(job, PUB.KEY, json.dumps(op))
-                return PUB.resume(self.st, self.issues, op, self.run_gate)
+                PUB.store(self.st, op)
+            return self.publication_current(f, op)
         except (UnverifiedCheckout, Unavailable, KeyError, AttributeError, TypeError, ValueError,
                 OSError, IndexError, subprocess.SubprocessError, GH.GhError) as e:
             log('publication held for %s/%s: %s' % (job, chunk, type(e).__name__))
             return False
+
+    def publication_current(self, f, op):
+        def active():
+            row = self.st.db.execute("SELECT * FROM fires WHERE id=? AND stage='build' AND status='running'", (f['id'],)).fetchone()
+            ready = self.st.get_ready(f['job'], f['chunk'])
+            return (row is not None and PUB.owner(row) == op['fire'] and ready is not None
+                    and ready['state'] == 'running' and not self.lease_closed(f))
+        return active() and PUB.resume(self.st, self.issues, op, self.run_gate) and active()
 
     def recover_publication(self, f):
         raw = self.st.get_all(f['job']).get(PUB.KEY)
         if raw is None:
             return False
         try:
-            op = json.loads(raw)
+            op = PUB.load(raw)
             if op['fire'] != PUB.owner(f):
                 return False
-            if not self.lease_closed(f) and PUB.resume(self.st, self.issues, op, self.run_gate):
+            if self.publication_current(f, op):
                 self.st.close_fire(f['id'], f['run_id'], 'done', iso(self.clock()), *op['usage'])
         except (AttributeError, KeyError, TypeError, ValueError, IndexError, OSError, GH.GhError, subprocess.SubprocessError) as e:
             log('publication readback held for job %s: %s' % (f['job'], type(e).__name__))
@@ -438,12 +445,12 @@ class Runner:
                    GATE_PUBLICATION=json.dumps(op), FACTORY_WORK=os.path.join(os.environ.get('FACTORY_DATA_DIR', '/state'), 'work'))
         evaluated = subprocess.run([sys.executable, os.path.join(HERE, 'gate.py'), op['repo'], str(op['number'])],
                                    env=env, capture_output=True, text=True, timeout=600)
-        return {0:'success', 3:'failure'}.get(evaluated.returncode)
+        return 'success' if evaluated.returncode == 0 else None
 
     def see_merges(self):
         for job, raw in self.st.db.execute('SELECT job,v FROM kv WHERE k=?', (PUB.KEY,)).fetchall():
             try:
-                op = json.loads(raw)
+                op = PUB.load(raw)
                 fire = self.st.db.execute("SELECT * FROM fires WHERE id=? AND job=? AND stage='build' AND status='done'",
                                           (op['fire']['id'], job)).fetchone()
                 if not fire or PUB.owner(fire) != op['fire']:

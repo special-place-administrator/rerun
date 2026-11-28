@@ -74,8 +74,8 @@ def build(get, full, issue, base, ch, fired):
 
 def review(get, full, pr, head, name, fired):
     for c in reversed(comments(get, full, pr)):
-        m = G.REVIEW_RE.match(c.get("body") or "")
-        if m and m.group(2) == head[:8] and m.group(3).upper() == name.upper() and ts(c["created_at"]) > ts(fired):
+        m = G.authenticated_review(c, head)
+        if m and m.group(3).upper() == name.upper() and ts(c["created_at"]) > ts(fired):
             return m.group(4), {"comment": c["id"], "url": c.get("html_url")}
     return "NONE", "no %s verdict @%s after %s" % (name.upper(), head[:8], fired)
 

@@ -3,6 +3,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import factory as F
 import gate as G
+import review_fixture as RF
 import roster as R
 
 H = "abcdef0123456789abcdef0123456789abcdef01"
@@ -17,7 +18,7 @@ def risk(files, comments=(), other=("deploy/vps/dev-engine-status.sh",), gh=None
         if p.endswith("/pulls/5/files"):
             return [f if isinstance(f, dict) else {"filename": f, "additions": 1, "deletions": 0} for f in files]
         if p.endswith("/issues/5/comments"):
-            return [{"created_at": "2026-11-12T10:0%d" % i, "body": b} for i, b in enumerate(comments)]
+            return [dict(RF.author("MARGARET", "2026-11-12T10:0%d" % i), body=b) for i, b in enumerate(comments)]
         raise AssertionError(path)
 
     def gh_json(path, paginate=False, jq=".[]"):
@@ -30,7 +31,7 @@ def risk(files, comments=(), other=("deploy/vps/dev-engine-status.sh",), gh=None
             return []
         raise AssertionError(path)
     out, code = io.StringIO(), 0
-    with mock.patch.object(F, "api", api), mock.patch.object(G, "gh_json", gh or gh_json), mock.patch.object(F, "base_roster", lambda full: ROSTER), \
+    with RF.assignments(), mock.patch.object(F, "api", api), mock.patch.object(G, "gh_json", gh or gh_json), mock.patch.object(F, "base_roster", lambda full: ROSTER), \
             mock.patch.object(F, "jev_risk", jev or mock.Mock(side_effect=AssertionError("no model"))), contextlib.redirect_stdout(out):
         try:
             F.cmd_risk(["rerun", "5", *flags])
@@ -55,7 +56,7 @@ class TestRiskClaims(unittest.TestCase):
         self.assertEqual(code, 1, lines)
 
     def test_owner_accept_naming_the_claim_clears_it(self):
-        code, lines = risk(["apps/engine/Dockerfile"], ["Review ACCEPT @%s: MARGARET ACCEPT ok, merges after #77" % H[:8]])
+        code, lines = risk(["apps/engine/Dockerfile"], ["Review ACCEPT @%s: MARGARET ACCEPT @%s: ok, merges after #77" % (H,H)])
         self.assertIn("CLAIM engine-start: also #77 (cleared by MARGARET)", lines)
         self.assertEqual(code, 0, lines)
 

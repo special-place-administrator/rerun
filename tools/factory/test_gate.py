@@ -2,6 +2,7 @@ import contextlib, io, os, re, subprocess, sys, unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gate as G
+import review_fixture as RF
 
 T = "2026-11-10T23:00:00.0000000Z "
 NEXT = T + "        FAIL [   0.071s] (  3/9) terminal_commander_daemon bucket_wait::wake_on_match\n" + \
@@ -72,6 +73,18 @@ class PythonGate(unittest.TestCase):
         self.assertFalse(G.same("tests/test_mm.py::C::test_a", "tests/test_m.py"))
 
 
+class ReviewIdentity(unittest.TestCase):
+    def test_needs_assigned_unchanged_comment_at_the_full_head(self):
+        head = 'a' * 40
+        cm = RF.comment('LINUS', head)
+        with RF.assignments():
+            self.assertIsNotNone(G.authenticated_review(cm, head))
+            self.assertIsNone(G.authenticated_review(cm, 'a' * 39 + 'b'))
+            self.assertIsNone(G.authenticated_review(dict(cm, user=RF.comment('BRUCE', head)['user']), head))
+            self.assertIsNone(G.authenticated_review(dict(cm, updated_at='later'), head))
+            self.assertIsNone(G.authenticated_review(dict(cm, body=str(cm['body']).replace(head, head[:8])), head))
+
+
 class ReviewSha(unittest.TestCase):
     HEAD = "abcdef0123456789" + "0" * 24
 
@@ -81,16 +94,15 @@ class ReviewSha(unittest.TestCase):
         def fake_run(cmd, *a, **k):
             posted.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, "https://github.com/o/r/pull/9#issuecomment-1\n", "")
-        with mock.patch.object(G, "gh_json", lambda path, **k: {"head": {"sha": self.HEAD}}), \
+        with RF.assignments(), mock.patch.object(G, "gh_json", lambda path, **k: RF.author("LINUS", "now")["user"] if path == "user" else {"head": {"sha": self.HEAD}}), \
                 mock.patch.object(G.subprocess, "run", fake_run), contextlib.redirect_stdout(out):
             code = G.review(["rerun", "9", "ACCEPT", "--as", "linus", "--note", "looks fine"] + list(extra))
         return code, out.getvalue(), [c[c.index("--body") + 1] for c in posted]
 
-    def test_without_sha_posts_as_before(self):
-        code, out, bodies = self.review()
-        self.assertEqual(code, 0, out)
-        self.assertEqual(bodies, ["Review ACCEPT @abcdef01: LINUS ACCEPT @abcdef01: looks fine"])
-        self.assertTrue(G.REVIEW_RE.match(bodies[0]))
+    def test_without_sha_posts_nothing(self):
+        code, _, bodies = self.review()
+        self.assertEqual(code, 2)
+        self.assertEqual(bodies, [])
 
     def test_a_proof_of_twenty_asks_is_posted_whole(self):
         note = "\n".join("ASK %d: MET tools/factory/planning.py:%d test_number_%d shows it holds for the queue, the copy and the head" % (n, 300 + n, n) for n in range(1, 21))
@@ -99,27 +111,27 @@ class ReviewSha(unittest.TestCase):
         def fake_run(cmd, *a, **k):
             posted.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, "https://github.com/o/r/pull/9#issuecomment-1\n", "")
-        with mock.patch.object(G, "gh_json", lambda path, **k: {"head": {"sha": self.HEAD}}), \
+        with RF.assignments(), mock.patch.object(G, "gh_json", lambda path, **k: RF.author("BRUCE", "now")["user"] if path == "user" else {"head": {"sha": self.HEAD}}), \
                 mock.patch.object(G.subprocess, "run", fake_run), contextlib.redirect_stdout(out):
-            code = G.review(["rerun", "9", "ACCEPT", "--as", "bruce", "--note", note])
+            code = G.review(["rerun", "9", "ACCEPT", "--as", "bruce", "--note", note, "--sha", self.HEAD])
         self.assertEqual(code, 0, out.getvalue())
         self.assertGreater(len(note), 1500)
         self.assertTrue(posted[0][posted[0].index("--body") + 1].endswith(note))
 
     def test_matching_sha_posts(self):
-        for sha in (self.HEAD, self.HEAD[:8], self.HEAD[:7].upper()):
+        for sha in (self.HEAD, self.HEAD.upper()):
             code, out, bodies = self.review("--sha", sha)
             self.assertEqual(code, 0, out)
-            self.assertEqual(bodies, ["Review ACCEPT @abcdef01: LINUS ACCEPT @abcdef01: looks fine"])
+            self.assertEqual(bodies, ["Review ACCEPT @%s: LINUS ACCEPT @%s: looks fine" % (self.HEAD, self.HEAD)])
 
     def test_moved_head_refuses_and_posts_nothing(self):
-        code, out, bodies = self.review("--sha", "1234567890abcdef")
+        code, out, bodies = self.review("--sha", "1" * 40)
         self.assertNotEqual(code, 0)
         self.assertIn("REFUSED", out)
         self.assertEqual(bodies, [])
 
     def test_too_short_or_not_hex_sha_refuses(self):
-        for sha in ("", "a", "abcdef", "abcdefg1"):
+        for sha in ("", "a", "abcdef", "abcdefg1", self.HEAD[:8]):
             code, out, bodies = self.review("--sha", sha)
             self.assertNotEqual(code, 0, sha)
             self.assertEqual(bodies, [], sha)
@@ -149,11 +161,11 @@ def _run_gate(files, comments, roster, builder="code"):
         if p.endswith("/issues/78"):
             return {"body": "- [ ] O2. x | builder: %s | done-test: t | max-lines: 300" % builder}
         if p.endswith("/issues/5/comments"):
-            return [{"created_at": "2026-11-12T10:0%d" % i, "html_url": "u/%d" % i, "body": "Review ACCEPT @%s: %s ACCEPT ok" % (S8, who)} for i, who in enumerate(comments)]
+            return [RF.comment(who, H, i) for i, who in enumerate(comments)]
         return {"sha": H}
 
     out = io.StringIO()
-    with tempfile.TemporaryDirectory() as td, mock.patch.object(G, "gh_json", fake), mock.patch.object(G, "head_checks", lambda *a: []), \
+    with RF.assignments(), tempfile.TemporaryDirectory() as td, mock.patch.object(G, "gh_json", fake), mock.patch.object(G, "head_checks", lambda *a: []), \
             mock.patch.object(G.F, "STATE", td), mock.patch.object(G.F, "base_roster", roster), contextlib.redirect_stdout(out):
         G.gate("special-place-ai-heaven/rerun", "5")
     return next(l for l in out.getvalue().splitlines() if l.startswith("REVIEWS ")), calls

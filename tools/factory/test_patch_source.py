@@ -35,7 +35,7 @@ class PatchSource(unittest.TestCase):
                 r.tick()
                 r.issues = effects
                 r.run_gate = lambda op: 'success'
-                eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2, output=effects.report(r.st, "A"))
+                eng.runs["run1"].update(status="done", inputTokens=7, outputTokens=2, finalOutput=effects.report(r.st, "A"))
                 r.tick()
                 seen["kv"] = r.st.get_all("j")
             finally:

@@ -253,6 +253,15 @@ describe('run loop paths', () => {
             expect(sentTools(stream.calls[0])).toContain('linear_list_issues')
         })
 
+        it('stores the last answer of a completed multi-step trigger, not its progress messages', async () => {
+            holdBackLinear()
+            stream.turns = searchThenList()
+            const { started, sessionId, outcome } = await run('read the fixture', { trigger: { source: 'trigger', slug: 'fixture', name: 'Fixture' } })
+            expect(outcome.kind).toBe('done')
+            expect(JSON.stringify(await listMessages(id, sessionId))).toContain('Reading the issues.')
+            expect((await getRun(id, started.runId))?.finalOutput).toBe('There are no new issues.')
+        })
+
         it('sends the same list of tools on every step, whatever a search finds', async () => {
             holdBackLinear()
             stream.turns = searchThenList()
@@ -538,6 +547,12 @@ describe('run loop paths', () => {
         await run('help me', { trigger: { source: 'chat', author: { id: 'u1', name: 'Marie' } } })
 
         expect(sent.find(n => n.event === 'agent.notification')?.metadata).toMatchObject({ toolCallId: 'call-1', toolName: 'ask_user', authorId: 'u1' })
+    })
+
+    it('does not turn a trigger waiting for an answer into a receipt', async () => {
+        stream.parts = toolTurn('ask_user', { question: 'Which color?' })
+        const { started } = await run('help me', { trigger: { source: 'trigger', slug: 'fixture', name: 'Fixture' } })
+        expect(await getRun(id, started.runId)).toMatchObject({ status: 'done', finalOutput: null })
     })
 
     it('leaves the author out of a question raised by a scheduled run', async () => {

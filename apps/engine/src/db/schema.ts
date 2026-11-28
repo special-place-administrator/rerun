@@ -67,6 +67,7 @@ export const runs = sqliteTable('runs', {
     compactSummaryChars: integer('compact_summary_chars'),
     compactAtTokens: integer('compact_at_tokens'),
     handoverPath: text('handover_path'),
+    finalOutput: text('final_output'),
 })
 
 export const runSteps = sqliteTable('run_steps', {

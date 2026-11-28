@@ -21,6 +21,18 @@ def body(job_ref, receipts):
     return "\n".join(lines)
 
 
+def handoff(op):
+    job, chunk = op['fire']['job'], op['fire']['chunk']
+    receipt = body('%s#%s' % (op['repo'], job), {chunk: op['test']})
+    return ('## Done\nPrepared chunk %s at `%s`.\n\n## Evidence\n%s\nBase: `%s`\nTested tree: `%s`'
+            '\n\n## Not changed\nNo other chunk is included.'
+            '\n\n## Unsure\nThe done-test does not establish repository-wide correctness.'
+            '\n\n## Open\nRequired reviews and CI are evaluated separately on this revision.'
+            '\n\n## Next owner and their done-test\nAssigned reviewers: verify the diff and the receipt on this exact head.'
+            '\n\n<!-- factory-publication:%s:%s -->' %
+            (chunk, op['sha'], receipt, op['base'], op['tree'], op['fire']['dispatch_key'], op['fire']['id']))
+
+
 def publish(worktree, issue, title, base, open_pr, paths, remote="origin", body=""):
     head = "factory/job-%s" % issue
     extra = _outside(worktree, paths)
