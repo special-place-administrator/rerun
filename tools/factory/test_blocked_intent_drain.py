@@ -136,6 +136,78 @@ class BlockedIntentDrain(Pair):
     def test_update_marker_counts_finishing_replan_until_terminal(self):
         self.check_replan_marker('p/q')
 
+    def check_retaken_replan(self, switch_project):
+        self.close()
+        self.cfg['types'] = {
+            'coder': {'coworkers': [{'id': 'b1', 'name': 'B1', 'runs': 1}]},
+            'planner': {'coworkers': [{'id': 'p1', 'name': 'Boss', 'runs': 1}]},
+        }
+        with contextlib.closing(D.Dispatcher(self.cfg, self.w.account, self.w.gh, now=lambda: self.w.clock)) as line:
+            line.once()
+            self.w.finish('b1', 'BLOCKED: plan: a file outside its paths')
+            line.once()
+            original = line.store.get_job('5')
+            assert original is not None
+            run = original['replan_run']
+            self.w.unlabelled.clear()
+            line.once()
+            retaken = line.store.get_job('5')
+            assert retaken is not None
+            self.assertEqual(retaken['state'], 'building')
+            self.assertNotEqual(retaken['run'], run)
+        self.d = self.new()
+        self.w.finish('b1', 'BLOCKED: cannot write the file')
+        self.mark_update()
+        if switch_project:
+            self.select('p/q')
+        self.tick(2)
+        self.assertEqual(self.d.active, 'p/q' if switch_project else 'o/r')
+        left = os.path.join(self.dir.name, 'drain-left')
+        with open(left) as count:
+            self.assertEqual(count.read().strip(), '1')
+        self.tick(fresh=True)
+        if switch_project:
+            self.assertIn('o/r', json.loads(self.d.kv.get_all('-')['finishing']))
+        self.w.finish('p1', 'PLAN: done')
+        self.w.runs[run].update(inputTokens=10, outputTokens=3)
+        self.tick(fresh=True)
+        self.assertEqual(self.w.rows('SELECT status,tokens_in,tokens_out FROM fires WHERE run_id=?', run), [('done', 10, 3)])
+        with open(left) as count:
+            self.assertEqual(count.read().strip(), '0')
+        self.assertEqual(len(self.w.sends), 3)
+
+    def test_retaken_issue_settles_the_original_replan(self):
+        self.check_retaken_replan(False)
+
+    def test_retaken_issue_settles_the_original_replan_on_a_finishing_project(self):
+        self.check_retaken_replan(True)
+
+    def test_detached_replan_requires_the_original_agent_and_an_exact_terminal_read(self):
+        line = self.d.lines['o/r']
+        old = D.iso(self.w.clock - D.STALE_RUN_S - 1)
+        fid = line.store.intent('5', '', 'replan', coworker='Old name', at=old, agent_id='original-agent')
+        line.store.fired(fid, 'original-run')
+        reads = mock.Mock(side_effect=[D.Error('unavailable'), {'runId': 'other', 'status': 'done'},
+                                       {'runId': 'original-run', 'status': 'running'}, {'runId': 'original-run', 'status': 'cancelled'}])
+        with mock.patch.object(line, 'account', reads):
+            for remaining in [1, 1, 1, 0]:
+                line.close_stale()
+                line.close_replans()
+                self.assertEqual(line.drain_left(), remaining)
+        self.assertEqual(reads.call_args_list, [mock.call('get_run', {'agentId': 'original-agent', 'runId': 'original-run'})] * 4)
+        self.assertEqual(self.w.rows('SELECT status FROM fires WHERE id=?', fid), [('cancelled',)])
+
+    def test_a_legacy_replan_without_ownership_proof_stays_counted(self):
+        line = self.d.lines['o/r']
+        old = D.iso(self.w.clock - D.STALE_RUN_S - 1)
+        fid = line.store.intent('5', '', 'replan', coworker='B1', at=old)
+        line.store.fired(fid, 'original-run')
+        with mock.patch.object(line, 'account') as account:
+            line.close_replans()
+            line.close_stale()
+            account.assert_not_called()
+        self.assertEqual(line.drain_left(), 1)
+
     def test_terminal_reservation_on_an_inactive_line_survives_restart(self):
         self.d.open("p/q")
         fid = self.block("p/q")

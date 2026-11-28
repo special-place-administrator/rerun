@@ -47,20 +47,24 @@ def receipt(store, job, cfg, account=None):
     rid, coworker = row
     if not isinstance(coworker, str) or not coworker.strip() or not isinstance(rid, str) or not rid or rid != rid.strip():
         return None
+    return rid if owns_fire(job, agent, coworker, cfg, account) else None
+
+
+def owns_fire(job, agent, coworker, cfg, account=None):
     if "intent_owner" in job:
-        return rid if job["intent_owner"] == [agent, coworker] else None
+        return job["intent_owner"] == [agent, coworker]
     owners = {c.get("id") for c in pools.roster_rows(cfg) if coworker in (c.get("id"), c.get("name"))}
     if None in owners and account:
         try:
             agents = account("list_agents", {})["agents"]
             resolved = pools.resolved_id(agents, coworker)
         except Exception:
-            return None
+            return False
         owners.remove(None)
         owners.add(resolved)
     if coworker == agent:
         owners.add(agent)
-    return rid if owners == {agent} else None
+    return owners == {agent}
 
 
 def terminal(account, agent, rid):

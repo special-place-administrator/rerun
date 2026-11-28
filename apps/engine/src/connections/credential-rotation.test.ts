@@ -3,21 +3,23 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { replacementConnectionKeys, updateConnectionKeysSchema } from '@moldwright/contracts'
 
 process.env.RERUN_DATA_DIR = mkdtempSync(resolve(tmpdir(), 'credential-rotation-'))
 process.env.RERUN_API_KEY = ''
 const { createConnection, updateConnectionKeys } = await import('./store.js')
-const { getConnection } = await import('./registry.js')
+const { getConnection, unloadConnection } = await import('./registry.js')
 const { ensureFreshClaudeToken } = await import('./claude-token.js')
 const { ensureCodexAuth, syncCodexAuth } = await import('./codex-auth.js')
-const { isCredentialRejected } = await import('./credential-rejections.js')
+const { forgetCredentialRejected, isCredentialRejected, recordCredentialRejected } = await import('./credential-rejections.js')
+const { forInvokedCredential } = await import('./current-connection.js')
+const { toSummary } = await import('./loader.js')
 const { readEnvFile } = await import('../lib/env-file.js')
 const { connectionEnvPath, codexAuthPath } = await import('../config/paths.js')
 
 afterEach(() => vi.unstubAllGlobals())
 
 it('keeps a late CLI file write in the retired sign-in home across a reload', async () => {
-    const { unloadConnection } = await import('./registry.js')
     const keys = (token: string) => ({ CODEX_OAUTH_TOKEN: token, CODEX_OAUTH_EXPIRES_AT: String(Date.now() + 3600_000) })
     const a = await createConnection({ provider: 'codex', name: 'Fixture', models: [], keys: keys('A') })
     await ensureCodexAuth(a)
@@ -95,6 +97,44 @@ for (const provider of ['claude', 'codex'] as const) {
     const prefix = provider === 'claude' ? 'CLAUDE_CODE_OAUTH_' : 'CODEX_OAUTH_'
     const ensure = provider === 'claude' ? ensureFreshClaudeToken : ensureCodexAuth
     const keys = (gen: string) => ({ [prefix + 'TOKEN']: gen, [prefix + 'REFRESH_TOKEN']: gen + '-refresh', [prefix + 'EXPIRES_AT']: '1' })
+    it.each(['complete', 'minimal'])(`${provider} reloads only the %s replacement sign-in`, async shape => {
+        const expiry = String(Date.now() + 24 * 3_600_000)
+        const fetch = vi.fn()
+        vi.stubGlobal('fetch', fetch)
+        const complete = (label: string): Record<string, string> => ({
+            ...keys(label), [prefix + 'EXPIRES_AT']: expiry,
+            ...(provider === 'codex' ? { CODEX_OAUTH_ID_TOKEN: `${label}-id`, CODEX_OAUTH_ACCOUNT_ID: `${label}-account` } : {}),
+        })
+        const replacement = shape === 'complete' ? complete('B') : { [prefix + 'TOKEN']: 'B', ...(provider === 'codex' ? { [prefix + 'EXPIRES_AT']: expiry } : {}) }
+        const unrelated = { FIXTURE_SETTING: 'keep' }
+        const a = await createConnection({ provider, name: 'Fixture', models: [], extraModels: [], keys: { ...complete('A'), ...unrelated } })
+        const retired = forInvokedCredential(a)
+        await ensure(a)
+        recordCredentialRejected(a.id)
+        await updateConnectionKeys(a.id, replacementConnectionKeys(provider, replacement))
+        unloadConnection(a.id)
+        const b = await getConnection(a.id)
+        await ensure(b)
+        expect(fetch).not.toHaveBeenCalled()
+        expect(b.env).toEqual({ ...replacement, ...unrelated })
+        expect(toSummary(b)).toMatchObject({ connected: true, credentialRejected: false })
+        if (provider === 'codex') {
+            expect(b.codexGeneration).not.toBe(a.codexGeneration)
+            const auth = JSON.parse(await readFile(codexAuthPath(b.id, b.codexGeneration), 'utf8'))
+            expect(auth.tokens).toEqual({ access_token: 'B', refresh_token: shape === 'complete' ? 'B-refresh' : '',
+                id_token: shape === 'complete' ? 'B-id' : '', account_id: shape === 'complete' ? 'B-account' : null })
+        } else {
+            const { claudeAuthEnv } = await import('../agents/providers.js')
+            expect(claudeAuthEnv(b.env).CLAUDE_CODE_OAUTH_TOKEN).toBe('B')
+        }
+        recordCredentialRejected(b.id)
+        await retired(() => forgetCredentialRejected(a.id))
+        expect(toSummary(b)).toMatchObject({ connected: false, credentialRejected: true })
+        const edit = { [prefix + 'TOKEN']: 'B-edited' }
+        await updateConnectionKeys(b.id, updateConnectionKeysSchema.parse({ set: edit }))
+        unloadConnection(b.id)
+        expect((await getConnection(b.id)).env).toEqual({ ...replacement, ...edit, ...unrelated })
+    })
     for (const status of [200, 401]) {
         it(`${provider} discards generation A refresh ${status} after rotation to B`, async () => {
             const response = Promise.withResolvers<Response>()

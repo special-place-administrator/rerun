@@ -89,10 +89,10 @@ vi.mock('@/lib/engine/verify-provider-key', () => ({ providerKeyProblem: (...arg
 const exchangeClaudeCode = vi.fn()
 vi.mock('@/lib/engine/claude-oauth', () => ({ buildClaudeAuthorize: () => ({ authorizeUrl: 'https://claude.ai/oauth', verifier: 'v', state: 's' }), exchangeClaudeCode: (...args: unknown[]) => exchangeClaudeCode(...args) }))
 const pollCodexDeviceAuth = vi.fn()
-vi.mock('@/lib/engine/codex-oauth', () => ({
+vi.mock('@/lib/engine/codex-oauth', async importOriginal => ({
+    ...(await importOriginal<typeof import('@/lib/engine/codex-oauth')>()),
     startCodexDeviceAuth: vi.fn(),
     pollCodexDeviceAuth: (...args: unknown[]) => pollCodexDeviceAuth(...args),
-    codexKeysFrom: () => ({ CODEX_OAUTH_TOKEN: 'access', CODEX_OAUTH_REFRESH_TOKEN: 'refresh' }),
 }))
 
 vi.stubEnv('MOBILE_OAUTH_TICKET_SECRET', 'test-secret')
@@ -344,9 +344,14 @@ describe('subscription sign-ins', () => {
     })
 
     it('signs an existing Claude connection in again instead of adding one, and passes on why a code failed', async () => {
-        exchangeClaudeCode.mockResolvedValue({ accessToken: 'sk-ant-oat01-access' })
+        const accessToken = ['sk', 'ant', 'fixture'].join('-')
+        exchangeClaudeCode.mockResolvedValue({ accessToken })
         expect(await (await send(claudeFinish.POST, 'POST', '/claude/finish', { code: 'abc', ticket: claudeTicket(), connectionId: 'cnx-claude' })).json()).toEqual({ connectionId: 'cnx-claude' })
-        expect(engine.updateConnectionKeys).toHaveBeenCalledWith(conn, 'cnx-claude', { set: { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-access' } })
+        expect(engine.updateConnectionKeys).toHaveBeenCalledTimes(1)
+        expect(engine.updateConnectionKeys).toHaveBeenCalledWith(conn, 'cnx-claude', {
+            set: { CLAUDE_CODE_OAUTH_TOKEN: accessToken },
+            remove: ['CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_OAUTH_EXPIRES_AT'],
+        })
         expect(engine.createConnection).not.toHaveBeenCalled()
         exchangeClaudeCode.mockRejectedValue(new Error('Token exchange failed (400)'))
         const failed = await send(claudeFinish.POST, 'POST', '/claude/finish', { code: 'abc', ticket: claudeTicket() })
@@ -366,11 +371,23 @@ describe('subscription sign-ins', () => {
         pollCodexDeviceAuth.mockResolvedValue(null)
         expect(await (await send(codexPoll.POST, 'POST', '/codex/poll', { ticket: codexTicket() })).json()).toEqual({ status: 'pending' })
         expect(pollCodexDeviceAuth).toHaveBeenCalledWith('d', 'ABCD')
-        pollCodexDeviceAuth.mockResolvedValue({ access_token: 'access' })
+        pollCodexDeviceAuth.mockResolvedValue({ accessToken: 'fixture-access', expiresAt: 123, refreshToken: '', idToken: '', accountId: null })
         expect(await (await send(codexPoll.POST, 'POST', '/codex/poll', { ticket: codexTicket() })).json()).toEqual({ status: 'connected', connectionId: 'cnx-new' })
         expect(engine.createConnection).toHaveBeenCalledWith(conn, expect.objectContaining({ name: 'ChatGPT', provider: 'codex' }))
         expect((await send(codexPoll.POST, 'POST', '/codex/poll', { ticket: codexTicket(), connectionId: 'cnx-claude' })).status).toBe(400)
         expect(engine.updateConnectionKeys).not.toHaveBeenCalled()
+    })
+
+    it('replaces an existing Codex sign-in without retaining omitted companions', async () => {
+        const connectionId = 'cnx-codex'
+        engine.listConnections.mockResolvedValue({ connections: [connection({ id: connectionId, provider: 'codex' })], default: null })
+        pollCodexDeviceAuth.mockResolvedValue({ accessToken: 'fixture-access', expiresAt: 123, refreshToken: '', idToken: '', accountId: null })
+        expect(await (await send(codexPoll.POST, 'POST', '/codex/poll', { ticket: codexTicket(), connectionId })).json()).toEqual({ status: 'connected', connectionId })
+        expect(engine.updateConnectionKeys).toHaveBeenCalledTimes(1)
+        expect(engine.updateConnectionKeys).toHaveBeenCalledWith(conn, connectionId, {
+            set: { CODEX_OAUTH_TOKEN: 'fixture-access', CODEX_OAUTH_EXPIRES_AT: '123' },
+            remove: ['CODEX_OAUTH_REFRESH_TOKEN', 'CODEX_OAUTH_ID_TOKEN', 'CODEX_OAUTH_ACCOUNT_ID'],
+        })
     })
 
     it('polls nothing for a device auth another person started, and keeps its id off the phone', async () => {

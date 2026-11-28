@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS changes(
 """
 JOB_STATES = states.NAMES
 FIRE_COLUMNS = (("cache_read", "INTEGER"), ("cache_write", "INTEGER"), ("seconds", "INTEGER"),
-                ("steps", "INTEGER"), ("steps_at", "TEXT"), ("model", "TEXT"), ("thinking", "TEXT"))
+                ("steps", "INTEGER"), ("steps_at", "TEXT"), ("model", "TEXT"), ("thinking", "TEXT"), ("agent_id", "TEXT"))
 FAILURE_COLUMNS = (("runs", "INTEGER"), ("cost", "REAL"))
 OPEN = ("intent", "running")
 CHANGE_COLUMNS = {"live_at", "after", "verdict", "revert", "told"}
@@ -118,13 +118,13 @@ class Store:
                 raise Refused("the ledger %s holds rows and names no project" % os.path.basename(self.path))
             self.set("-", "project_of", project)
 
-    def intent(self, job, chunk, stage, coworker="", slug="", at=None, model=None, thinking=None):
+    def intent(self, job, chunk, stage, coworker="", slug="", at=None, model=None, thinking=None, agent_id=None):
         with self._tx():
             n = self.db.execute("SELECT COUNT(*) FROM fires WHERE job=? AND chunk=? AND stage=?",
                                 (job, chunk, stage)).fetchone()[0]
             cur = self.db.execute(
-                "INSERT INTO fires(job,chunk,stage,coworker,slug,intent_at,refire,model,thinking) VALUES(?,?,?,?,?,?,?,?,?)",
-                (job, chunk, stage, coworker, slug, at or now(), n, model, thinking))
+                "INSERT INTO fires(job,chunk,stage,coworker,slug,intent_at,refire,model,thinking,agent_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (job, chunk, stage, coworker, slug, at or now(), n, model, thinking, agent_id))
             self._seen(job, chunk)
             self.db.execute("UPDATE ready_chunks SET attempts=MAX(attempts,?) WHERE job=? AND chunk=?", (n, job, chunk))
             return cur.lastrowid
@@ -154,6 +154,10 @@ class Store:
 
     def running(self, job=None):
         return self._rows("status='running'", job)
+
+    def running_replans(self):
+        return self.db.execute("SELECT f.* FROM fires f WHERE f.status='running' AND f.stage='replan' AND f.chunk='' "
+                               "AND f.run_id<>'' AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id)").fetchall()
 
     def refires(self, job, chunk, stage):
         if chunk:

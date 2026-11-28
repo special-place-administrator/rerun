@@ -1547,7 +1547,7 @@ class Dispatcher:
         coworker = self.names.get(agent, agent)
         j["intent_owner"] = [agent, coworker]
         j["fire_id"] = self.store.intent(str(j["issue"]), "", step, coworker=coworker, at=j["intent_at"],
-                                         model=model, thinking=thinking)
+                                         model=model, thinking=thinking, agent_id=agent)
         self.save(j, step)
         self.store.set(str(j["issue"]), "seen", "")
         args = {"agentId": agent, "message": message, "waitSeconds": WAIT_S, "connectionId": route["id"], "model": model}
@@ -1722,7 +1722,7 @@ class Dispatcher:
         ids = {n: a for a, n in self.names.items()}
         jobs = self.jobs()
         live = {j.get("run") for j in jobs if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
-        live.update(j["replan_run"] for j in jobs if j.get("replan_run"))
+
         for j in jobs:
             if j.get("sending"):
                 live.update(r[0] for r in self.store.db.execute(
@@ -1730,7 +1730,7 @@ class Dispatcher:
         if self.settling_drain():
             pinned = {j.get("fire_id") for j in intent_drain.jobs(self.store) if type(j.get("fire_id")) is int}
             live.update(r["run_id"] for r in self.store.running() if r["id"] in pinned)
-        rows = self.store.db.execute("SELECT run_id, coworker FROM fires WHERE status='running' AND run_id IS NOT NULL "
+        rows = self.store.db.execute("SELECT run_id, coworker FROM fires WHERE status='running' AND run_id IS NOT NULL AND stage<>'replan' "
                                      "AND (job GLOB '[0-9]*' OR job GLOB 'plan:*') AND intent_at < ? ORDER BY id",
                                      (iso(self.now() - STALE_RUN_S),)).fetchall()
         skip = self.__dict__.setdefault("stale_skip", set())
@@ -1752,23 +1752,33 @@ class Dispatcher:
             self.store.close_run(run, {"done": "done", "cancelled": "cancelled"}.get(r.get("status"), "error"),
                                  at=ended if isinstance(ended, str) and ended else None, **counts)
 
+    def replan_agent(self, fire):
+        j = self.store.get_job(fire['job']) or {}
+        if j.get('sending') and j.get('fire_id') == fire['id']:
+            return None
+        if fire['agent_id']:
+            return fire['agent_id']
+        agent, run = j.get('agent'), fire['run_id']
+        if not agent or (j.get('fire_id'), j.get('run'), j.get('replan_run')) != (fire['id'], run, run):
+            return None
+        if str(j.get('issue')) != fire['job'] or not intent_drain.owns_fire(j, agent, fire['coworker'], self.cfg):
+            return None
+        self.store.db.execute('UPDATE fires SET agent_id=? WHERE id=?', (agent, fire['id']))
+        return agent
+
     def close_replans(self):
-        for j in self.jobs():
-            run = j.get("replan_run")
-            if not run:
+        for fire in self.store.running_replans():
+            agent, run = self.replan_agent(fire), fire['run_id']
+            if not agent:
                 continue
-            fire = self.store.db.execute("SELECT status FROM fires WHERE run_id=?", (run,)).fetchone()
-            if fire is None or fire[0] != "running":
-                continue
-            r = self.account("get_run", {"agentId": j["agent"], "runId": run}) or {}
-            status = r.get("status")
-            if r.get("runId") != run or status not in intent_drain.TERMINAL:
+            r, _ = intent_drain.terminal(self.account, agent, run)
+            if r is None:
                 continue
             counts = planning.tokens(r)
             if counts is None:
-                log(j["issue"], "token counts of run %s unknown: left at 0" % run)
+                log(fire['job'], "token counts of run %s unknown: left at 0" % run)
                 counts = {}
-            self.store.close_run(run, status, **counts)
+            self.store.close_run(run, r['status'], **counts)
 
     def record_tokens(self, j, r):
         ti, to = r.get("inputTokens"), r.get("outputTokens")
@@ -2664,11 +2674,16 @@ class Dispatcher:
     def once(self):
         self.heartbeat()
         self.renewal_hold()
+        clean = True
+        try:
+            self.close_replans()
+        except Exception as e:
+            clean = False
+            log("-", "replans: %s" % (e if isinstance(e, Error) else type(e).__name__))
         self.drain_hold()
         self.control_hold()
         self.cfg["held"] = holds.blocks_all(self.store, self.now())
         self.cfg["held_plan"] = holds.blocks_subscription(self.store, self.now())
-        clean = True
         try:
             if self.taking:
                 self.intake()
@@ -2723,11 +2738,6 @@ class Dispatcher:
         except Exception as e:
             clean = False
             log("-", "tier floor: %s" % (e if isinstance(e, Error) else type(e).__name__))
-        try:
-            self.close_replans()
-        except Exception as e:
-            clean = False
-            log("-", "replans: %s" % (e if isinstance(e, Error) else type(e).__name__))
         stepped = 0
         raised = []
         for j in self.work_rank(self.jobs(), "issue"):
