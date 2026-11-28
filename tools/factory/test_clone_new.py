@@ -1,4 +1,4 @@
-import fcntl, json, os, re, subprocess, sys, textwrap, time
+import fcntl, json, os, re, select, signal, socket, subprocess, sys, tempfile, textwrap, time
 from unittest import mock
 
 import test_factory as T
@@ -25,6 +25,129 @@ DRIVER = textwrap.dedent("""
         pass
     F.cmd_wt(["new", "rerun", os.environ["T_ISSUE"], os.environ["T_CHUNK"], "--clone"])
 """)
+# A private Linux subreaper retains ownership after a driver dies, including
+# commands mirror.run starts in their own sessions and their orphaned children.
+SUPERVISOR = textwrap.dedent("""
+    import ctypes, os, select, signal, socket, subprocess, sys, time
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
+    children = f"/proc/self/task/{os.getpid()}/children"
+    control = socket.socket(fileno=int(sys.argv[1]))
+    driver = subprocess.Popen([sys.executable, "-I", "-c", sys.argv[2]], stderr=subprocess.STDOUT)
+    reported = False
+
+    def report():
+        try:
+            control.sendall(str(driver.returncode).encode())
+        except ConnectionError:
+            pass  # The test process itself went away.
+
+    try:
+        while True:
+            if not reported and driver.poll() is not None:
+                report()
+                reported = True
+            if select.select([control], [], [], None if reported else 0.02)[0]:
+                try:
+                    cmd = control.recv(32)
+                except ConnectionResetError:
+                    break  # The test process itself went away.
+                if not cmd:
+                    break
+                driver.send_signal(int(cmd))
+    finally:
+        if driver.poll() is None:
+            driver.kill()
+        driver.wait(timeout=3)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                break  # No children left to fork or be adopted.
+            if time.monotonic() >= deadline:
+                raise RuntimeError("clone fixture descendants did not exit after SIGKILL")
+            with open(children) as f:
+                for pid in f.read().split():
+                    # Only this process waits on these children. If a child exits
+                    # here it remains a zombie, so its PID cannot be recycled.
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            time.sleep(0.01)  # Revisit after further descendants are adopted.
+        if not reported:
+            report()
+""")
+
+
+class FixtureDriver:
+    # Keep the driver's exit and output observable before scope cleanup.
+    def __init__(self, env, tmp):
+        self.control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        try:
+            with child:
+                self.stdout = tempfile.TemporaryFile(mode="w+t", dir=tmp)
+                try:
+                    self.supervisor = subprocess.Popen(
+                        [sys.executable, "-I", "-c", SUPERVISOR, str(child.fileno()), DRIVER],
+                        env=env, stdout=self.stdout, pass_fds=(child.fileno(),))
+                except BaseException:
+                    self.stdout.close()
+                    raise
+        except BaseException:
+            self.control.close()
+            raise
+        self.returncode = self.output = None
+
+    def poll(self):
+        try:
+            return self.wait(timeout=0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            if not select.select([self.control], [], [], timeout)[0] and timeout is not None:
+                raise subprocess.TimeoutExpired("clone fixture driver", timeout)
+            status = self.control.recv(32)
+            if not status:
+                raise RuntimeError("clone fixture supervisor exited without reporting driver status")
+            self.returncode = int(status)
+        return self.returncode
+
+    def communicate(self, input=None, timeout=None):
+        if input is not None:
+            raise ValueError("clone fixture driver has no stdin pipe")
+        self.wait(timeout=timeout)
+        if self.output is None:
+            self.stdout.seek(0)
+            self.output = self.stdout.read()
+            self.stdout.close()
+        return self.output, None
+
+    def kill(self):
+        self.control.sendall(str(int(signal.SIGKILL)).encode())
+
+    def terminate(self):
+        self.control.sendall(str(int(signal.SIGTERM)).encode())
+
+    def close(self):
+        if self.control.fileno() < 0:
+            return
+        try:
+            self.control.shutdown(socket.SHUT_WR)
+            if self.supervisor.wait(timeout=10) != 0:
+                raise RuntimeError("clone fixture supervisor failed to reap its children")
+            self.wait(timeout=0)
+        finally:
+            self.control.close()
+            self.stdout.close()
+
+
 PNPM = ("#!/bin/sh\n[ -n \"$T_KILL_PNPM\" ] && kill -9 $PPID\n"
         "if [ -n \"$T_SLOW_PNPM\" ]; then\n"
         "  mkdir \"$T_SLOW_PNPM/in\" 2>/dev/null || touch \"$T_SLOW_PNPM/overlap\"\n"
@@ -72,18 +195,13 @@ class CloneCase(T.FactoryCase):
 
     def spawn(self, chunk="1", issue="7", **extra):
         env = dict(self.env, T_ISSUE=issue, T_CHUNK=chunk, **extra)
-        p = subprocess.Popen([sys.executable, "-I", "-c", DRIVER], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        p = FixtureDriver(env, self.tmp)
         self.addCleanup(self.reap_driver, p)
         return p
 
     @staticmethod
     def reap_driver(p):
-        try:
-            if p.poll() is None:
-                p.kill()
-                p.wait(timeout=10)
-        finally:
-            p.stdout.close()
+        p.close()
 
     def new(self, chunk="1", issue="7", **extra):
         p = self.spawn(chunk, issue, **extra)
@@ -323,32 +441,6 @@ class KillAtEveryStep(CloneCase):
         os.mkfifo(gate)
         p = self.spawn(T_SLOW_PNPM=d, T_PNPM_TERM_GATE=gate)
 
-        def release_installer():
-            # The installer can outlive the driver and its stdout, still holding
-            # the inherited lease. Keep the FIFO open until that lease is free.
-            fd = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
-            try:
-                os.write(fd, b"\n")
-                try:
-                    p.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self.reap_driver(p)
-                lock = os.path.join(F.STATE, "jobs", "rerun-7-1.lock")
-                if os.path.exists(lock):
-                    with open(lock, "r") as lk:
-                        deadline = time.monotonic() + 10
-                        while True:
-                            try:
-                                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                                break
-                            except BlockingIOError:
-                                if time.monotonic() >= deadline:
-                                    self.fail("installer did not release the inherited job lease")
-                                time.sleep(0.05)
-            finally:
-                os.close(fd)
-
-        self.addCleanup(release_installer)
         self.wait_for(os.path.join(d, "started"), p)
         p.terminate()
         out = p.communicate(timeout=30)[0]
