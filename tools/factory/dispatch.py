@@ -1027,7 +1027,7 @@ class Dispatcher:
 
     def terminal_strike(self, j, ran_ok):
         with self.store._tx():
-            updated = self.store.db.execute('UPDATE fires SET strike_applied=1 WHERE id=? AND run_id=? AND strike_applied IS NULL',
+            updated = self.store.db.execute('UPDATE fires SET strike_applied=1 WHERE id=? AND run_id=? AND strike_applied=0',
                                             (j['fire_id'], j['run']))
             if updated.rowcount:
                 self.strike(j, ran_ok)
@@ -1688,6 +1688,8 @@ class Dispatcher:
         if r.get("status") == "running":
             return self.clock_check(j, r)
         if r.get("status") not in intent_drain.TERMINAL or self.finish_credential_failure(j, r):
+            return None
+        if fire['terminal_reply'] and fire['strike_applied'] not in (0, 1):
             return None
         j.setdefault("warm", {})[j["agent"]] = [j["copy"], self.now()]
         j["handover"] = None if r.get("status") == "done" else r.get("handoverPath")

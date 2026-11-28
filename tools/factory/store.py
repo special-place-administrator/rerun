@@ -139,11 +139,12 @@ class Store:
                    cache_read=None, cache_write=None, *, replan_agent=None, terminal_reply=None):
         at = at or now()
         return self.db.execute("UPDATE fires SET status=?, ended_at=?, tokens_in=?, tokens_out=?, error=?, cache_read=?, "
-                        "cache_write=?, terminal_reply=COALESCE(terminal_reply,?), seconds=MAX(0, CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', intent_at) AS INTEGER)) "
+                        "cache_write=?, strike_applied=CASE WHEN terminal_reply IS NULL AND ? THEN 0 ELSE strike_applied END, "
+                        "terminal_reply=COALESCE(terminal_reply,?), seconds=MAX(0, CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', intent_at) AS INTEGER)) "
                         "WHERE id=? AND run_id=? AND (stage<>'replan' OR (agent_id=? AND status='running' AND chunk='' "
                         "AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=fires.run_id AND other.id<>fires.id)))",
-                        (status, at, tokens_in, tokens_out, error, cache_read, cache_write,
-                         json.dumps(terminal_reply) if terminal_reply is not None else None, at, fire_id, run_id, replan_agent)).rowcount == 1
+                        (status, at, tokens_in, tokens_out, error, cache_read, cache_write, terminal_reply is not None,
+                                                 json.dumps(terminal_reply) if terminal_reply is not None else None, at, fire_id, run_id, replan_agent)).rowcount == 1
 
     def unique_claim(self, fid, run, agent, legacy=None):
         ledgers = self.account_ledgers()

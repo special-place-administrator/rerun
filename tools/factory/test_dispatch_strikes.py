@@ -26,6 +26,28 @@ class Strikes(Base):
         self.assertEqual(self.d.store.get_job('5')['retry_attempt'], 2)
         self.assertEqual(self.w.rows('SELECT status,tokens_in,tokens_out FROM fires'), [('error',17,2)])
 
+    def test_old_terminal_without_a_strike_receipt_does_not_add_another_strike(self):
+        import json
+        from unittest.mock import patch
+        self.tick()
+        self.w.finish('b1', None, status='error')
+        j = self.d.store.get_job('5')
+        assert j is not None
+        self.w.runs[j['run']].update(inputTokens=17, outputTokens=2)
+        with patch.object(self.d, 'failed_attempt', side_effect=RuntimeError('cut')), self.assertRaises(RuntimeError):
+            self.d.step(j)
+        self.d.store.db.execute('ALTER TABLE fires DROP COLUMN strike_applied')
+        self.close()
+        self.d = self.new()
+        self.d.cfg['held'] = True
+        with patch.object(self.d, 'account') as rpc:
+            self.d.step(self.d.store.get_job('5'))
+            rpc.assert_not_called()
+        self.assertEqual(json.loads(self.d.store.get_all('-')['strike:b1'])['n'], 1)
+        self.assertEqual(self.state(), 'building')
+        self.assertEqual(self.w.rows('SELECT status,tokens_in,tokens_out FROM fires'), [('error',17,2)])
+        self.assertEqual(len(self.w.sends), 1)
+
     def fail_twice(self):
         self.tick()
         self.w.finish("b1", None, status="error")
