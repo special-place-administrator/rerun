@@ -10,10 +10,12 @@ import urllib.parse
 import authors
 import cutshape
 import factory
+import intent_drain
 import limits
 import mirror
 import pools
 import projects
+import refresh
 import states
 import upload
 
@@ -113,11 +115,13 @@ class Lines:
         self.checks_run, self.future_asks = [], {}
         self.managed, self.cloning, self.unpacking = {}, None, None
         self.leftovers_checked = False
+        self.missing = set()
         self.kv = self.open(self.home).store
         self.active = self.home
         saved = self.read("project", {})
         for repo in [saved.get("repo")] + list(self.read("finishing", [])):
             if isinstance(repo, str) and REPO.match(repo) and repo not in self.lines:
+                self.missing.add(repo)
                 try:
                     self.open(repo)
                 except Exception as e:
@@ -141,7 +145,11 @@ class Lines:
             self.problem("project: the switch to %s had no events row; it is written now" % self.active)
 
     def open(self, repo):
+        if repo in self.missing and not os.path.isfile(ledger_path(self.cfg, repo)):
+            raise RuntimeError("saved ledger is unavailable")
         self.lines[repo] = self.make(line_cfg(self.cfg, repo))
+        self.lines[repo].aggregated_drain = True
+        self.missing.discard(repo)
         return self.lines[repo]
 
     def roles(self):
@@ -149,9 +157,20 @@ class Lines:
             d.taking = d.reporting = repo == self.active
             d.others = (lambda me: lambda: [p for r, x in self.lines.items() if r != me for p in x.own()])(repo)
             d.extra = self.extra if repo == self.active else dict
+            d.drain_report = self.drain_status
 
     def finishing(self):
-        return [(r, len(live(d))) for r, d in self.lines.items() if r != self.active and live(d)]
+        return [(r, n) for r, d in self.lines.items() if r != self.active
+                and (n := max(len(live(d)), len(intent_drain.blockers(d.store))))]
+
+    def drain_status(self):
+        return intent_drain.status({r: d.store for r, d in self.lines.items()}, self.missing)
+
+    def update_drain_left(self):
+        d = self.lines[self.active]
+        if d.draining is True:
+            base = os.environ.get("FACTORY_DATA_DIR", "/state")
+            d.publish_drain_left(base, lambda: None if self.missing else sum(line.drain_left() for line in self.lines.values()))
 
     def control(self):
         saved = self.read("control", {})
@@ -426,7 +445,7 @@ class Lines:
         self.change("control", {"state": state, "by": printable(ask.get("by")), "at": self.mod.iso(self.now()), "asked_at": asked["at"]}, "%s -> %s" % (old, state))
 
     def drained(self):
-        if self.control() != "DRAINING" or any(d.store.running() or d.store.pending() for d in self.lines.values()):
+        if self.control() != "DRAINING" or self.drain_status() or any(d.store.running() for d in self.lines.values()):
             return
         self.change("control", dict(self.read("control", {}), state="STOPPED", by="factory", at=self.mod.iso(self.now())), "DRAINING -> STOPPED")
 
@@ -794,16 +813,23 @@ class Lines:
         self.draining = waiting
 
     def once(self):
+        base = os.environ.get("FACTORY_DATA_DIR", "/state")
+        try:
+            mark = os.path.getmtime(os.path.join(base, "drain"))
+        except FileNotFoundError:
+            mark = None
+        if mark is not None and self.now() - mark <= self.mod.DRAIN_MAX_S:
+            refresh.write(os.path.join(base, "drain-left"), "?")
         self.file_order()
         self.apply_controls()
         self.drain()
         self.lines[self.active].once()
         for repo in [r for r in self.lines if r != self.active]:
-            if live(self.lines[repo]):
+            if live(self.lines[repo]) or intent_drain.blockers(self.lines[repo].store):
                 self.lines[repo].once()
             elif repo != self.home:
                 self.lines.pop(repo).close()
-        self.kv.set("-", "finishing", json.dumps([r for r, _ in self.finishing()]))
+        self.kv.set("-", "finishing", json.dumps(sorted(self.missing | {r for r, _ in self.finishing()})))
         before = self.control()
         self.learn(self.lines[self.active].answer)
         self.apply_controls()
@@ -818,6 +844,7 @@ class Lines:
         if self.control() != before and self.lines[self.active].reporting:
             self.lines[self.active].report_line()
             self.learn(self.lines[self.active].answer)
+        self.update_drain_left()
 
     def learn(self, answer):
         if isinstance(answer, dict):

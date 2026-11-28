@@ -1,4 +1,4 @@
-import argparse, datetime, fnmatch, hashlib, json, os, re, signal, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+import argparse, contextlib, datetime, fnmatch, hashlib, json, os, re, signal, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 import acceptance
 import affinity
@@ -23,6 +23,7 @@ import gatefiles
 import handover
 import holds
 import inboxsort
+import intent_drain
 import labelcheck
 import instructions
 import limits
@@ -79,7 +80,6 @@ ROUTE_UNKNOWN = "coworker connection unknown: re-checks next tick"
 NO_PROVIDER = "no enabled provider"
 NO_WORKING_PROVIDER = "no working provider"
 NO_ROUTE = "no_usable_connection"
-DRAIN_SEND_S = 300
 ORDER_VIEW_S = 300
 DRAIN_MAX_S = 3 * 3600
 MAX_TAKES = 3
@@ -668,6 +668,9 @@ class Dispatcher:
         self.deferred_starts = set()
         self.pace = 1.0
         self.draining = False
+        self.aggregated_drain = False
+        self.drain_report = lambda: intent_drain.status({self.repo: self.store})
+        self.drain_reported = None
         self.report_logged = set()
         self.started = now()
         self.names = pools.names(cfg)
@@ -953,9 +956,12 @@ class Dispatcher:
             (cleared if (self.store.get_job(str(n)) or {}).get("state") == "cancelled" else kept).append(n)
         return cleared, kept
 
+    def settling_drain(self):
+        return self.run_state in ("DRAINING", "STOPPED") or self.draining is True
+
     def stop_running(self):
         for j in self.jobs():
-            if j["state"] not in RUNNING or not j.get("run"):
+            if j["state"] not in RUNNING or not j.get("run") or j.get("sending"):
                 continue
             run = j["run"]
             try:
@@ -1392,7 +1398,7 @@ class Dispatcher:
         return "issue closed or the %s label removed" % self.label
 
     def stop_lost(self):
-        live = [j for j in self.jobs() if j["state"] not in END]
+        live = [j for j in self.jobs() if j["state"] not in END and not (self.settling_drain() and j.get("sending"))]
         if not live:
             return
         labelled = {i["number"] for i in json.loads(self.gh(["issue", "list", "-R", self.repo, "--label", self.label, "--state", "open",
@@ -1430,7 +1436,7 @@ class Dispatcher:
             return
         self.stop_lost()
         cands = [j for j in self.jobs() if j["state"] in ("blocked", "failed", "returned") and j.get("relabelled")
-                 and "closed_refs" not in self.store.get_all(str(j["issue"]))]
+                 and not (self.settling_drain() and j.get("sending")) and "closed_refs" not in self.store.get_all(str(j["issue"]))]
         if not cands:
             return
         closed = {c["number"] for c in json.loads(self.gh(["issue", "list", "-R", self.repo, "--state", "closed",
@@ -1592,6 +1598,11 @@ class Dispatcher:
         self.save(j, why)
 
     def recover_sending(self, j):
+        if self.settling_drain():
+            rid = intent_drain.receipt(self.store, j)
+            if rid and intent_drain.terminal(self.account, j["agent"], rid)[0] is not None:
+                return self.ack_send(j, rid, "recovered verified terminal run " + rid)
+            return
         if not j.get("fire_id") or not j.get("intent_at"):
             if j["state"] in RUNNING:
                 why = "sending '%s' was cut off before its intent was recorded; reserved without replay" % j["sending"]
@@ -1677,6 +1688,9 @@ class Dispatcher:
     def close_stale(self):
         ids = {n: a for a, n in self.names.items()}
         live = {j.get("run") for j in self.jobs() if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
+        if self.settling_drain():
+            pinned = {j.get("fire_id") for j in intent_drain.jobs(self.store) if type(j.get("fire_id")) is int}
+            live.update(r["run_id"] for r in self.store.running() if r["id"] in pinned)
         rows = self.store.db.execute("SELECT run_id, coworker FROM fires WHERE status='running' AND run_id IS NOT NULL "
                                      "AND (job GLOB '[0-9]*' OR job GLOB 'plan:*') AND intent_at < ? ORDER BY id",
                                      (iso(self.now() - STALE_RUN_S),)).fetchall()
@@ -2570,11 +2584,21 @@ class Dispatcher:
         if state is not True:
             return
         holds.arm(self.store, "update", self.now() + 2 * self.cfg.get("poll_s", 30))
-        sending = self.store.db.execute("SELECT COUNT(*) FROM fires WHERE status='intent' AND intent_at >= ?",
-                                        (iso(self.now() - DRAIN_SEND_S),)).fetchone()[0]
-        left = len(self.own()) + len(self.station.live()) + sending
+        if not self.aggregated_drain:
+            self.publish_drain_left(base, self.drain_left)
+
+    def drain_left(self):
+        sending = sum(j["state"] in RUNNING and bool(j.get("agent")) for j in intent_drain.jobs(self.store))
+        return len(self.ghosts()) - sending + len(intent_drain.blockers(self.store))
+
+    def publish_drain_left(self, base, count):
+        path = os.path.join(base, "drain-left")
         try:
-            refresh.write(os.path.join(base, "drain-left"), str(left))
+            refresh.write(path, "?")
+            mark = os.stat(os.path.join(base, "drain"))
+            left = count()
+            if left is not None and os.stat(os.path.join(base, "drain")) == mark:
+                refresh.write(path, str(left))
         except OSError as e:
             log("-", "drain count not written: %s" % type(e).__name__)
 
@@ -2797,6 +2821,8 @@ class Dispatcher:
         if d is None:
             return None
         out = dict(d, holds=snap.get("holds", []))
+        if snap.get("intent_drain"):
+            out["intent_drain"] = snap["intent_drain"]
         try:
             records = self.station.records()
             live = self.station.live()
@@ -2850,6 +2876,18 @@ class Dispatcher:
                                            plan=renewal.plan(self.connections, now, set(self.runs_on.values())), machine=self.machine)
             digest.alarm(self.store, snap.get("digest"), now)
             snap.update(self.extra())
+            blocked = self.drain_report()
+            if blocked:
+                snap["intent_drain"] = blocked
+            if blocked and self.settling_drain():
+                kind = "drain blocked: " + blocked["reason"].replace("_", " ")
+                until = max([now] + [clocks.L.ts(h["until"]) for h in snap["holds"]])
+                snap["holds"] = [{"kind": kind, "until": iso(until + self.cfg.get("poll_s", 30))}, *snap["holds"][:9]]
+                if blocked != self.drain_reported:
+                    log("-", "%s (%d unresolved intents)" % (kind, blocked["count"]))
+                self.drain_reported = blocked
+            else:
+                self.drain_reported = None
             status = self.status(snap)
             snap = snapshot.fit(snap)
             if set(snap) <= set(snapshot.MINIMAL):
@@ -2897,11 +2935,66 @@ def settings():
         return json.load(f)
 
 
+def intent_operation(cfg, args):
+    import lines
+    try:
+        if not lines.REPO.fullmatch(args.repo):
+            raise ValueError("invalid repository")
+        with contextlib.ExitStack() as stack:
+            def opened(repo):
+                path = lines.ledger_path(cfg, repo)
+                if not os.path.isfile(path):
+                    raise ValueError("ledger unavailable")
+                store = ledger_store.Store(path)
+                stack.callback(store.close)
+                if store.get_all("-").get("project_of") != repo:
+                    raise ValueError("ledger/project mismatch")
+                return store
+
+            home = opened(cfg["repo"])
+            target = home if args.repo == cfg["repo"] else opened(args.repo)
+            if args.cmd == "intent-status":
+                blocked = intent_drain.status({args.repo: target})
+                if blocked:
+                    receipts = {j.get("fire_id"): rid for j in intent_drain.jobs(target) if (rid := intent_drain.receipt(target, j))}
+                    blocked["intents"] = [dict(i, run_id=receipts.get(i["fire_id"])) for i in intent_drain.blockers(target)]
+                print(json.dumps(blocked or {"state": "no_unresolved_intent"}))
+                return 0
+            control = json.loads(home.get_all("-").get("control") or "{}")
+            if not isinstance(control, dict) or control.get("state") not in ("DRAINING", "STOPPED"):
+                raise ValueError("require persisted DRAINING or STOPPED control")
+            url = os.environ.get("DISPATCH_ACCOUNT_URL")
+            if not url:
+                raise ValueError("DISPATCH_ACCOUNT_URL is not set")
+            account = make_account(url, read_secret(cfg.get("account_key_file", "/run/secrets/account_key")))
+            decision = {k: getattr(args, k) for k in ("repo", "issue", "fire_id", "run_id", "by", "reference")}
+            result = intent_drain.reconcile(target, account, decision)
+            print(json.dumps(result))
+            return 0 if result["outcome"] == "settled" else 1
+    except (ValueError, RuntimeError) as e:
+        print("dispatch: %s" % e, file=sys.stderr)
+    except (OSError, sqlite3.Error) as e:
+        print("dispatch: intent operation unavailable: %s" % type(e).__name__, file=sys.stderr)
+    return 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="dispatch")
-    ap.add_argument("cmd", choices=("run", "once"))
+    commands = ap.add_subparsers(dest="cmd", required=True)
+    commands.add_parser("run")
+    commands.add_parser("once")
+    commands.add_parser("intent-status").add_argument("repo")
+    settle = commands.add_parser("reconcile-intent")
+    settle.add_argument("repo")
+    settle.add_argument("issue", type=int)
+    settle.add_argument("fire_id", type=int)
+    settle.add_argument("run_id")
+    settle.add_argument("reference")
+    settle.add_argument("--by", required=True)
     a = ap.parse_args(argv)
     cfg = settings()
+    if a.cmd in ("intent-status", "reconcile-intent"):
+        return intent_operation(cfg, a)
     if not cfg.get("proof"):
         print("dispatch: proof is off in dispatch.json; refusing to start", file=sys.stderr)
         return 1
