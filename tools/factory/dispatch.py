@@ -1714,6 +1714,8 @@ class Dispatcher:
             return r.get("output") or ""
         why = "run %s of %s ended %s: %s" % (j["run"], self.names.get(j["agent"], j["agent"][:8]), r.get("status"), str(r.get("error") or "-")[:120])
         self.terminal_strike(j, False)
+        if fire['status'] == 'cancelled' and fire['error']:
+            return self.failed_attempt(j, fire['error'], "cancel")
         row = dict(r, runId=r.get("runId") or j["run"], startedAt=r.get("startedAt") or "1970-01-01T00:00:00Z")
         kind, _ = clocks.outcome(row, None, self.now(), self.cfg.get("clocks"))
         if clocks.klass(kind, row) == "transient":
@@ -1773,10 +1775,6 @@ class Dispatcher:
         return None
 
     def close_stale(self):
-        ids = {}
-        for agent, name in self.names.items():
-            for key in {agent, name}:
-                ids.setdefault(key, set()).add(agent)
         jobs = self.jobs()
         live = {j.get("run") for j in jobs if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
 
@@ -1789,22 +1787,16 @@ class Dispatcher:
         if self.settling_drain():
             pinned = {j.get("fire_id") for j in intent_drain.jobs(self.store) if type(j.get("fire_id")) is int}
             live.update(r["run_id"] for r in self.store.running() if r["id"] in pinned)
-        rows = self.store.db.execute("SELECT id, run_id, coworker, agent_id FROM fires WHERE status='running' AND run_id<>'' AND stage<>'replan' "
+        rows = self.store.db.execute("SELECT id, run_id, agent_id FROM fires WHERE status='running' AND run_id<>'' AND stage<>'replan' "
                                      "AND chunk='' AND slug='' AND (job GLOB '[0-9]*' OR job GLOB 'plan:*') AND intent_at < ? ORDER BY id",
                                      (iso(self.now() - STALE_RUN_S),)).fetchall()
         cursor = getattr(self, 'stale_cursor', 0)
         candidates = sorted((r for r in rows if r['run_id'] not in live), key=lambda r: (r['id'] <= cursor, r['id']))
-        for fid, run, who, owner in candidates[:STALE_RUNS_A_BEAT]:
+        for fid, run, owner in candidates[:STALE_RUNS_A_BEAT]:
             self.stale_cursor = fid
-            agents = {owner} if owner else ids.get(who, set())
-            if not agents:
-                self.store.db.execute("UPDATE fires SET status='lost', ended_at=?, error=? "
-                                      "WHERE id=? AND run_id=? AND status='running' AND stage<>'replan'",
-                                      (iso(self.now()), "coworker %s is not in the pools: the run cannot be read" % who, fid, run))
+            if not owner or not self.store.unique_claim(fid, run, owner):
                 continue
-            if len(agents) != 1 or not self.store.unique_claim(fid, run, next(iter(agents)), ids):
-                continue
-            r, _ = intent_drain.terminal(self.account, next(iter(agents)), run)
+            r, _ = intent_drain.terminal(self.account, owner, run)
             if r is None:
                 continue
             counts = planning.tokens(r) or {}
@@ -1867,9 +1859,10 @@ class Dispatcher:
         if remember and result is not None and result.get('status') in intent_drain.TERMINAL:
             if fire['terminal_reply']:
                 return result == stops.saved_terminal(fire, j)
-            details['terminal_reply'] = {k: result[k] for k in ('runId', 'agentId', 'status', 'output', 'error', 'errorCode',
+            reply = {k: result[k] for k in ('runId', 'agentId', 'status', 'output', 'error', 'errorCode',
                                          'handoverPath', 'finishedAt', 'startedAt', 'goal', 'inputTokens', 'outputTokens',
                                          'cachedInputTokens') if k in result}
+            details['terminal_reply'] = {'dispatcherFollowOnV2': reply}
         counts = planning.tokens(result or {})
         if counts is None:
             if result is not None:
@@ -1933,10 +1926,11 @@ class Dispatcher:
         if not self.cancel_result(j, c) or c["status"] != "cancelled":
             return None
         log(j["issue"], "%s; cancelled (wasRunning %s)" % (why, c.get("wasRunning")))
-        if not self.close_job_fire(j, "cancelled", c, error=why[:200]):
+        result = dict({k: r[k] for k in ('handoverPath', 'inputTokens', 'outputTokens', 'cachedInputTokens') if k in r}, **c)
+        if not self.close_job_fire(j, "cancelled", result, remember=True, error=why[:200]):
             return None
-        self.strike(j, False)
-        j["handover"] = r.get("handoverPath")
+        self.terminal_strike(j, False)
+        j["handover"] = result.get("handoverPath")
         return self.failed_attempt(j, why, "cancel")
 
     def transient(self, j, reason, room=False):

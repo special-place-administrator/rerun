@@ -1,4 +1,5 @@
 from unittest.mock import patch
+from publication_fixture import Effects
 
 import runner_loop as R
 from test_batch_run import Batch
@@ -14,7 +15,9 @@ class ChunkProof(Batch):
             st.set('j', 'test:' + chunk, 'python ' + chunk + '.py')
             st.set('j', 'patch:' + chunk, 'old' if stale else 'fixture')
         rid = self.r.fire_batch(st.ready_list())
-        self.eng.runs[rid].update(status='done', inputTokens=17, outputTokens=2)
+        effects = Effects('fixture/repo', 'a'*40, 'b'*40, 'c'*40)
+        self.r.issues = effects
+        self.eng.runs[rid].update(status='done', inputTokens=17, outputTokens=2, output=effects.report(st, 'A'))
         def read(path):
             if path.endswith('chunk/j-B'):
                 return []
@@ -34,9 +37,9 @@ class ChunkProof(Batch):
         self.enterContext(patch.object(gh, '_open', side_effect=response))
         self.r.evidence = lambda f: R.stage_evidence(gh, st, f)
         self.r.pr_by_head = lambda _: None
-        publish = self.enterContext(patch.object(R.PB, 'publish'))
-        gate = self.enterContext(patch.object(self.r, 'run_gate'))
-        self.enterContext(patch.object(R.CO, 'Checkout'))
+        gate = self.enterContext(patch.object(self.r, 'run_gate', return_value='success'))
+        checkout = self.enterContext(patch.object(R.CO, 'Checkout'))
+        checkout.return_value.tree.return_value = effects.tree
         apply = self.enterContext(patch.object(R.AP, 'apply', return_value='applied'))
         self.enterContext(patch.object(R.TR, 'run', return_value={'verdict': 'ok'}))
         if expire:
@@ -48,7 +51,7 @@ class ChunkProof(Batch):
         if stale:
             self.assertEqual(list(map(tuple, rows)), [(c, 'running', 0, 0) for c in 'AB'])
             apply.assert_not_called()
-            publish.assert_not_called()
+            self.assertEqual(effects.writes, [])
             gate.assert_not_called()
             self.assertNotIn('receipt:A', st.get_all('j'))
             return
@@ -56,7 +59,7 @@ class ChunkProof(Batch):
         self.assertIn('receipt:A', st.get_all('j'))
         self.assertNotIn('receipt:B', st.get_all('j'))
         self.assertNotIn('published:B', st.get_all('j'))
-        self.assertEqual([c.args[-1] for c in publish.call_args_list], [['A.py']])
+        self.assertEqual(effects.writes, ['/git/refs', '/pulls', '/statuses/' + effects.sha])
         self.assertEqual([c.args[-1] for c in apply.call_args_list], [['A.py']])
         self.assertEqual(gate.call_count, 1)
         self.assertEqual(st.queued(), [])

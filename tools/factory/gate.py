@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import fnmatch, json, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import publication
 import cutshape
 import factory as F
 
@@ -301,6 +302,11 @@ def ledger_builders(full, jobrepo, jobn, ids, ref):
 def gate(repo, n):
     full = F.repo_full(repo)
     pr = gh_json("repos/%s/pulls/%s" % (full, n))
+    if 'GATE_PUBLICATION' in os.environ:
+        op = json.loads(os.environ['GATE_PUBLICATION'])
+        if (not isinstance(pr, dict) or full != op['repo'] or str(n) != str(op['number']) or pr['state'] != 'open'
+                or not publication.pr_matches(pr, op)):
+            raise NoAnswer('pull request no longer matches the recorded publication')
     head = pr["head"]["sha"]
     s8 = head[:8]
     files = gh_json("repos/%s/pulls/%s/files?per_page=100" % (full, n), paginate=True)

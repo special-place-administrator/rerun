@@ -64,6 +64,8 @@ def saved_terminal(fire, row):
         reply = json.loads(fire['terminal_reply'])
     except ValueError:
         return None
+    if isinstance(reply, dict) and set(reply) == {'dispatcherFollowOnV2'}:
+        reply = reply['dispatcherFollowOnV2']
     return reply if matched(reply, row) and reply.get('status') in intent_drain.TERMINAL else None
 
 

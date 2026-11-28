@@ -23,7 +23,8 @@ class EvidenceStage(unittest.TestCase):
                 CMP: {"base_commit":{"sha":"a"*40}, "merge_base_commit":{"sha":"a"*40}, "commits": [{"sha":"b"*40, "commit": {"committer": {"date": "2026-11-12T09:00:00Z"}}}],
                       "files": [{"filename": "tools/factory/a.py", "additions": 3, "deletions": 0},
                                 {"filename": "tools/factory/test_a.py", "additions": 5, "deletions": 0}]}}
-        v, d = E.stage_check(fake(data), F, KV, READY)
+        self.assertEqual(E.stage_check(fake(data), F, KV, READY)[0], 'NONE')
+        v, d = E.stage_check(fake(data), dict(F, produced='b'*40), KV, READY)
         self.assertEqual((v, d["sha"], d["lines"]), ("OK", "b"*40, 8))
 
     def test_other_stage_needs_no_evidence(self):

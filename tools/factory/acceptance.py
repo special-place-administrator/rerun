@@ -306,7 +306,7 @@ class Station:
             seen = any(authors.trusted_author(c) and c.get('body') == body for c in issue['comments'])
             if seen and (action == 'comment' or issue['state'] == 'CLOSED'):
                 return True
-            if not seen and (issue['state'] == 'CLOSED' or len(issue['comments']) >= 100):
+            if not seen:
                 return False
             if action == 'close':
                 raw = self.gh(['api', '--paginate', '--slurp', 'repos/%s/issues/%d/events?per_page=100' % (self.repo, n)])
@@ -318,7 +318,7 @@ class Station:
                         or any(not isinstance(e, dict) or not isinstance(e.get('event'), str) or not e['event']
                                or e['event'] in ('closed', 'reopened') for p in pages for e in p)):
                     return False
-            include_body = not seen
+            include_body = False
         self.store.set(job, 'effect', marker)
         self.gh(command + (['--comment' if action == 'close' else '--body', body] if include_body else []))
         return True

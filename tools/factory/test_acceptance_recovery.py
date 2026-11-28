@@ -20,6 +20,10 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(args[1:], ['--paginate', '--slurp', 'repos/fixture/repo/issues/5/events?per_page=100'])
                 return json.dumps([[{'event':'closed'}, {'event':'reopened'}]] if after == 'reopen' else [[]])
             if args[:2] == ['issue', 'view']:
+                if after == 'deleted':
+                    comments.clear()
+                if after == 'edited' and comments:
+                    comments[0]['body'] = 'edited by owner'
                 if after == 'partial' and unreadable:
                     unreadable.pop()
                     return json.dumps(dict(number=5, comments=[dict(author=dict(login='fixture'))], state='OPEN'))
@@ -37,7 +41,7 @@ class Recovery(unittest.TestCase):
             for flag in ('--comment', '--body'):
                 if flag in args:
                     comments.append(dict(author=dict(login='moldwright-factory[bot]'), body=args[args.index(flag) + 1]))
-            if len(attempts) == 1 and after in ('comment', 'partial', 'redacted', 'unknown-author'):
+            if len(attempts) == 1 and after in ('comment', 'partial', 'redacted', 'unknown-author', 'edited', 'deleted'):
                 raise TimeoutError()
             if args[1] == 'close':
                 closes.append(args[2])
@@ -62,6 +66,13 @@ class Recovery(unittest.TestCase):
         try:
             s = station(st)
             s.once(3, [])
+            if after in ('before', 'edited', 'deleted'):
+                s.once(4, [])
+                self.assertEqual(st.get_all('accept:5')['state'], 'running')
+                self.assertEqual((len(attempts), closes), (1, []))
+                self.assertEqual([c['body'] for c in comments], ['edited by owner'] if after == 'edited' else [])
+                self.assertEqual(first, tuple(st.db.execute('SELECT status,tokens_in,tokens_out,ended_at FROM fires').fetchone()))
+                return
             if after == 'reopen':
                 s.once(4, [])
                 self.assertEqual((len(comments), len(closes), len(attempts)), (1, 1, 1))
@@ -89,6 +100,12 @@ class Recovery(unittest.TestCase):
 
     def test_gap_comment_ack_lost(self):
         self.exercise('after', 'GAPS: #6')
+
+    def test_owner_edit_or_deletion_is_not_undone(self):
+        for action in ('edited', 'deleted'):
+            for verdict in ('ACCEPTED: verified', 'GAPS: #6'):
+                with self.subTest(action=action, verdict=verdict):
+                    self.exercise(action, verdict)
 
     def test_unacknowledged_acceptance_keeps_one_seat(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())

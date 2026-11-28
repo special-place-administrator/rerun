@@ -55,6 +55,12 @@ class Checkout:
             except subprocess.CalledProcessError:
                 return False
 
+    def tree(self, revision):
+        self.verify_origin()
+        if _git(self.path, 'rev-parse', '--verify', revision + '^{commit}') != revision:
+            raise UnverifiedCheckout('unexpected commit')
+        return _git(self.path, 'rev-parse', '--verify', revision + '^{tree}')
+
     def matches(self, head):
         self.verify_origin()
         if _git(self.path, 'rev-parse', 'HEAD') != self.base:

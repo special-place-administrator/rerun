@@ -4,7 +4,10 @@ import argparse, base64, hashlib, json, math, os, signal, subprocess, sys, tempf
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import applypatch as AP, batch as BT, checkout as CO, engine as E, evidence as EV, factory as F, ghclient as GH, intake as IN, limits as L, roster, publish as PB, followups as FU, readyq as RQ, repo_events as RE, store as S, testrun as TR, trigger as T, wake
-from publish import body as pr_body
+from evidence import produced
+from testrun import Unavailable
+from checkout import UnverifiedCheckout
+import publication as PUB
 
 POLL_S = 30
 REPO_OVERLAP_S = 300
@@ -199,6 +202,15 @@ class Runner:
     def bind_packet(self, key, payload):
         digest = self.packet_hash(self.members(key), payload)
         self.st.db.execute('UPDATE fires SET packet_hash=? WHERE dispatch_key=?', (digest, key))
+        for f in self.members(key):
+            if f['stage'] == 'build':
+                self.st.set(f['job'], 'build-intent:%s' % f['id'], json.dumps(self.build_inputs(f), sort_keys=True))
+
+    def build_inputs(self, f):
+        job, chunk = f['job'], f['chunk']
+        kv, ready = self.st.get_all(job), self.st.get_ready(job, chunk)
+        return dict(repo=kv.get('repo_url'), base=kv.get('base'), target=kv.get('base_branch'),
+                    paths=ready and ready['paths'], test=kv.get('test:' + chunk), title=kv.get('title'))
 
     def packet_matches(self, members, payload):
         first = members[0]
@@ -276,6 +288,8 @@ class Runner:
     def check(self, f, expired=False):
         if not f['slug']:
             return
+        if f['stage'] == 'build' and self.recover_publication(f):
+            return
         agent = f['agent_id']
         row = self.run_row(f)
         if row is None:
@@ -304,6 +318,8 @@ class Runner:
             build = f['stage'] == 'build'
             if build and any(type(row.get(k)) is not int or row[k] < 0 for k in ('input_tokens', 'output_tokens')):
                 return
+            if build:
+                f = dict(f, produced=produced(row.get('output'), f['dispatch_key'], f['chunk']), usage=[tin, tout])
             ev = self.evidence(f) if self.evidence else ('NONE' if build else 'OK', '')
             if not ev or ev[0] != 'OK':
                 return
@@ -361,11 +377,14 @@ class Runner:
                 or kv.get('repo_url', '').rstrip('/').removesuffix('.git') != 'https://github.com/' + str(proof.get('repo'))
                 or kv.get('patch:' + chunk, patch) != patch):
             return False
-        identity = {k: proof[k] for k in ('job', 'chunk', 'base', 'sha', 'repo')}
-        identity.update(fire=f['id'], digest=hashlib.sha256(patch.encode()).hexdigest())
-        published = json.dumps(identity, sort_keys=True)
-        if 'published:' + chunk in kv:
-            return kv['published:' + chunk] == published
+        if (not PUB.oid(proof.get('sha')) or proof['sha'] != f.get('produced')
+                or not f['dispatch_key'] or not f['run_id'] or getattr(self.issues, 'repo', None) != proof['repo']
+                or json.dumps(self.build_inputs(f), sort_keys=True) != kv.get('build-intent:%s' % f['id'])
+                or any(k.startswith('published:') for k in kv)):
+            return False
+        if PUB.KEY in kv:
+            self.st.set(job, 'publication-deferred:%d' % f['id'], proof['sha'])
+            return False
         paths = ready['paths']
         d = self.cfg.get('work_dir') or os.path.join(os.path.dirname(store_path(self.cfg)), 'work')
         os.makedirs(d, exist_ok=True)
@@ -385,50 +404,55 @@ class Runner:
                 res = TR.run(base_dir, head_dir, kv['test:' + chunk].split())
                 if res['verdict'] != 'ok':
                     raise ChainFailed('done-test %s' % res['verdict'])
-                if not head.matches(proof['sha']):
+                tree = head.tree(proof['sha'])
+                op = dict(phase='prepared', fire=PUB.owner(f), test=res, repo=proof['repo'], base=proof['base'],
+                          sha=proof['sha'], tree=tree, digest=hashlib.sha256(patch.encode()).hexdigest(),
+                          branch='factory/job-' + job, target=kv['base_branch'], title=kv['title'], usage=f['usage'])
+                op['body'] = (PB.body('%s#%s' % (proof['repo'], job), {chunk: res}) +
+                              '\n\n<!-- factory-publication:%s:%s -->' % (f['dispatch_key'], f['id']))
+                if op['branch'] == op['target']:
                     return False
-                receipt = dict(res, source=identity)
-                receipts = dict(unmerged_receipts(self.st, job), **{chunk: receipt})
-                text = pr_body('%s#%s' % (proof['repo'], job), receipts)
-                PB.publish(head_dir, job, kv['title'], kv['base_branch'], lambda t, h, b, _='': self.open_pr(t, h, b, text), paths)
-                self.st.set_many(job, (('receipt:' + chunk, json.dumps(receipt)), ('published:' + chunk, published)))
-                self.run_gate(proof['repo'], job)
-                return True
-        except CO.UnverifiedCheckout:
+                self.st.set(job, PUB.KEY, json.dumps(op))
+                return PUB.resume(self.st, self.issues, op, self.run_gate)
+        except (UnverifiedCheckout, Unavailable, KeyError, AttributeError, TypeError, ValueError,
+                OSError, IndexError, subprocess.SubprocessError, GH.GhError) as e:
+            log('publication held for %s/%s: %s' % (job, chunk, type(e).__name__))
             return False
-        except (KeyError, ValueError, OSError, subprocess.CalledProcessError, GH.GhError) as e:
-            raise ChainFailed('publish chain stopped: %s' % type(e).__name__) from e
 
-    def run_gate(self, repo, job):
+    def recover_publication(self, f):
+        raw = self.st.get_all(f['job']).get(PUB.KEY)
+        if raw is None:
+            return False
         try:
-            pr = self.pr_by_head and self.pr_by_head("factory/job-%s" % job)
-            if not pr:
-                return log("gate skipped for job %s: no PR found" % job)
-            env = dict(os.environ, GATE_POST_STATUS="1", FACTORY_GH="gh",
-                       FACTORY_WORK=os.path.join(os.environ.get("FACTORY_DATA_DIR", "/state"), "work"))
-            p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate.py"), repo, str(pr["number"])],
-                               env=env, capture_output=True, text=True, timeout=600)
-            log("gate %s#%s exit %s" % (repo, pr["number"], p.returncode))
-        except Exception as e:
-            log("gate for job %s did not run: %s" % (job, type(e).__name__))
+            op = json.loads(raw)
+            if op['fire'] != PUB.owner(f):
+                return False
+            if not self.lease_closed(f) and PUB.resume(self.st, self.issues, op, self.run_gate):
+                self.st.close_fire(f['id'], f['run_id'], 'done', iso(self.clock()), *op['usage'])
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError, OSError, GH.GhError, subprocess.SubprocessError) as e:
+            log('publication readback held for job %s: %s' % (f['job'], type(e).__name__))
+        return True
+
+    def run_gate(self, op):
+        env = dict(os.environ, GATE_POST_STATUS='0', GATE_CMD='gate', FACTORY_GH='gh',
+                   GATE_PUBLICATION=json.dumps(op), FACTORY_WORK=os.path.join(os.environ.get('FACTORY_DATA_DIR', '/state'), 'work'))
+        evaluated = subprocess.run([sys.executable, os.path.join(HERE, 'gate.py'), op['repo'], str(op['number'])],
+                                   env=env, capture_output=True, text=True, timeout=600)
+        return {0:'success', 3:'failure'}.get(evaluated.returncode)
 
     def see_merges(self):
-        if not self.pr_by_head:
-            return
-        for (job,) in self.st.db.execute("SELECT DISTINCT job FROM ready_chunks WHERE state='running'").fetchall():
-            kv = self.st.get_all(job)
-            eligible = self.st.db.execute("""SELECT chunk FROM ready_chunks c WHERE job=? AND state='running'
-                AND NOT EXISTS (SELECT 1 FROM fires f WHERE f.job=c.job AND f.chunk=c.chunk AND f.stage='build'
-                                AND f.status IN ('intent', 'running'))""", (job,))
-            done = [c for (c,) in eligible if 'published:' + c in kv]
+        for job, raw in self.st.db.execute('SELECT job,v FROM kv WHERE k=?', (PUB.KEY,)).fetchall():
             try:
-                pr = done and self.pr_by_head("factory/job-%s" % job)
-            except GH.GhError as e:
-                log("merge check of job %s failed, will retry: %s" % (job, e))
-                continue
-            if pr and pr["merged"]:
-                for c in done:
-                    self.st.set_ready_state(job, c, "merged")
+                op = json.loads(raw)
+                fire = self.st.db.execute("SELECT * FROM fires WHERE id=? AND job=? AND stage='build' AND status='done'",
+                                          (op['fire']['id'], job)).fetchone()
+                if not fire or PUB.owner(fire) != op['fire']:
+                    continue
+                ready = self.st.get_ready(job, fire['chunk'])
+                if ready and ready['state'] == 'running' and PUB.merged(self.issues, op):
+                    self.st.set_ready_state(job, fire['chunk'], 'merged')
+            except (KeyError, TypeError, AttributeError, ValueError, OSError, IndexError, GH.GhError) as e:
+                log('merge readback held for job %s: %s' % (job, type(e).__name__))
 
     def see_repo(self):
         if not self.repo:

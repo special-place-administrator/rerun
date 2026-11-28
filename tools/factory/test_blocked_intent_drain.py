@@ -251,7 +251,7 @@ class BlockedIntentDrain(Pair):
         line = self.d.lines['o/r']
         at = D.iso(self.w.clock - D.STALE_RUN_S - 1)
         planner = line.store.intent('5', '', 'replan', coworker='Original', agent_id='planner', at=at)
-        sibling = line.store.intent('6', '', 'build', coworker=coworker, at=at)
+        sibling = line.store.intent('6', '', 'build', coworker=coworker, agent_id='b1' if coworker == 'B1' else None, at=at)
         for fid in (planner, sibling):
             line.store.fired(fid, 'shared')
         if migrate:
@@ -295,7 +295,7 @@ class BlockedIntentDrain(Pair):
                 self.assertEqual(marker.read().strip(), '0' if reply_run == 'shared' else '1')
 
     def test_missing_stale_coworker_cannot_release_replan_after_reopen(self):
-        self.stale_sibling('retired', 'shared', 'lost')
+        self.stale_sibling('retired', 'shared', 'running')
 
     def test_terminal_stale_sibling_cannot_release_finishing_replan(self):
         self.stale_sibling('B1', 'shared', 'done', switch=True)
@@ -304,7 +304,21 @@ class BlockedIntentDrain(Pair):
         self.stale_sibling('B1', 'different', 'running', switch=True)
 
     def test_missing_stale_coworker_cannot_release_migrated_unproven_replan(self):
-        self.stale_sibling('retired', 'shared', 'lost', migrate=True)
+        self.stale_sibling('retired', 'shared', 'running', migrate=True)
+
+    def test_historical_unidentified_competitor_prevents_lookup_of_known_owner(self):
+        self.w.issues.clear()
+        line = self.d.lines['o/r']
+        at = D.iso(self.w.clock - D.STALE_RUN_S - 1)
+        a = line.store.intent('5', '', 'build', coworker='B1', agent_id='b1', at=at)
+        b = line.store.intent('6', '', 'replan', coworker='retired', at=at)
+        for fid in (a, b):
+            line.store.fired(fid, 'shared')
+        line.store.db.execute("UPDATE fires SET status='done',tokens_in=9 WHERE id=?", (b,))
+        with mock.patch.object(line, 'account') as rpc:
+            line.close_stale()
+            rpc.assert_not_called()
+        self.assertEqual(self.w.rows('SELECT status,tokens_in FROM fires WHERE id IN (?,?) ORDER BY id', a, b), [('running',0),('done',9)])
 
     def test_a_legacy_replan_without_ownership_proof_stays_counted(self):
         line = self.d.lines['o/r']

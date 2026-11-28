@@ -39,6 +39,14 @@ def challenge(get, full, issue, plan_comment):
     return "NONE", "no PLAN READY or PLAN REJECT after plan comment %s" % plan_comment
 
 
+def produced(output, dispatch, chunk):
+    if not dispatch or not isinstance(output, str):
+        return None
+    prefix = 'FACTORY-OUTPUT %s %s ' % (dispatch, chunk)
+    revisions = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
+    return revisions[0] if len(revisions) == 1 and re.fullmatch('[0-9a-f]{40}', revisions[0]) else None
+
+
 def build(get, full, issue, base, ch, fired):
     branch = "chunk/%s-%s" % (issue, ch["id"])
     refs = get("repos/%s/git/matching-refs/heads/%s" % (full, branch))
@@ -102,4 +110,7 @@ def stage_check(get, f, kv, ready):
         return 'NONE', 'unverified repository URL'
     full = match[1]
     ch = {"id": f["chunk"], "test": kv["test:" + f["chunk"]].split()[-1], "paths": ready["paths"]}
-    return build(get, full, f["job"], kv.get("base"), ch, f["intent_at"])
+    result, proof = build(get, full, f["job"], kv.get("base"), ch, f["intent_at"])
+    if result == 'OK' and (not isinstance(proof, dict) or proof.get('sha') != f.get('produced')):
+        return 'NONE', 'revision not acknowledged by the original build'
+    return result, proof

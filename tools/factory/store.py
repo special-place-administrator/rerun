@@ -146,19 +146,15 @@ class Store:
                         (status, at, tokens_in, tokens_out, error, cache_read, cache_write, terminal_reply is not None,
                                                  json.dumps(terminal_reply) if terminal_reply is not None else None, at, fire_id, run_id, replan_agent)).rowcount == 1
 
-    def unique_claim(self, fid, run, agent, legacy=None):
+    def unique_claim(self, fid, run, agent):
         ledgers = self.account_ledgers()
         if ledgers is None:
             return False
         for ledger in ledgers:
-            for other in ledger.db.execute('SELECT id,agent_id,coworker,stage FROM fires WHERE run_id=?', (run,)):
+            for other in ledger.db.execute('SELECT id,agent_id FROM fires WHERE run_id=?', (run,)):
                 if ledger is self and other['id'] == fid:
                     continue
-                names = legacy if ledger is self else None
-                owners = {other['agent_id']} if other['agent_id'] else (names or {}).get(other['coworker'])
-                if names and not owners and other['stage'] == 'replan' and other['coworker']:
-                    continue
-                if not owners or not agent or agent in owners:
+                if not agent or not other['agent_id'] or other['agent_id'] == agent:
                     return False
         return True
 

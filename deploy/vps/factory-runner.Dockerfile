@@ -2,7 +2,7 @@
 # in; the token reaches git at run time from the environment (FACTORY_GIT_TOKEN), only through the helper,
 # and gh reads GH_TOKEN from the environment.
 FROM python:3.12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends git gh ca-certificates openssl \
+RUN apt-get update && apt-get install -y --no-install-recommends git gh ca-certificates openssl bubblewrap \
     && rm -rf /var/lib/apt/lists/* \
     && printf '%s\n' '#!/bin/sh' \
       'case "$1" in Username*) echo x-access-token ;; *) echo "$FACTORY_GIT_TOKEN" ;; esac' \

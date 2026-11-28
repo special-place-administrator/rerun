@@ -1289,8 +1289,8 @@ class Station:
         return pools.pick_copy(self.cfg, "planner", self.running(), exclude=other)
 
     def advance(self, waiting):
-        steps = {"planned": self.after_plan, "replan": self.replan, "revise": self.revise, "repair": self.repair, "resend": self.resend}
-        for state in ("planned", "replan", "revise", "repair", "resend"):
+        steps = {"planned": self.after_plan, "replan": self.replan, "revise": self.revise, "repair": self.repair, "resend": self.resend, "staged_preflight": self.resend}
+        for state in steps:
             for n in sorted(k for k, v in waiting.items() if v == state):
                 if self.parallel - len(self.live()) <= 0:
                     return
@@ -1357,9 +1357,11 @@ class Station:
         live = "planning" if staged else "running"
         at = stamp(self.now())
         names = pools.names(self.cfg)
+        previous = self.store.get_all(job).get('state')
+        phase = 'staged_preflight' if staged and previous in ('revise', 'resend', 'replan', 'staged_preflight') else 'preflight'
         self.store.set_many(job, (('title', item['title']), ('intent', ''), ('sent_retry', retry or ''),
                                   ('sent_review', review or ''), ('sent_answers', json.dumps(answers or [])),
-                                  ('sent_cut_notes', cut_notes or ''), ('state', 'preflight')))
+                                  ('sent_cut_notes', cut_notes or ''), ('state', phase)))
         self.gh(["issue", "edit", str(n), "-R", self.repo, "--add-label", LABEL])
         if staged:
             args = {"agentId": agent, "message": plan_brief(item, self.repo, retry, reader=self.cfg.get("planning", {}), review=review,

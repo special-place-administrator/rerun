@@ -13,7 +13,7 @@ RUN_KEYS = (("id", "id"), ("agent_id", "agentId"), ("session_id", "sessionId"), 
             ("step_count", "stepCount"), ("started_at", "startedAt"), ("finished_at", "finishedAt"), ("error", "error"),
             ("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
             ("cached_input_tokens", "cachedInputTokens"), ("trigger_source", "triggerSource"),
-            ("trigger_slug", "triggerSlug"))
+            ("trigger_slug", "triggerSlug"), ("output", "output"))
 
 
 class TriggerError(Exception):
