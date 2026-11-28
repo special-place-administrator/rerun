@@ -8,6 +8,7 @@ import { readFactorySnapshotAction } from '@/app/api/_actions/factory.actions'
 import { AgentPanel } from '@/components/agent/AgentPanel'
 import { ControlCenter } from '@/components/control-center/ControlCenter'
 import { FactoryLoader } from '@/components/factory/FactoryLoader'
+import { FactoryProviderRecovery } from '@/components/factory/FactoryProviderRecovery'
 import { FactoryTopBar } from '@/components/factory/FactoryTopBar'
 import { FactoryWorld } from '@/components/factory/FactoryWorld'
 import { type Bucket } from '@/components/factory/factory-bucket'
@@ -60,6 +61,7 @@ function WorkspaceFactoryPage({ session }: { session: ReturnType<typeof useSessi
     }, [])
 
     const snapshot = answer?.snapshot
+    const factoryRoot = useRef<HTMLDivElement>(null)
     const scene = useCallback((_: number, now: number) => sceneFromSnapshot(snapshot!, now), [snapshot])
     const { workspace, user, loading } = session
 
@@ -114,7 +116,7 @@ function WorkspaceFactoryPage({ session }: { session: ReturnType<typeof useSessi
     const rightInset = viewport < FACTORY_OVERLAY_BELOW ? 0 : loaderOpen ? LOADER_PANEL_PX : selectedAgentId ? loadSidePanelWidth(viewport, true) + SIDE_PANEL_GAP : 0
 
     return (
-        <div data-factory className="relative h-full overflow-hidden">
+        <div ref={factoryRoot} tabIndex={-1} data-factory className="relative h-full overflow-hidden">
             <FactoryWorld
                 {...(snapshot ? { scene, selectedIssue: selected, onSelectJob: onSelect, onOpenBucket, onOpenCoworker: openByName } : {})}
                 {...(workspace ? { workspace: String(workspace.id) } : {})}
@@ -150,6 +152,7 @@ function WorkspaceFactoryPage({ session }: { session: ReturnType<typeof useSessi
             )}
             <AgentPanel />
             <ControlCenter />
+            <FactoryProviderRecovery key={snapshot?.repo} jobs={snapshot?.jobs} returnFocus={factoryRoot} />
         </div>
     )
 }

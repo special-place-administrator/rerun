@@ -66,6 +66,14 @@
         "confirmRemoveBody": "Only the entry goes: the repository and the factory's records of its jobs stay.",
         "confirmRemove": "Remove"
     },
+    "providerRecovery": {
+        "enabledTitle": "No AI provider is enabled for Factory",
+        "enabledDescription": "Factory jobs are waiting. Enable a provider for Factory in AI providers settings.",
+        "workingTitle": "No AI provider is working for Factory",
+        "workingDescription": "Factory jobs are waiting. Check the enabled providers or enable another one in AI providers settings.",
+        "dismiss": "Dismiss",
+        "openProviders": "Open AI providers"
+    },
     "controls": {
         "groupLabel": "Factory start and stop",
         "start": "Start",
