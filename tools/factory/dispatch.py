@@ -478,9 +478,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def make_account(url, key, opener=urllib.request.urlopen, fetcher=None):
+def make_account(url, key, opener=None, fetcher=None):
     hub = "%s://%s" % urllib.parse.urlsplit(url)[:2]
-    fetch = fetcher or urllib.request.build_opener(_NoRedirect).open
+    no_redirect = urllib.request.build_opener(_NoRedirect).open
+    opener = opener or no_redirect
+    fetch = fetcher or no_redirect
 
     def archive(pid, timeout=120):
         req = urllib.request.Request("%s/api/factory/projects/%d/archive" % (hub, int(pid)), headers={"Authorization": "Bearer " + key})
