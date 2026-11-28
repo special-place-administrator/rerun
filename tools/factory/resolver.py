@@ -88,7 +88,7 @@ class Resolver:
         for key, r in self.records(d).items():
             if r.get("state") not in ("resolving", "resolve_wait"):
                 continue
-            if r.get("state") == "resolving" and r.get("run") and not stops.cancel(d.account, d.store, r["agent"], r["run"], log):
+            if r.get("state") == "resolving" and r.get("run") and not stops.cancel(d.account, d.store, str(r["issue"]), r, log):
                 continue
             r.update(state=stops.CANCELLED, agent=None, copy=None, run=None)
             self.put(d, key, r)
@@ -240,7 +240,7 @@ class Resolver:
         args = {"agentId": agent, "message": self.brief(d.repo, key, r), "waitSeconds": 1,
                 "goal": {"lastLineForms": [dict(f) for f in FORMS], "turnLimit": 3}}
         r.update(state="resolving", agent=agent, copy=copy, run=None, sent_at=d.now(), sends=r.get("sends", 0) + 1)
-        r["fire"] = d.store.intent(str(r["issue"]), "", "resolve", coworker=name)
+        r["fire"] = d.store.intent(str(r["issue"]), "", "resolve", coworker=name, agent_id=agent)
         self.put(d, key, r)
         try:
             try:
@@ -267,7 +267,8 @@ class Resolver:
         ti, to, cr = counts[0] if good(counts[0]) else 0, counts[1] if good(counts[1]) else 0, counts[2] if good(counts[2]) else None
         status = run.get("status") if run.get("status") in ("done", "cancelled", "lost") else "error"
         error = {"cancelled": "past the run limit, cancelled", "lost": "get_run failed past the run limit"}.get(status)
-        d.store.close_run(r["run"], status, tokens_in=ti, tokens_out=to, cache_read=cr, error=error)
+        fid = d.store.station_fire(str(r["issue"]), r)
+        d.store.close_fire(fid, r["run"], status, tokens_in=ti, tokens_out=to, cache_read=cr, error=error)
 
     def back(self, d, key, r, why):
         r.update(state="resolve_wait", agent=None, copy=None, run=None)

@@ -1173,7 +1173,7 @@ class Report(Pair):
             for k in range(12):
                 fid = store.intent(str(n), "", "build", coworker="B1")
                 store.fired(fid, "run-%d-%d-%s" % (n, k, "a" * 40))
-                store.close_run("run-%d-%d-%s" % (n, k, "a" * 40), "done", tokens_in=1, tokens_out=1)
+                store.close_fire(fid, "run-%d-%d-%s" % (n, k, "a" * 40), "done", tokens_in=1, tokens_out=1)
         self.d.repos = ["special-place-ai-heaven/repo-%03d-%s" % (i, "q" * 150) for i in range(300)]
         self.d.repos_at = self.w.clock
         line = {"name": "n" * 40, "ok": False, "why": "y" * 500}

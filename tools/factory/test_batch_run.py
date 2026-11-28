@@ -39,6 +39,27 @@ class BatchRun(Batch):
         rows = self.r.st.db.execute("SELECT chunk, run_id, status FROM fires ORDER BY chunk").fetchall()
         self.assertEqual([tuple(x) for x in rows], [("A", "run1", "running"), ("B", "run1", "running")])
 
+    def test_shared_batch_accounts_for_both_chunks_but_not_an_unrelated_fire(self):
+        st = self.r.st
+        for c in 'AB':
+            st.add_ready('j', c, paths=[c + '.py'])
+        run = self.r.fire_batch(st.ready_list())
+        other = st.intent('5', '', 'replan', coworker='planner', agent_id='p1')
+        st.fired(other, run)
+        self.eng.runs[run].update(status='done', inputTokens=17, outputTokens=2)
+        self.r.tick()
+        rows = st.db.execute('SELECT stage, chunk, status, tokens_in, tokens_out FROM fires ORDER BY id')
+        self.assertEqual([tuple(row) for row in rows], [('build', 'A', 'done', 17, 2), ('build', 'B', 'done', 17, 2),
+                                                       ('replan', '', 'running', 0, 0)])
+        self.assertEqual(len(self.eng.fires), 1)
+
+    def test_unacknowledged_dispatch_replan_is_not_an_abandoned_trigger(self):
+        st = self.r.st
+        fid = st.intent('5', '', 'replan', coworker='planner', agent_id='p1')
+        self.r.tick()
+        self.assertEqual([r['id'] for r in st.pending()], [fid])
+        self.assertEqual(self.eng.fires, [])
+
     def test_trigger_error_is_caught(self):
         import trigger as T
         for c in "AB":

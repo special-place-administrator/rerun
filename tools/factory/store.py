@@ -133,12 +133,23 @@ class Store:
         self.db.execute("UPDATE fires SET run_id=?, status='running' WHERE id=? AND status='intent'",
                         (run_id, fire_id))
 
-    def close_run(self, run_id, status, at=None, tokens_in=0, tokens_out=0, error=None,
-                  cache_read=None, cache_write=None):
+    def close_fire(self, fire_id, run_id, status, at=None, tokens_in=0, tokens_out=0, error=None,
+                   cache_read=None, cache_write=None, *, replan_agent=None):
         at = at or now()
         self.db.execute("UPDATE fires SET status=?, ended_at=?, tokens_in=?, tokens_out=?, error=?, cache_read=?, "
                         "cache_write=?, seconds=MAX(0, CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', intent_at) AS INTEGER)) "
-                        "WHERE run_id=?", (status, at, tokens_in, tokens_out, error, cache_read, cache_write, at, run_id))
+                        "WHERE id=? AND run_id=? AND (stage<>'replan' OR (agent_id=? AND status='running' AND chunk='' "
+                        "AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=fires.run_id AND other.id<>fires.id)))",
+                        (status, at, tokens_in, tokens_out, error, cache_read, cache_write, at, fire_id, run_id, replan_agent))
+
+    def station_fire(self, job, row):
+        fid, run, agent = row.get('fire'), row.get('run'), row.get('agent')
+        fire = self.db.execute("SELECT f.id FROM fires f WHERE f.job=? AND f.run_id=? AND f.status='running' "
+                               "AND f.stage<>'replan' AND f.chunk='' AND (f.agent_id IS NULL OR f.agent_id=?) "
+                               "AND (f.id=? OR (? IS NULL AND COALESCE(f.agent_id, f.coworker)=? AND NOT EXISTS "
+                               "(SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id)))",
+                               (job, run, agent, fid, fid, agent)).fetchone()
+        return fire[0] if fire else None
 
     def stage_cost(self, run_id):
         r = self.db.execute("SELECT job,chunk,stage,status,tokens_in,tokens_out,cache_read,cache_write,seconds "

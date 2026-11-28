@@ -976,7 +976,7 @@ class Dispatcher:
                 continue
             if not self.cancel_result(j, c):
                 continue
-            self.store.close_run(run, c["status"], error="stopped by the owner", **self.kept_tokens(run))
+            self.close_job_fire(j, c["status"], c, error="stopped by the owner")
             log(j["issue"], "stopped by the owner: run %s cancelled (wasRunning %s)" % (run, c.get("wasRunning")))
             self.cancel_job(j)
         self.clear_queue()
@@ -1434,7 +1434,7 @@ class Dispatcher:
                         continue
                     if not self.cancel_result(j, c):
                         continue
-                    self.store.close_run(j["run"], c["status"], error=why[:200], **self.kept_tokens(j["run"]))
+                    self.close_job_fire(j, c["status"], c, error=why[:200])
                 j.update(relabelled=True, commented=True)
                 log(j["issue"], "stopped: %s" % why)
                 self.end(j, state, why)
@@ -1640,10 +1640,8 @@ class Dispatcher:
             return None
         j.setdefault("warm", {})[j["agent"]] = [j["copy"], self.now()]
         j["handover"] = None if r.get("status") == "done" else r.get("handoverPath")
-        self.record_tokens(j, r)
         ended = r.get("finishedAt")
-        self.store.close_run(j["run"], {"done": "done", "cancelled": "cancelled"}.get(r.get("status"), "error"),
-                             at=ended if isinstance(ended, str) and ended else None, **self.kept_tokens(j["run"]))
+        self.close_job_fire(j, r["status"], r, at=ended if isinstance(ended, str) and ended else None)
         if r.get("status") == "done":
             self.strike(j, True)
             j["attempt"] = 1
@@ -1665,7 +1663,7 @@ class Dispatcher:
         row = dict(r, runId=r.get("runId") or j["run"], startedAt=r.get("startedAt") or "1970-01-01T00:00:00Z")
         kind, _ = clocks.outcome(row, None, self.now(), self.cfg.get("clocks"))
         if clocks.klass(kind, row) == "transient":
-            self.store.close_run(j["run"], "held", error=why[:200], **self.kept_tokens(j["run"]))
+            self.close_job_fire(j, "held", error=why[:200])
             return self.transient(j, why)
         if clocks.klass(kind, row) == "plan_limit":
             return self.plan_limit_or_fail(j, why, str(r.get("error") or "-"))
@@ -1676,7 +1674,6 @@ class Dispatcher:
             return False
         if self.finish_credential_failure(j, row):
             return False
-        self.record_tokens(j, row)
         return True
 
     def finish_credential_failure(self, j, r):
@@ -1685,10 +1682,8 @@ class Dispatcher:
         if r.get("status") != "error" or not (code in ("provider_unauthorized", "provider_auth_renewed") or legacy_rejection):
             return False
         why = "Provider authentication failed after run %s was accepted; not resent" % j["run"]
-        self.record_tokens(j, r)
         ended = r.get("finishedAt")
-        self.store.close_run(j["run"], "error", at=ended if isinstance(ended, str) and ended else None,
-                             error=why, **self.kept_tokens(j["run"]))
+        self.close_job_fire(j, "error", r, at=ended if isinstance(ended, str) and ended else None, error=why)
         j.pop("retry_attempt", None)
         self.end(j, "failed", why, credential_failure=True, not_before=None, handover=None)
         return True
@@ -1708,7 +1703,7 @@ class Dispatcher:
     def plan_limit_or_fail(self, j, why, error):
         if (j.get("route_provider") or pools.provider_of(self.cfg, j.get("agent"))) == "claude":
             return self.plan_limit(j, why, error)
-        self.store.close_run(j["run"], "held", error=why[:200], **self.kept_tokens(j["run"]))
+        self.close_job_fire(j, "held", error=why[:200])
         now = self.now()
         hold_s = self.limit_until(j, error, now) - now
         strikes.fail(self.store, j["agent"], now, 1, hold_s)
@@ -1719,7 +1714,10 @@ class Dispatcher:
         return None
 
     def close_stale(self):
-        ids = {n: a for a, n in self.names.items()}
+        ids = {}
+        for agent, name in self.names.items():
+            for key in {agent, name}:
+                ids.setdefault(key, set()).add(agent)
         jobs = self.jobs()
         live = {j.get("run") for j in jobs if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
 
@@ -1730,27 +1728,27 @@ class Dispatcher:
         if self.settling_drain():
             pinned = {j.get("fire_id") for j in intent_drain.jobs(self.store) if type(j.get("fire_id")) is int}
             live.update(r["run_id"] for r in self.store.running() if r["id"] in pinned)
-        rows = self.store.db.execute("SELECT run_id, coworker FROM fires WHERE status='running' AND run_id IS NOT NULL AND stage<>'replan' "
+        rows = self.store.db.execute("SELECT id, run_id, coworker, agent_id FROM fires WHERE status='running' AND run_id<>'' AND stage<>'replan' "
                                      "AND (job GLOB '[0-9]*' OR job GLOB 'plan:*') AND intent_at < ? ORDER BY id",
                                      (iso(self.now() - STALE_RUN_S),)).fetchall()
         skip = self.__dict__.setdefault("stale_skip", set())
-        for run, who in [r for r in rows if r[0] not in live and r[0] not in skip][:STALE_RUNS_A_BEAT]:
-            if who not in ids:
-                self.store.db.execute("UPDATE fires SET status='lost', ended_at=?, error=? WHERE run_id=?",
-                                      (iso(self.now()), "coworker %s is not in the pools: the run cannot be read" % who, run))
+        for fid, run, who, owner in [r for r in rows if r['run_id'] not in live and r['id'] not in skip][:STALE_RUNS_A_BEAT]:
+            agents = {owner} if owner else ids.get(who, set())
+            if not agents:
+                self.store.db.execute("UPDATE fires SET status='lost', ended_at=?, error=? "
+                                      "WHERE id=? AND run_id=? AND status='running' AND stage<>'replan'",
+                                      (iso(self.now()), "coworker %s is not in the pools: the run cannot be read" % who, fid, run))
                 continue
-            try:
-                r = self.account("get_run", {"agentId": ids[who], "runId": run}) or {}
-            except Error:
-                skip.add(run)
+            if len(agents) != 1:
+                skip.add(fid)
                 continue
-            if r.get("status") == "running":
-                skip.add(run)
+            r, _ = intent_drain.terminal(self.account, next(iter(agents)), run)
+            if r is None:
+                skip.add(fid)
                 continue
             counts = planning.tokens(r) or {}
             ended = r.get("finishedAt")
-            self.store.close_run(run, {"done": "done", "cancelled": "cancelled"}.get(r.get("status"), "error"),
-                                 at=ended if isinstance(ended, str) and ended else None, **counts)
+            self.store.close_fire(fid, run, r['status'], at=ended if isinstance(ended, str) and ended else None, **counts)
 
     def replan_agent(self, fire):
         j = self.store.get_job(fire['job']) or {}
@@ -1778,20 +1776,23 @@ class Dispatcher:
             if counts is None:
                 log(fire['job'], "token counts of run %s unknown: left at 0" % run)
                 counts = {}
-            self.store.close_run(run, r['status'], **counts)
+            self.store.close_fire(fire['id'], run, r['status'], replan_agent=agent, **counts)
 
-    def record_tokens(self, j, r):
-        ti, to = r.get("inputTokens"), r.get("outputTokens")
-        if all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (ti, to)):
-            cr = r.get("cachedInputTokens")
-            cr = cr if isinstance(cr, int) and not isinstance(cr, bool) and cr >= 0 else None
-            self.store.db.execute("UPDATE fires SET tokens_in=?, tokens_out=?, cache_read=? WHERE run_id=?", (ti, to, cr, j["run"]))
-        else:
-            log(j["issue"], "token counts of run %s unknown: left at 0" % j["run"])
-
-    def kept_tokens(self, run_id):
-        row = self.store.db.execute("SELECT tokens_in, tokens_out, cache_read FROM fires WHERE run_id=?", (run_id,)).fetchone()
-        return {"tokens_in": row[0], "tokens_out": row[1], "cache_read": row[2]} if row else {}
+    def close_job_fire(self, j, status, result=None, **details):
+        fid, run, agent = j.get('fire_id'), j.get('run'), j.get('agent')
+        fire = self.store.db.execute("SELECT * FROM fires WHERE id=? AND run_id=? AND job=? AND chunk='' AND stage<>'replan'",
+                                     (fid, run, str(j['issue']))).fetchone()
+        if not fire or not agent:
+            return
+        owner = fire['agent_id']
+        if not (owner == agent if owner else intent_drain.owns_fire(j, agent, fire['coworker'], self.cfg)):
+            return
+        counts = planning.tokens(result or {})
+        if counts is None:
+            if result is not None:
+                log(j['issue'], "token counts of run %s unknown: keeping previous counts" % run)
+            counts = {key: fire[key] for key in ('tokens_in', 'tokens_out', 'cache_read')}
+        self.store.close_fire(fid, run, status, **details, **counts)
 
     def limit_until(self, j, error, now):
         own = j.get("route_connection")
@@ -1801,7 +1802,7 @@ class Dispatcher:
         return at if at and at > now else now + holds.PLAN_LIMIT_HOLD_S
 
     def plan_limit(self, j, why, error):
-        self.store.close_run(j["run"], "held", error=why[:200], **self.kept_tokens(j["run"]))
+        self.close_job_fire(j, "held", error=why[:200])
         now = self.now()
         until = self.limit_until(j, error, now)
         holds.arm(self.store, "plan limit", until)
@@ -1852,7 +1853,7 @@ class Dispatcher:
         if not self.cancel_result(j, c) or c["status"] != "cancelled":
             return None
         log(j["issue"], "%s; cancelled (wasRunning %s)" % (why, c.get("wasRunning")))
-        self.store.close_run(j["run"], "cancelled", error=why[:200], **self.kept_tokens(j["run"]))
+        self.close_job_fire(j, "cancelled", c, error=why[:200])
         self.strike(j, False)
         j["handover"] = r.get("handoverPath")
         return self.failed_attempt(j, why, "cancel")

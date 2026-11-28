@@ -48,7 +48,7 @@ class MeasuresPlan(unittest.TestCase):
     def fire(self, job, run, tin, tout):
         fid = self.st.intent(job, "", "build")
         self.st.fired(fid, run)
-        self.st.close_run(run, "done", tokens_in=tin, tokens_out=tout)
+        self.st.close_fire(fid, run, "done", tokens_in=tin, tokens_out=tout)
 
     def test_measures_adds_the_parent_plan_once(self):
         body = "**Part of**: #9\n**Depends on**: none\n"
@@ -69,5 +69,5 @@ class MeasuresPlan(unittest.TestCase):
         self.fire("62", "r62", 100, 0)
         fid = self.st.intent("plan:9", "", "plan", at="2026-11-01T08:00:00Z")
         self.st.fired(fid, "rp")
-        self.st.close_run("rp", "done", tokens_in=1000, tokens_out=0)
+        self.st.close_fire(fid, "rp", "done", tokens_in=1000, tokens_out=0)
         self.assertEqual(digest.measures(self.st, NOW)["tokensPerMerged"], 600)

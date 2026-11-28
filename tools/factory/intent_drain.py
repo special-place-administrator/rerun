@@ -39,9 +39,9 @@ def receipt(store, job, cfg, account=None):
         return None
     row = store.db.execute(
         "SELECT f.run_id, f.coworker FROM fires f WHERE f.id=? AND f.job=? AND f.chunk='' AND f.stage=? "
-        "AND f.intent_at=? AND f.status='running' AND f.run_id IS NOT NULL "
+        "AND f.intent_at=? AND f.status='running' AND f.run_id IS NOT NULL AND (f.agent_id IS NULL OR f.agent_id=?) "
         "AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id)",
-        (fid, str(job["issue"]), step, at)).fetchone()
+        (fid, str(job["issue"]), step, at, agent)).fetchone()
     if not row:
         return None
     rid, coworker = row

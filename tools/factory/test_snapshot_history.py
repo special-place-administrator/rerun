@@ -32,7 +32,7 @@ class History(unittest.TestCase):
         fid = self_.st.intent(str(n), "", "build", coworker=coworker)
         self_.st.fired(fid, rid)
         if close:
-            self_.st.close_run(rid, "done", tokens_in=tin, tokens_out=tout)
+            self_.st.close_fire(fid, rid, "done", tokens_in=tin, tokens_out=tout)
         return rid
 
     def test_history_is_the_state_changes_oldest_first(self):

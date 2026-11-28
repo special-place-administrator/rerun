@@ -42,7 +42,7 @@ class DigestCost(unittest.TestCase):
     def fire(self, job, stage, run, tin, tout, model=None, thinking=None, cache_read=None):
         fid = self.st.intent(job, "", stage, at="2026-11-15T09:30:00Z", model=model, thinking=thinking)
         self.st.fired(fid, run)
-        self.st.close_run(run, "done", tokens_in=tin, tokens_out=tout, cache_read=cache_read)
+        self.st.close_fire(fid, run, "done", tokens_in=tin, tokens_out=tout, cache_read=cache_read)
 
     def one_green_issue(self):
         self.job(1, "queued", "08:00:00")

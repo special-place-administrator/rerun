@@ -73,6 +73,15 @@ class RunCache(T.Base):
         self.assertEqual(self.w.rows("SELECT status, error FROM fires WHERE run_id=?", "old1"),
                          [("lost", "coworker HOPPER is not in the pools: the run cannot be read")])
 
+    def test_stale_cleanup_keeps_recorded_cost_when_the_agent_is_missing(self):
+        self.tick()
+        self.old_run('old1', '7', 'done')
+        assert self.d is not None
+        self.d.store.db.execute("UPDATE fires SET coworker='retired', tokens_in=70, tokens_out=5, cache_read=40 WHERE run_id='old1'")
+        self.tick()
+        self.assertEqual(self.w.rows('SELECT status, tokens_in, tokens_out, cache_read FROM fires WHERE run_id=?', 'old1'),
+                         [('lost', 70, 5, 40)])
+
     def test_old_runs_that_cannot_be_read_do_not_keep_later_ones_from_being_closed(self):
         self.tick()
         inner = self.d.account

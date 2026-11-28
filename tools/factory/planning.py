@@ -587,15 +587,15 @@ class Station:
                     return
             else:
                 why = "the %s run passed its limit of %s s" % ("plan" if state not in FAIL_OPEN else state[:-3], limit)
-                self.close(run, "error", got, why)
+                self.close("plan:%d" % n, row, "error", got, why)
                 self.lost(n, row, got, why)
                 return
         if status != "done":
             why = "the %s run ended %s" % ("plan" if state not in FAIL_OPEN else state[:-3], status)
-            self.close(run, "error", got, why)
+            self.close("plan:%d" % n, row, "error", got, why)
             self.lost(n, row, got, why)
             return
-        self.close(run, "done", got)
+        self.close("plan:%d" % n, row, "done", got)
         if state == "reviewing":
             self.reviewed(n, row, got.get("output"))
             return
@@ -661,11 +661,11 @@ class Station:
 
     def owner_stop(self, log):
         for n, row in self.records().items():
-            if row.get("state") in ENDED or (row.get("state") in LIVE and row.get("run") and not stops.cancel(self.account, self.store, row["agent"], row["run"], log)):
+            if row.get("state") in ENDED or (row.get("state") in LIVE and row.get("run") and not stops.cancel(self.account, self.store, "plan:%d" % n, row, log)):
                 continue
             self.store.set_many("plan:%d" % n, (("why", stops.WHY), ("state", stops.CANCELLED)))
         for n, row in self.live_rechecks().items():
-            if row.get("run") and stops.cancel(self.account, self.store, row["agent"], row["run"], log):
+            if row.get("run") and stops.cancel(self.account, self.store, str(n), row, log):
                 self.recheck_result("recheck:%d" % n, stops.CANCELLED, stops.WHY)
 
     def opened_children(self, n):
@@ -734,7 +734,7 @@ class Station:
         agent, copy = got
         job = "recheck:%d" % j["issue"]
         at = stamp(self.now())
-        fire = self.store.intent(str(j["issue"]), "", "recheck", coworker=pools.names(self.cfg).get(agent, agent), at=at)
+        fire = self.store.intent(str(j["issue"]), "", "recheck", coworker=pools.names(self.cfg).get(agent, agent), at=at, agent_id=agent)
         self.store.set_many(job, (("attempt", str(j.get("rechecks"))), ("agent", agent), ("copy", copy),
                                   ("started", at), ("run", ""), ("fire", fire), ("head", head), ("why", ""), ("state", "sending")))
         args = {"agentId": agent, "message": recheck_brief(self.repo, j, head), "waitSeconds": 1,
@@ -769,14 +769,14 @@ class Station:
             limit = self.cfg.get("clocks", {}).get("run_limit_s", RUN_LIMIT)
             if self.now() - epoch(row["started"]) > limit:
                 self.account("cancel_run", {"agentId": row["agent"], "runId": row["run"]})
-                self.close(row["run"], "error", got, "the recheck run passed its limit of %s s" % limit)
+                self.close(str(n), row, "error", got, "the recheck run passed its limit of %s s" % limit)
                 self.recheck_result(job, "fresh", "the recheck passed its time limit: the job builds on what it has")
             return
         if status != "done":
-            self.close(row["run"], "error", got, "the recheck run ended %s" % status)
+            self.close(str(n), row, "error", got, "the recheck run ended %s" % status)
             self.recheck_result(job, "fresh", "the recheck run ended %s: the job builds on what it has" % status)
             return
-        self.close(row["run"], "done", got)
+        self.close(str(n), row, "done", got)
         found = RECHECKED.findall(got.get("output") or "")
         if not found:
             self.recheck_result(job, "fresh", "the recheck gave no FRESH:, CORRECTED: or BLOCKED: line: the job builds on what it has")
@@ -886,7 +886,7 @@ class Station:
         message = review_brief(item, self.repo, plan, round_no, earlier, notes.diff(row.get("reviewed_text") or "", plan) if earlier else "",
                                lens=lens, checks=checks, only=only)
         at = stamp(self.now())
-        fire = self.store.intent(job, "", "plan review", coworker=pools.names(self.cfg).get(agent, agent), at=at)
+        fire = self.store.intent(job, "", "plan review", coworker=pools.names(self.cfg).get(agent, agent), at=at, agent_id=agent)
         self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("run", ""), ("fire", fire)))
         args = {"agentId": agent, "message": self.noted(job, message, "review"), "waitSeconds": 1, "goal": {"lastLineForms": REVIEW_GOAL, "turnLimit": 3}}
         args.update(self.model("review_plan") or {})
@@ -1089,7 +1089,7 @@ class Station:
         job = "plan:%d" % n
         faulty = json.loads(row.get("repair") or "{}")
         at = stamp(self.now())
-        fire = self.store.intent(job, "", "repair", coworker=pools.names(self.cfg).get(agent, agent), at=at)
+        fire = self.store.intent(job, "", "repair", coworker=pools.names(self.cfg).get(agent, agent), at=at, agent_id=agent)
         self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("run", ""), ("fire", fire),
                                   ("repair_tries", str(int(row.get("repair_tries") or 0) + 1))))
         args = {"agentId": agent, "message": self.noted(job, repair_brief(self.repo, n, faulty), "repair"), "waitSeconds": 1,
@@ -1136,12 +1136,13 @@ class Station:
         except Exception:
             pass
 
-    def close(self, run, status, got, why=None):
+    def close(self, job, row, status, got, why=None):
+        run = row["run"]
         counts = tokens(got)
         if counts is None:
             log(run, "token counts unknown: left at 0")
             counts = {}
-        self.store.close_run(run, status, error=None if why is None else why[:200], **counts)
+        self.store.close_fire(self.store.station_fire(job, row), run, status, error=None if why is None else why[:200], **counts)
 
     def finish(self, n, state, why):
         job = "plan:%d" % n
@@ -1307,7 +1308,7 @@ class Station:
         names = pools.names(self.cfg)
         at = stamp(self.now())
         item = {"number": n, "title": row.get("title", "")}
-        fire = self.store.intent(job, "", "cut", coworker=names.get(agent, agent), at=at)
+        fire = self.store.intent(job, "", "cut", coworker=names.get(agent, agent), at=at, agent_id=agent)
         self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("run", ""), ("fire", fire), ("cut_text", plans[-1])))
         left = notes.render_all(json.loads(row.get("open_notes") or "[]"))
         args = {"agentId": agent, "message": self.noted(job, cut_brief(item, self.repo, plans[-1], left or None), "cut"), "waitSeconds": 1,
@@ -1368,7 +1369,7 @@ class Station:
                 rid = None
             if rid:
                 names = pools.names(self.cfg)
-                fire = self.store.intent(job, "", "plan", coworker=names.get(old["agent"], old["agent"]), at=at)
+                fire = self.store.intent(job, "", "plan", coworker=names.get(old["agent"], old["agent"]), at=at, agent_id=old["agent"])
                 self.store.fired(fire, rid)
                 self.store.set_many(job, (("fire", fire), ("run", rid)) + ((("stage", "plan"),) if staged else ()) + (("state", live),))
                 try:
@@ -1377,7 +1378,7 @@ class Station:
                     pass
                 return True
         names = pools.names(self.cfg)
-        fire = self.store.intent(job, "", "plan", coworker=names.get(agent, agent), at=at)
+        fire = self.store.intent(job, "", "plan", coworker=names.get(agent, agent), at=at, agent_id=agent)
         self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("title", item["title"]), ("run", ""),
                                   ("why", ""), ("intent", at), ("fire", fire), ("sent_retry", retry or ""), ("sent_review", review or ""),
                                   ("sent_answers", json.dumps(answers or [])), ("sent_cut_notes", cut_notes or ""),

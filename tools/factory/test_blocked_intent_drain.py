@@ -197,6 +197,115 @@ class BlockedIntentDrain(Pair):
         self.assertEqual(reads.call_args_list, [mock.call('get_run', {'agentId': 'original-agent', 'runId': 'original-run'})] * 4)
         self.assertEqual(self.w.rows('SELECT status FROM fires WHERE id=?', fid), [('cancelled',)])
 
+    def test_reconcile_refuses_a_replan_receipt_bound_to_another_agent(self):
+        fid = self.block(stage='replan')
+        store = self.d.lines['o/r'].store
+        store.fired(fid, 'synthetic-run')
+        store.db.execute('UPDATE fires SET agent_id=? WHERE id=?', ('original', fid))
+        result, account = self.decide(fid, {'runId': 'synthetic-run', 'status': 'done'})
+        self.assertEqual(result['outcome'], 'receipt_unverified')
+        account.assert_not_called()
+        self.assertEqual([fire['id'] for fire in store.running()], [fid])
+
+    def test_station_stop_requires_its_own_fire_and_cancel_receipt(self):
+        line = self.d.lines['o/r']
+        store = line.store
+        mine = store.intent('accept:5', '', 'accept', coworker='B1', agent_id='b1')
+        sibling = store.intent('accept:6', '', 'accept', coworker='B2', agent_id='b2')
+        for fid in (mine, sibling):
+            store.fired(fid, 'shared')
+        store.set_many('accept:5', [('state', 'running'), ('run', 'shared'), ('agent', 'b1'), ('fire', sibling)])
+        account = mock.Mock(return_value={'runId': 'other', 'status': 'cancelled'})
+        with mock.patch.object(line.acceptance, 'account', account):
+            line.acceptance.owner_stop(D.log)
+            account.assert_not_called()
+            store.set('accept:5', 'fire', mine)
+            line.acceptance.owner_stop(D.log)
+            self.assertEqual(store.get_all('accept:5')['state'], 'running')
+            self.assertEqual([row['id'] for row in store.running()], [mine, sibling])
+            account.return_value = {'runId': 'shared', 'status': 'cancelled'}
+            line.acceptance.owner_stop(D.log)
+        self.assertEqual([row['id'] for row in store.running()], [sibling])
+        self.assertEqual(self.w.rows('SELECT status FROM fires WHERE id=?', mine), [('cancelled',)])
+        self.assertEqual(account.call_args_list, [mock.call('cancel_run', {'agentId': 'b1', 'runId': 'shared'})] * 2)
+
+    def test_accepted_build_accounts_only_for_its_own_fire(self):
+        self.tick()
+        line = self.d.lines['o/r']
+        job = line.store.get_job('5')
+        fid = line.store.intent('5', '', 'replan', coworker='Original', agent_id='planner')
+        line.store.fired(fid, job['run'])
+        self.w.finish(job['agent'], 'BLOCKED: cannot write the file')
+        self.w.runs[job['run']].update(inputTokens=16, outputTokens=2)
+        self.tick(fresh=True)
+        sql = 'SELECT status, tokens_in, tokens_out FROM fires WHERE id=?'
+        self.assertEqual(self.w.rows(sql, job['fire_id']), [('done', 16, 2)])
+        self.assertEqual(self.w.rows(sql, fid), [('running', 0, 0)])
+        self.assertEqual(self.d.lines['o/r'].drain_left(), 1)
+        self.assertEqual(len(self.w.sends), 1)
+
+    def stale_sibling(self, coworker, reply_run, expected, *, migrate=False, switch=False):
+        self.w.issues.clear()
+        self.p.issues.clear()
+        self.mark_update()
+        line = self.d.lines['o/r']
+        at = D.iso(self.w.clock - D.STALE_RUN_S - 1)
+        planner = line.store.intent('5', '', 'replan', coworker='Original', agent_id='planner', at=at)
+        sibling = line.store.intent('6', '', 'build', coworker=coworker, at=at)
+        for fid in (planner, sibling):
+            line.store.fired(fid, 'shared')
+        if migrate:
+            line.store.db.execute('ALTER TABLE fires DROP COLUMN agent_id')
+        if switch:
+            self.select('p/q')
+        self.close()
+        transport = self.w.account
+        reads = []
+
+        def account(tool, args, **kw):
+            if tool != 'get_run':
+                return transport(tool, args, **kw)
+            reads.append((args['agentId'], args['runId']))
+            return {'runId': reply_run, 'status': 'done', 'inputTokens': 12, 'outputTokens': 3}
+
+        self.w.account = account
+        self.tick(2, fresh=True)
+        self.assertEqual(self.w.rows('SELECT status, ended_at, tokens_in FROM fires WHERE id=?', planner), [('running', None, 0)])
+        self.assertEqual(self.w.rows('SELECT status FROM fires WHERE id=?', sibling), [(expected,)])
+        self.assertEqual(set(reads), {('b1', 'shared')} if coworker == 'B1' else set())
+        self.assertEqual(self.d.lines['o/r'].drain_left(), 1)
+        with open(os.path.join(self.dir.name, 'drain-left')) as marker:
+            self.assertEqual(marker.read().strip(), '1')
+        if switch:
+            self.assertEqual(self.d.active, 'p/q')
+            self.assertIn('o/r', json.loads(self.d.kv.get_all('-')['finishing']))
+        self.assertEqual((self.w.sends, self.p.sends, self.w.cancels), ([], [], []))
+
+        store = self.d.lines['o/r'].store
+        store.db.execute("UPDATE fires SET run_id='independent' WHERE id=?", (sibling,))
+        self.tick(fresh=True)
+        if migrate:
+            self.assertEqual(self.d.lines['o/r'].drain_left(), 1)
+            self.assertNotIn(('planner', 'shared'), reads)
+        else:
+            self.assertIn(('planner', 'shared'), reads)
+            self.assertEqual(self.w.rows('SELECT status FROM fires WHERE id=?', planner),
+                             [('done' if reply_run == 'shared' else 'running',)])
+            with open(os.path.join(self.dir.name, 'drain-left')) as marker:
+                self.assertEqual(marker.read().strip(), '0' if reply_run == 'shared' else '1')
+
+    def test_missing_stale_coworker_cannot_release_replan_after_reopen(self):
+        self.stale_sibling('retired', 'shared', 'lost')
+
+    def test_terminal_stale_sibling_cannot_release_finishing_replan(self):
+        self.stale_sibling('B1', 'shared', 'done', switch=True)
+
+    def test_wrong_run_from_stale_sibling_cannot_settle_either_fire(self):
+        self.stale_sibling('B1', 'different', 'running', switch=True)
+
+    def test_missing_stale_coworker_cannot_release_migrated_unproven_replan(self):
+        self.stale_sibling('retired', 'shared', 'lost', migrate=True)
+
     def test_a_legacy_replan_without_ownership_proof_stays_counted(self):
         line = self.d.lines['o/r']
         old = D.iso(self.w.clock - D.STALE_RUN_S - 1)

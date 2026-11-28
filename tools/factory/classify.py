@@ -192,7 +192,7 @@ class Pass:
             if row["stage"] != "classify" or not row.get("run_id"):
                 continue
             job, run = row["job"], row["run_id"]
-            got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
+            got = self.account("get_run", {"agentId": row["agent_id"] or agent, "runId": run}) or {}
             status = got.get("status")
             if status == "running":
                 continue
@@ -203,7 +203,7 @@ class Pass:
             if apply and calls + 2 > cap:
                 continue
             tokens_in, tokens_out = got.get("tokensIn"), got.get("tokensOut")
-            self.store.close_run(run, "done" if status == "done" else "failed",
+            self.store.close_fire(row["id"], run, "done" if status == "done" else "failed",
                                  tokens_in=tokens_in if isinstance(tokens_in, int) else 0,
                                  tokens_out=tokens_out if isinstance(tokens_out, int) else 0)
             self.store.set(job, "run", "")
@@ -225,13 +225,14 @@ class Pass:
         if not (self.account and agent):
             return
         for row in self.store.running():
-            if row["stage"] == "classify" and row.get("run_id") and stops.cancel(self.account, self.store, agent, row["run_id"], log):
+            held = dict(agent=row["agent_id"] or agent, run=row["run_id"], fire=row["id"])
+            if row["stage"] == "classify" and held["run"] and stops.cancel(self.account, self.store, row["job"], held, log):
                 self.store.set(row["job"], "run", "")
 
     def send(self, issue, rules, settings):
         job = "classify:%s" % issue["number"]
         agent = settings["agent"]
-        fire = self.store.intent(job, "", "classify", coworker=settings.get("agent_name", ""), at=planning.stamp(self.now()))
+        fire = self.store.intent(job, "", "classify", coworker=settings.get("agent_name", ""), at=planning.stamp(self.now()), agent_id=agent)
         args = {"agentId": agent, "message": brief(issue, rules), "waitSeconds": 1,
                 "goal": {"lastLineForms": [{"prefix": "CLASS:", "rest": "sentence"}], "turnLimit": 1}}
         for key in ("model", "thinkingLevel"):

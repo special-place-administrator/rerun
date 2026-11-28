@@ -34,7 +34,7 @@ class Anomalies(unittest.TestCase):
     def fire(self, issue, at, tin, tout, rid):
         fid = self.st.intent(str(issue), "", "build", at=at)
         self.st.fired(fid, rid)
-        self.st.close_run(rid, "done", at=at, tokens_in=tin, tokens_out=tout)
+        self.st.close_fire(fid, rid, "done", at=at, tokens_in=tin, tokens_out=tout)
 
     def test_the_fixture_lists_the_three_kinds_in_order(self):
         self.fixture()

@@ -21,7 +21,7 @@ class CacheRead(unittest.TestCase):
         rid = "run-%d" % self.n
         fid = self.st.intent("1", "", "build", coworker="CODE")
         self.st.fired(fid, rid)
-        self.st.close_run(rid, "done", tokens_in=1, tokens_out=2, cache_read=cache_read)
+        self.st.close_fire(fid, rid, "done", tokens_in=1, tokens_out=2, cache_read=cache_read)
 
     def runs(self):
         snap = snapshot.build_snapshot(self.st, CFG, NOW, None)

@@ -69,7 +69,7 @@ class AcceptedCredentialFailure(Base):
         assert self.d is not None
         j = self.d.store.get_job("5")
         assert j is not None
-        self.d.store.close_run("run1", "held")
+        self.d.store.close_fire(j["fire_id"], "run1", "held")
         self.d.store.put_job("5", "queued", dict(j, state="queued", retry_attempt=1, not_before=self.w.clock + 60))
         self.w.runs["run1"] = {"status": "error", "errorCode": "provider_unauthorized", "error": "synthetic failure"}
         self.primary.update(credentialRejected=True, connected=False)

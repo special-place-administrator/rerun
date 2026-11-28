@@ -243,7 +243,7 @@ class Station:
 
     def owner_stop(self, log):
         row = self.row()
-        if row.get("state") == "running" and row.get("run") and stops.cancel(self.account, self.store, row.get("agent"), row["run"], log):
+        if row.get("state") == "running" and row.get("run") and stops.cancel(self.account, self.store, JOB, row, log):
             self.put("state", stops.CANCELLED)
 
     def once(self, beat, running):
@@ -353,7 +353,7 @@ class Station:
             model = None
         if model:
             args.update(model)
-        fire = self.store.intent(JOB, "", JOB, coworker=self.name)
+        fire = self.store.intent(JOB, "", JOB, coworker=self.name, agent_id=agent)
         try:
             res = self.account("send_message", args) or {}
         except Exception as e:
@@ -390,7 +390,8 @@ class Station:
                 return
             self.account("cancel_run", {"agentId": agent, "runId": run})
             status = "cancelled"
-        self.store.close_run(run, status if status in ("done", "cancelled") else "error",
+        fid = self.store.station_fire(JOB, row)
+        self.store.close_fire(fid, run, status if status in ("done", "cancelled") else "error",
                              tokens_in=count(got.get("inputTokens")), tokens_out=count(got.get("outputTokens")),
                              cache_read=count(got.get("cachedInputTokens")))
         if status != "done":

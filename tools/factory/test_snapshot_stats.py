@@ -20,7 +20,7 @@ class RunStats(unittest.TestCase):
         fid = self.st.intent("5", "c%d" % n, "build", coworker="CODE", at=snapshot.iso(end - seconds))
         self.st.fired(fid, "run-%d" % n)
         if status:
-            self.st.close_run("run-%d" % n, status, at=end_form % snapshot.iso(end)[:-1])
+            self.st.close_fire(fid, "run-%d" % n, status, at=end_form % snapshot.iso(end)[:-1])
 
     def stats(self):
         return snapshot.build_snapshot(self.st, CFG, NOW, None)["runStats"]

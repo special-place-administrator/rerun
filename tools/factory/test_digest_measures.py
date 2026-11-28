@@ -25,7 +25,7 @@ class Measures(unittest.TestCase):
     def fire(self, n, run, tin, tout):
         fid = self.st.intent(str(n), "", "build")
         self.st.fired(fid, run)
-        self.st.close_run(run, "done", tokens_in=tin, tokens_out=tout)
+        self.st.close_fire(fid, run, "done", tokens_in=tin, tokens_out=tout)
 
     def test_an_empty_store_measures_nothing(self):
         self.assertEqual(digest.measures(self.st, NOW), EMPTY)

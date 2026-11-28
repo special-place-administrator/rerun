@@ -181,6 +181,8 @@ class Runner:
 
     def resolve_pending(self):
         for f in self.st.pending():
+            if not f['slug']:
+                continue
             agent = self._agent(f)
             if not agent:
                 self.st.abandon(f["id"], "no trigger entry for slug")
@@ -213,9 +215,11 @@ class Runner:
         return {"last_step_at": last, "tokens": tokens} if ok else {"tokens": tokens}
 
     def check(self, f):
+        if not f['slug']:
+            return
         agent = self._agent(f)
         if not agent:
-            self.st.close_run(f["run_id"], "failed", error="no trigger entry for slug")
+            self.st.close_fire(f["id"], f["run_id"], "failed", error="no trigger entry for slug")
             return
         row = T.read_run(self.eng, agent, f["run_id"])
         steps = self._steps(agent, f, row) if row and row.get("status") == "running" else None
@@ -225,7 +229,7 @@ class Runner:
         if what == "RUNNING":
             return
         if what == "DONE" and self.lease_closed(f):
-            self.st.close_run(rid, "discarded", iso(self.clock()), tin, tout, "result under a closed lease")
+            self.st.close_fire(f["id"], rid, "discarded", iso(self.clock()), tin, tout, "result under a closed lease")
             log("run %s result discarded: lease of chunk %s closed" % (rid, f["chunk"]))
         elif what == "DONE":
             if f["stage"] == "build" and f["chunk"] and "published:" + f["chunk"] not in self.st.get_all(f["job"]):
@@ -238,24 +242,24 @@ class Runner:
                 return
             if f["stage"] == "review" and self.issues and isinstance(ev[1], str):
                 self.follow_up(f["job"], ev[1])
-            self.st.close_run(rid, "done", iso(self.clock()), tin, tout)
+            self.st.close_fire(f["id"], rid, "done", iso(self.clock()), tin, tout)
         elif what == "CANCEL":
             self.eng.cancel(agent, rid)
-            self.st.close_run(rid, "cancelled", iso(self.clock()), tin, tout, why)
+            self.st.close_fire(f["id"], rid, "cancelled", iso(self.clock()), tin, tout, why)
             log(why)
         elif what in ("REFIRE_ONCE", "RESTARTED"):
             n = self.st.refires(f["job"], f["chunk"], f["stage"])
             ok = (n < 1) if what == "REFIRE_ONCE" else L.restart(n)[0] == "REFIRE"
             err = why or L.RESTARTED
             if ok:
-                self.st.close_run(rid, "error", iso(self.clock()), tin, tout, err)
+                self.st.close_fire(f["id"], rid, "error", iso(self.clock()), tin, tout, err)
                 self.requeue(f)
                 log("run %s ended in error, stage %s queued again once" % (rid, f["stage"]))
             else:
-                self.st.close_run(rid, "failed", iso(self.clock()), tin, tout, err)
+                self.st.close_fire(f["id"], rid, "failed", iso(self.clock()), tin, tout, err)
                 log("run %s failed: refire already used" % rid)
         else:
-            self.st.close_run(rid, "failed", iso(self.clock()), tin, tout, why)
+            self.st.close_fire(f["id"], rid, "failed", iso(self.clock()), tin, tout, why)
 
     def follow_up(self, job, verdict):
         kv = self.st.get_all(job)
@@ -268,7 +272,7 @@ class Runner:
 
     def chain_failed(self, f, why, tin, tout):
         what, note = L.failure(self.st.attempts(f["job"], f["chunk"]), self.cfg, why)
-        self.st.close_run(f["run_id"], "error" if what == "RETRY" else "failed", iso(self.clock()), tin, tout, note or why)
+        self.st.close_fire(f["id"], f["run_id"], "error" if what == "RETRY" else "failed", iso(self.clock()), tin, tout, note or why)
         if what == "RETRY":
             return self.requeue(f)
         self.st.set_ready_state(f["job"], f["chunk"], "needs_boss")
@@ -440,11 +444,11 @@ class Runner:
                 for f in filter(mine, self.st.running(l["job"])):
                     row = T.read_run(self.eng, self._agent(f), f["run_id"])
                     if row and row.get("status") == "done":
-                        self.st.close_run(f["run_id"], "done", at)
+                        self.st.close_fire(f["id"], f["run_id"], "done", at)
                         continue
                     if row and row.get("status") == "running":
                         self.eng.cancel(self._agent(f), f["run_id"])
-                    self.st.close_run(f["run_id"], "cancelled", at, error="lease expired")
+                    self.st.close_fire(f["id"], f["run_id"], "cancelled", at, error="lease expired")
             except (E.EngineError, T.TriggerError) as e:
                 log("lease %s kept open, cancel failed: %s" % (l["id"], e))
                 continue

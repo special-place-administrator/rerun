@@ -156,7 +156,7 @@ class Station:
         for n, row in self.records().items():
             if row.get("state") not in ("review", "unsent"):
                 continue
-            if row.get("state") == "review" and row.get("run") and not stops.cancel(self.account, self.store, row["agent"], row["run"], log):
+            if row.get("state") == "review" and row.get("run") and not stops.cancel(self.account, self.store, "instr:%d" % n, row, log):
                 continue
             self.store.set("instr:%d" % n, "state", stops.CANCELLED)
 
@@ -206,7 +206,7 @@ class Station:
             return
         reviewer, copy = got
         name = self.names.get(reviewer, reviewer)
-        fire = self.store.intent(job, "", "instructions", coworker=name)
+        fire = self.store.intent(job, "", "instructions", coworker=name, agent_id=reviewer)
         for k, v in (("state", "review"), ("agent", reviewer), ("copy", copy), ("target", target), ("name", name),
                      ("started", self.now()), ("run", ""), ("fire", fire), ("sha", digest(issue.get("body")))):
             self.store.set(job, k, v)
@@ -239,7 +239,8 @@ class Station:
                 return
             self.account("cancel_run", {"agentId": agent, "runId": run})
             status = "cancelled"
-        self.store.close_run(run, status if status in ("done", "cancelled") else "error", tokens_in=count(got.get("inputTokens")),
+        fid = self.store.station_fire("instr:%d" % n, row)
+        self.store.close_fire(fid, run, status if status in ("done", "cancelled") else "error", tokens_in=count(got.get("inputTokens")),
                              tokens_out=count(got.get("outputTokens")), cache_read=count(got.get("cachedInputTokens")))
         if status != "done":
             return self.reject(n, row, "the run ended %s" % status)
