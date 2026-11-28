@@ -6,7 +6,6 @@ import { isEnabledMcpServer } from '../tools/mcp.js'
 
 const cache = new Map<string, LoadedAgent>()
 const pending = new Map<string, Promise<LoadedAgent>>()
-// A committed config update still needs reconciliation if its load fails or is superseded.
 const needsMcpReconcile = new Set<string>()
 
 function forgetAgent(id: string): void {

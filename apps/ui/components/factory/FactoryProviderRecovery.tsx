@@ -7,7 +7,6 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useWorkspaceSettingsStore } from '@/stores/workspace-settings.store'
 
-// Terminal jobs also have a reason, but it is not a dispatch wait.
 const WAIT_STATES: ReadonlySet<FactoryJobState> = new Set(['waiting', 'queued', 'review_wait', 'fix_wait', 'checks', 'proof_wait'])
 const UNKNOWN_INVENTORY = new Set(['connection list unreadable: re-checks next tick', 'coworker connection unknown: re-checks next tick'])
 
@@ -23,8 +22,6 @@ export function FactoryProviderRecovery({ jobs, returnFocus }: { jobs?: FactoryS
     const waits = new Set(jobs?.flatMap(job => WAIT_STATES.has(job.state) && job.reason ? [job.reason] : []))
     const working = waits.has('no working provider')
     const blocked = working || waits.has('no enabled provider')
-    // A successful snapshot without a provider wait ends the incident. An
-    // unreadable inventory cannot establish recovery or start a new incident.
     if (dismissed && jobs && !blocked && ![...UNKNOWN_INVENTORY].some(reason => waits.has(reason))) setDismissed(false)
 
     return (

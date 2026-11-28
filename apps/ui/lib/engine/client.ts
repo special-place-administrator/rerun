@@ -199,7 +199,6 @@ export async function listConnections(conn: EngineConnection, init: RequestInit 
     return request(conn, '/connections', { ...init, method: 'GET' }, d => boxConnectionsListSchema.parse(d))
 }
 
-// Account routing must distinguish unreported health from explicit non-rejection.
 const accountConnectionsListSchema = boxConnectionsListSchema.extend({
     connections: z.array(boxConnectionSchema.extend({ credentialRejected: z.boolean().nullable().catch(null) })),
 })

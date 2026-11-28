@@ -20,6 +20,17 @@ def names(cfg):
     return {c["id"]: c["name"] for t in types(cfg).values() for c in t["coworkers"]}
 
 
+def roster_rows(cfg):
+    if "types" in cfg:
+        return [c for t in cfg["types"].values() for c in t.get("coworkers", [])]
+    return [*cfg.get("builders", []), *cfg.get("reviewers", [])]
+
+
+def resolved_id(agents, name):
+    matches = [a for a in agents if str(a.get("handle", "")).lower() == name.lower()] or [a for a in agents if a.get("name") == name]
+    return matches[0].get("id") if len(matches) == 1 else None
+
+
 def pick(cfg, worker, busy):
     t = types(cfg).get(worker)
     if t is None:

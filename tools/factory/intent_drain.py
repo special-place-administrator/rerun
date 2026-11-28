@@ -2,6 +2,7 @@ import json
 import os
 import re
 
+import pools
 import store as ledger_store
 
 TERMINAL = ("done", "error", "cancelled")
@@ -31,19 +32,35 @@ def status(stores, missing=()):
             "count": len(intents), "intents": intents[:10], "unavailable": sorted(missing)[:10]}
 
 
-def receipt(store, job):
-    fid = job.get("fire_id")
-    if type(fid) is not int or fid < 1 or not job.get("sending") or job.get("run") or not job.get("agent"):
+def receipt(store, job, cfg, account=None):
+    fid, agent, step, at = (job.get(k) for k in ("fire_id", "agent", "sending", "intent_at"))
+    if type(fid) is not int or fid < 1 or job.get("run") is not None or not all(
+            isinstance(v, str) and v and v == v.strip() for v in (agent, step, at)):
         return None
-    rows = store.db.execute("SELECT id, run_id FROM fires WHERE id=? AND job=? AND chunk='' AND stage=? "
-                            "AND intent_at=? AND status='running' AND run_id IS NOT NULL",
-                            (fid, str(job["issue"]), job["sending"], job.get("intent_at"))).fetchall()
-    if len(rows) != 1 or not rows[0]["run_id"]:
+    row = store.db.execute(
+        "SELECT f.run_id, f.coworker FROM fires f WHERE f.id=? AND f.job=? AND f.chunk='' AND f.stage=? "
+        "AND f.intent_at=? AND f.status='running' AND f.run_id IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id)",
+        (fid, str(job["issue"]), step, at)).fetchone()
+    if not row:
         return None
-    rid = rows[0]["run_id"]
-    if store.db.execute("SELECT 1 FROM fires WHERE run_id=? AND id<>?", (rid, fid)).fetchone():
+    rid, coworker = row
+    if not isinstance(coworker, str) or not coworker.strip() or not isinstance(rid, str) or not rid or rid != rid.strip():
         return None
-    return rid
+    if "intent_owner" in job:
+        return rid if job["intent_owner"] == [agent, coworker] else None
+    owners = {c.get("id") for c in pools.roster_rows(cfg) if coworker in (c.get("id"), c.get("name"))}
+    if None in owners and account:
+        try:
+            agents = account("list_agents", {})["agents"]
+            resolved = pools.resolved_id(agents, coworker)
+        except Exception:
+            return None
+        owners.remove(None)
+        owners.add(resolved)
+    if coworker == agent:
+        owners.add(agent)
+    return rid if owners == {agent} else None
 
 
 def terminal(account, agent, rid):
@@ -58,7 +75,7 @@ def terminal(account, agent, rid):
     return row, None
 
 
-def reconcile(store, account, decision):
+def reconcile(store, account, decision, cfg):
     for k in ("by", "reference", "run_id"):
         if not isinstance(decision.get(k), str) or not AUDIT_TAG.fullmatch(decision[k]):
             raise ValueError("invalid " + k)
@@ -72,9 +89,9 @@ def reconcile(store, account, decision):
     with store._tx():
         job = store.get_job(job_id)
         old = None if not job else {"state": job["state"], "sending": job.get("sending"), "agent": job.get("agent")}
-        if not job or not job.get("sending") or job.get("fire_id") != decision["fire_id"]:
+        if not job or job.get("issue") != decision["issue"] or not job.get("sending") or job.get("fire_id") != decision["fire_id"]:
             result["outcome"] = "target_mismatch"
-        elif (rid := receipt(store, job)) is None or rid != decision["run_id"]:
+        elif (rid := receipt(store, job, cfg, account)) is None or rid != decision["run_id"]:
             result["outcome"] = "receipt_unverified"
         else:
             row, why = terminal(account, job["agent"], rid)

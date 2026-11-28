@@ -686,17 +686,15 @@ class Dispatcher:
         self.refresh_to, self.refresh_logged = None, set()
 
     def fill_ids(self):
-        missing = [c for t in (self.cfg.get("types") or {}).values() for c in t.get("coworkers", []) if not c.get("id")]
+        missing = [c for c in pools.roster_rows(self.cfg) if not c.get("id")]
         if not missing:
             return
         agents = (self.account("list_agents", {}) or {}).get("agents") or []
         for c in missing:
-            low = c["name"].lower()
-            hit = next((a for a in agents if str(a.get("handle", "")).lower() == low), None) \
-                or next((a for a in agents if a.get("name") == c["name"]), None)
-            if not hit or not hit.get("id"):
-                raise Error("coworker %s has no id in the settings and is not in list_agents" % c["name"])
-            c["id"] = hit["id"]
+            agent = pools.resolved_id(agents, c["name"])
+            if not agent:
+                raise Error("coworker %s has no id in the settings and no unique match in list_agents" % c["name"])
+            c["id"] = agent
 
     def close(self):
         self.store.close()
@@ -1537,7 +1535,9 @@ class Dispatcher:
         if note:
             message = "%s\n\n%s" % (handover.line(note), message)
         j["intent_at"] = iso(self.now())
-        j["fire_id"] = self.store.intent(str(j["issue"]), "", step, coworker=self.names.get(agent, agent), at=j["intent_at"],
+        coworker = self.names.get(agent, agent)
+        j["intent_owner"] = [agent, coworker]
+        j["fire_id"] = self.store.intent(str(j["issue"]), "", step, coworker=coworker, at=j["intent_at"],
                                          model=model, thinking=thinking)
         self.save(j, step)
         self.store.set(str(j["issue"]), "seen", "")
@@ -1600,22 +1600,9 @@ class Dispatcher:
             return self.record_replan(j, j.get("replans", 0) + 1)
         self.save(j, why)
 
-    def send_receipt(self, j):
-        fid, agent, step, at = (j.get(k) for k in ("fire_id", "agent", "sending", "intent_at"))
-        if type(fid) is not int or fid < 1 or j.get("run") or not all(
-                isinstance(v, str) and v for v in (agent, step, at)):
-            return None
-        row = self.store.db.execute(
-            "SELECT f.run_id FROM fires f WHERE f.id=? AND f.job=? AND f.chunk='' AND f.stage=? "
-            "AND f.coworker=? AND f.intent_at=? AND f.status='running' AND f.run_id IS NOT NULL "
-            "AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id)",
-            (fid, str(j["issue"]), step, self.names.get(agent, agent), at)).fetchone()
-        rid = row[0] if row else None
-        return rid if isinstance(rid, str) and rid and rid == rid.strip() else None
-
     def recover_sending(self, j):
+        rid = intent_drain.receipt(self.store, j, self.cfg)
         if self.settling_drain():
-            rid = intent_drain.receipt(self.store, j)
             if rid and intent_drain.terminal(self.account, j["agent"], rid)[0] is not None:
                 return self.ack_send(j, rid, "recovered verified terminal run " + rid)
             return
@@ -1624,7 +1611,7 @@ class Dispatcher:
                 why = "sending '%s' was cut off before its intent was recorded; reserved without replay" % j["sending"]
                 return self.to(j, "blocked", "blocked: " + why, reason=why, ended_at=ledger_store.now())
             return
-        if rid := self.send_receipt(j):
+        if rid:
             return self.ack_send(j, rid, "recovered run " + rid)
         if j.get("lost_beats", 0) < LOST_BEATS:
             j["lost_beats"] = j.get("lost_beats", 0) + 1
@@ -2990,8 +2977,9 @@ def intent_operation(cfg, args):
             if args.cmd == "intent-status":
                 blocked = intent_drain.status({args.repo: target})
                 if blocked:
-                    receipts = {j.get("fire_id"): rid for j in intent_drain.jobs(target) if (rid := intent_drain.receipt(target, j))}
-                    blocked["intents"] = [dict(i, run_id=receipts.get(i["fire_id"])) for i in intent_drain.blockers(target)]
+                    receipts = {(str(j["issue"]), j["fire_id"], j["sending"]): rid for j in intent_drain.jobs(target)
+                                if (rid := intent_drain.receipt(target, j, cfg))}
+                    blocked["intents"] = [dict(i, run_id=receipts.get((i["job"], i["fire_id"], i["stage"]))) for i in intent_drain.blockers(target)]
                 print(json.dumps(blocked or {"state": "no_unresolved_intent"}))
                 return 0
             control = json.loads(home.get_all("-").get("control") or "{}")
@@ -3002,7 +2990,7 @@ def intent_operation(cfg, args):
                 raise ValueError("DISPATCH_ACCOUNT_URL is not set")
             account = make_account(url, read_secret(cfg.get("account_key_file", "/run/secrets/account_key")))
             decision = {k: getattr(args, k) for k in ("repo", "issue", "fire_id", "run_id", "by", "reference")}
-            result = intent_drain.reconcile(target, account, decision)
+            result = intent_drain.reconcile(target, account, decision, cfg)
             print(json.dumps(result))
             return 0 if result["outcome"] == "settled" else 1
     except (ValueError, RuntimeError) as e:

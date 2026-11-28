@@ -6,6 +6,8 @@ A dispatcher can recover an interrupted acknowledgement from an exact durable fi
 
 ## Authorized local operator procedure
 
+Normal restart, automatic drain, `intent-status`, and operator reconciliation use the same receipt check. A new send records `[agent ID, fire coworker label]` on its job before contacting the account. Both values must match; a later rename does not invalidate the original pair. Older jobs without this field require an exact ID or a configured label that identifies only that agent. The offline status command omits the run ID if a legacy name-only roster entry cannot be resolved locally; online reconciliation can resolve that entry against the account inventory. Missing, ambiguous or contradictory evidence keeps the reservation. No recovery path infers ownership from the newest run or an elapsed timeout.
+
 Use only the existing privileged dispatcher/ledger operations. Do not run a concurrent updater. Leave the persisted Factory control in `DRAINING` or `STOPPED`, then stop the dispatcher process to free the ledger writer lock. Run the following with the dispatcher code, configured state volume and, for reconciliation only, its existing account URL and mounted account key. Do not pass credentials on the command line. A live writer or missing/wrong-project ledger is refused.
 
 ```sh

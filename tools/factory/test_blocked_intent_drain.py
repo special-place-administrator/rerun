@@ -34,6 +34,62 @@ class BlockedIntentDrain(Pair):
         self.d.learn_control({"state": "DRAINING", "by": "operator", "at": D.iso(self.w.clock)})
         self.d.apply_controls()
 
+    def interrupted_ack(self):
+        self.close()
+        worker = D.settings()["types"]["coder"]["coworkers"][0]
+        self.cfg["builders"] = [worker]
+        self.d = self.new()
+        line = self.d.lines["o/r"]
+        with mock.patch.object(line, "ack_send"):
+            self.tick()
+        job = line.store.get_job("5")
+        fire = line.store.running()[0]
+        self.assertEqual((job["agent"], fire["coworker"]), (worker["id"], worker["name"]))
+        self.assertNotEqual(job["agent"], fire["coworker"])
+        self.w.finish(worker["id"], "PR: https://github.com/o/r/pull/9")
+        self.drain()
+        return fire
+
+    def test_drain_requires_the_original_coworker_after_restart(self):
+        fire = self.interrupted_ack()
+        store = self.d.lines["o/r"].store
+        store.db.execute("UPDATE fires SET coworker='other' WHERE id=?", (fire["id"],))
+        self.tick(fresh=True)
+        store = self.d.lines["o/r"].store
+        self.assertEqual(store.get_job("5")["sending"], "build")
+        self.assertEqual(self.d.control(), "DRAINING")
+        store.db.execute("UPDATE fires SET coworker=? WHERE id=?", (fire["coworker"], fire["id"]))
+        self.tick()
+        self.assertEqual((store.get_job("5")["run"], store.get_job("5")["sending"]), (fire["run_id"], None))
+        self.assertEqual((len(self.w.sends), self.w.cancels), (1, []))
+
+    def test_cli_does_not_offer_or_settle_another_coworkers_receipt(self):
+        fire = self.interrupted_ack()
+        self.d.lines["o/r"].store.db.execute("UPDATE fires SET coworker='other' WHERE id=?", (fire["id"],))
+        self.close()
+        account = mock.Mock(wraps=self.w.account)
+        def invoke(args):
+            out = io.StringIO()
+            with (mock.patch.object(D, "settings", return_value=self.cfg),
+                  mock.patch.object(D, "read_secret", return_value="fixture-only"),
+                  mock.patch.object(D, "make_account", return_value=account),
+                  mock.patch.dict(os.environ, {"DISPATCH_ACCOUNT_URL": "http://synthetic.invalid"}),
+                  contextlib.redirect_stdout(out)):
+                code = D.main(args)
+            return code, json.loads(out.getvalue())
+
+        settle = ["reconcile-intent", "o/r", "5", str(fire["id"]), fire["run_id"], "INC-123", "--by", "operator"]
+        code, result = invoke(settle)
+        self.assertEqual((code, result["outcome"]), (1, "receipt_unverified"))
+        self.assertIsNone(invoke(["intent-status", "o/r"])[1]["intents"][0]["run_id"])
+        account.assert_not_called()
+        self.d = self.new()
+        self.d.lines["o/r"].store.db.execute("UPDATE fires SET coworker=? WHERE id=?", (fire["coworker"], fire["id"]))
+        self.close()
+        self.assertEqual(invoke(["intent-status", "o/r"])[1]["intents"][0]["run_id"], fire["run_id"])
+        self.assertEqual(invoke(settle)[1]["outcome"], "settled")
+        self.assertEqual((len(self.w.sends), self.w.cancels), (1, []))
+
     def test_old_intent_reports_blocked_and_never_acknowledges_zero(self):
         fid = self.block(linked=False)
         self.drain()
@@ -72,7 +128,7 @@ class BlockedIntentDrain(Pair):
     def decide(self, fid, response, side_effect=None):
         store = self.d.lines["o/r"].store
         account = mock.Mock(return_value=response, side_effect=side_effect)
-        result = intent_drain.reconcile(store, account, self.decision(fid))
+        result = intent_drain.reconcile(store, account, self.decision(fid), self.cfg)
         return result, account
 
     def test_verified_operator_settlement_is_atomic_and_preserves_other_intents(self):
@@ -115,6 +171,38 @@ class BlockedIntentDrain(Pair):
                 self.assertNotEqual(result["outcome"], "settled")
                 self.assertEqual(store.get_job("5")["sending"], "build")
                 self.assertEqual(store.events()[-1]["to"], result)
+
+    def test_legacy_display_receipt_requires_a_unique_resolved_agent(self):
+        fid = self.block()
+        store = self.d.lines["o/r"].store
+        store.fired(fid, "synthetic-run")
+        store.db.execute("UPDATE fires SET coworker='Code' WHERE id=?", (fid,))
+        cfg = {"types": {"coder": {"coworkers": [{"name": "Code"}]}}}
+        agents = [{"id": "b1", "handle": "code"}, {"id": "b2", "handle": "code"}]
+
+        def account(tool, args):
+            if tool == "list_agents":
+                return {"agents": agents}
+            self.assertEqual((tool, args), ("get_run", {"agentId": "b1", "runId": "synthetic-run"}))
+            return {"status": "done", "runId": "synthetic-run"}
+
+        def outcome():
+            return intent_drain.reconcile(store, account, self.decision(fid), cfg)["outcome"]
+
+        self.assertEqual(outcome(), "receipt_unverified")
+        self.assertEqual(store.get_job("5")["sending"], "build")
+        agents.pop()
+        self.assertEqual(outcome(), "settled")
+
+    def test_operator_requires_the_requested_ledger_job_to_own_the_fire(self):
+        fid = self.block(issue=6)
+        store = self.d.lines["o/r"].store
+        store.fired(fid, "synthetic-run")
+        store.put_job("5", "blocked", store.get_job("6"))
+        result, account = self.decide(fid, {"runId": "synthetic-run", "status": "done"})
+        self.assertEqual(result["outcome"], "target_mismatch")
+        account.assert_not_called()
+        self.assertEqual([r["id"] for r in store.running()], [fid])
 
     def test_drain_does_not_adopt_an_unrelated_discovered_run(self):
         fid = self.block()
