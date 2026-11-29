@@ -5,7 +5,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import runner_loop as R
 from test_ready_start import Eng, T0
 from publication_fixture import Effects
-import json
 
 
 

@@ -118,13 +118,13 @@ describe('run lineage migration', () => {
         expect(columns).toEqual(expect.arrayContaining(LINEAGE))
         const indexSql = "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'runs_agent_job_started_idx'"
         expect((await first.client.execute(indexSql)).rows).toHaveLength(1)
-        expect(await sqliteVersion(first.client)).toBe(11)
+        expect(await sqliteVersion(first.client)).toBe(12)
         closeSystemDb('v4')
 
         const second = await getSystemDb('v4')
         expect(await columnsOf('v4', 'runs')).toEqual(columns)
         expect((await second.client.execute(indexSql)).rows).toHaveLength(1)
-        expect(await sqliteVersion(second.client)).toBe(11)
+        expect(await sqliteVersion(second.client)).toBe(12)
     })
 })
 
@@ -144,7 +144,7 @@ describe('run goal migration', () => {
         const row = (await first.client.execute("SELECT goal_json, goal_state, goal_turns, goal_verdicts_json FROM runs WHERE id = 'r1'")).rows[0]
         expect([row.goal_json, row.goal_state, row.goal_turns, row.goal_verdicts_json]).toEqual([null, null, null, null])
         await expect(first.client.execute("UPDATE runs SET goal_state = 'bogus' WHERE id = 'r1'")).rejects.toThrow()
-        expect(await sqliteVersion(first.client)).toBe(11)
+        expect(await sqliteVersion(first.client)).toBe(12)
         expect(SYSTEM_DB_MIGRATIONS.find(step => step.version === 6)).toMatchObject({ version: 6, id: 'run-goal' })
         closeSystemDb('v5goal')
         expect(await columnsOf('v5goal', 'runs')).toEqual(columns)
@@ -164,7 +164,7 @@ describe('run compactions migration', () => {
         expect(columns).toEqual(expect.arrayContaining(['compactions', 'compact_summary_chars', 'compact_at_tokens']))
         const row = (await first.client.execute('SELECT compactions, compact_summary_chars, compact_at_tokens FROM runs WHERE id = \'r1\'')).rows[0]
         expect([row.compactions, row.compact_summary_chars, row.compact_at_tokens]).toEqual([null, null, null])
-        expect(await sqliteVersion(first.client)).toBe(11)
+        expect(await sqliteVersion(first.client)).toBe(12)
         expect(SYSTEM_DB_MIGRATIONS.find(step => step.version === 9)).toMatchObject({ version: 9, id: 'run-compactions' })
         closeSystemDb('v8c')
         expect(await columnsOf('v8c', 'runs')).toEqual(columns)
@@ -184,7 +184,7 @@ describe('run handover migration', () => {
         expect(columns).toContain('handover_path')
         const row = (await first.client.execute("SELECT handover_path FROM runs WHERE id = 'r1'")).rows[0]
         expect(row.handover_path).toBeNull()
-        expect(await sqliteVersion(first.client)).toBe(11)
+        expect(await sqliteVersion(first.client)).toBe(12)
         expect(SYSTEM_DB_MIGRATIONS.find(step => step.version === 10)).toMatchObject({ version: 10, id: 'run-handover' })
         closeSystemDb('v9h')
         expect(await columnsOf('v9h', 'runs')).toEqual(columns)
