@@ -283,11 +283,13 @@ class TestSetup(unittest.TestCase):
         rt = R.load_runtime(self.cfg)
         self.assertEqual([e["agent"] for e in rt["triggers"]], ["ag-challenge", "ag-challenge-hold"])
         self.assertNotIn("agent", self.cfg["triggers"][0])
-    def test_store_path_default_is_the_data_dir_and_state_sits_beside_it(self):
+    def test_only_sqlite_lives_under_the_shared_directory(self):
         os.environ["FACTORY_DATA_DIR"] = "/vol"
         try:
-            self.assertEqual(R.store_path({}), "/vol/ledger.db")
-            self.assertEqual(R.state_path({}), "/vol/runner-state.json")
+            for config, root in (({}, '/vol'), (R.T.load_config(), '/state')):
+                self.assertEqual(R.store_path(config), root + '/ledger/ledger.db')
+                self.assertEqual(R.state_path(config), root + '/runner-state.json')
+                self.assertEqual(R.inbox_path(config), root + '/inbox')
         finally:
             os.environ.pop("FACTORY_DATA_DIR")
     def test_shipped_runner_json_is_a_template_without_ids(self):

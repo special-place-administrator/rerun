@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import unittest
 
 import gate as G
 import review_fixture as RF
@@ -216,6 +217,89 @@ class Publication(Batch):
     def test_isolated_publication_through_real_gate(self):
         self.test_command.side_effect = isolated_done_test
         self.publication_through_gate()
+
+    @unittest.skipUnless(os.path.isfile('/usr/bin/bwrap'), 'requires Bubblewrap for a real read-only bind mount')
+    def test_standalone_reader_on_ledger_only_mount(self):
+        self.check_reader_boundary(mounted=True)
+
+    @unittest.skipIf(os.geteuid() == 0, 'ordinary-user file permissions required')
+    def test_standalone_reader_with_read_only_permissions(self):
+        self.check_reader_boundary(mounted=False)
+
+    def check_reader_boundary(self, mounted):
+        root = Path(self.d.name)
+        private, ledger = root / 'private', root / 'ledger'
+        private.mkdir()
+        ledger.mkdir()
+        db = ledger / 'ledger.db'
+        token = private / 'trigger-tokens.json'
+        R.T.save_tokens(str(token), {'fixture':'synthetic'})
+        self.assertEqual(R.T.load_tokens(token), {'fixture':'synthetic'})
+        old = Path(self.r.st.path)
+        self.r.st.close()
+        old.rename(db)
+        self.r.cfg['store_file'] = str(db)
+        self.r.st = R.S.Store(str(db), lock_path=str(private / 'ledger.db.lock'))
+        with patch.object(self.r, 'run_gate', return_value=None):
+            self.r.tick()
+        op = R.PUB.load(self.r.st.get_all('71')[R.PUB.KEY])
+        evaluate, check, comments = self.gate_transport()
+        check.update(status='completed', conclusion='success')
+        comments.extend([RF.comment('LINUS', op['sha']), RF.comment('BRUCE', op['sha'], 1)])
+        self.assertEqual(evaluate(op), 'success')
+        self.r.st.db.execute("DELETE FROM kv WHERE job='71' AND k='receipt:A'")
+        self.assertEqual(self.r.st.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0], 0)
+        self.assertEqual({p.name for p in ledger.iterdir()}, {'ledger.db', 'ledger.db-wal', 'ledger.db-shm'})
+        gh = root / 'gh'
+        if mounted:
+            gh.write_text(gh.read_text().replace(sys.executable, '/usr/bin/python3', 1))
+            prefix = ['/usr/bin/bwrap', '--unshare-all', '--uid', '10001', '--gid', '10001', '--die-with-parent', '--cap-drop', 'ALL']
+            for system in ('/usr', '/bin', '/lib', '/lib64'):
+                if os.path.isdir(system):
+                    prefix += ['--ro-bind', system, system]
+            prefix += ['--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--ro-bind', str(Path(G.__file__).parent), '/app',
+                       '--ro-bind', str(ledger), '/state/ledger', '--ro-bind', str(gh), '/fixture/gh',
+                       '--ro-bind', str(gh.with_suffix('.json')), '/fixture/gh.json', '--chdir', '/tmp', '--']
+            python, script, path, secret, transport, uid = '/usr/bin/python3', '/app/gate.py', '/state/ledger/ledger.db', '/state/trigger-tokens.json', '/fixture/gh', 10001
+        else:
+            prefix = []
+            python, script, path, secret, transport, uid = sys.executable, G.__file__, str(db), str(token), str(gh), os.geteuid()
+            private.chmod(0)
+            ledger.chmod(0o500)
+            for member in ledger.iterdir():
+                member.chmod(0o400)
+        probe = '''import errno, os, sys
+python, gate, db, token, uid, repo, number = sys.argv[1:]
+assert os.geteuid() == int(uid)
+for name, flags in [(token, os.O_RDONLY), (os.path.join(os.path.dirname(db), 'trigger-tokens.json'), os.O_RDONLY), (db, os.O_RDWR)]:
+    try:
+        fd = os.open(name, flags)
+    except OSError as e:
+        assert e.errno in ((errno.EACCES, errno.ENOENT) if flags == os.O_RDONLY else (errno.EACCES, errno.EROFS)), e
+    else:
+        os.close(fd)
+        raise AssertionError('reader unexpectedly opened ' + name)
+print('uid=' + uid + ' token opens denied; writable DB open denied', flush=True)
+os.execv(python, [python, '-I', gate, repo, number])'''
+        env = dict(PATH=os.defpath, HOME='/tmp', FACTORY_GH=transport, FACTORY_PUBLICATION_DB=path, FACTORY_REVIEWER_IDS=json.dumps(RF.IDS))
+        env['FACTORY_WORK'] = '/tmp/gate-work' if mounted else str(root / 'gate-work')
+        try:
+            for label, receipt, expected in [('missing', None, 1), ('new WAL commit', op['test'], 0), ('conflict', dict(op['test'], base=0), 1)]:
+                if receipt is not None:
+                    self.r.st.set('71', 'receipt:A', json.dumps(receipt))
+                    self.assertGreater((ledger / 'ledger.db-wal').stat().st_size, 0)
+                run = subprocess.run([*prefix, python, '-I', '-c', probe, python, script, path, secret, str(uid), op['repo'], str(op['number'])],
+                                     env=env, capture_output=True, text=True, timeout=60)
+                print(f'mount={mounted} {label}: {run.stdout}', flush=True)
+                self.assertEqual(run.returncode, expected, run.stdout + run.stderr)
+                self.assertIn('token opens denied; writable DB open denied', run.stdout)
+                self.assertIn('FAIL_BEFORE PASS' if expected == 0 else 'receipt', run.stdout)
+        finally:
+            if not mounted:
+                private.chmod(0o700)
+                ledger.chmod(0o700)
+                for member in ledger.iterdir():
+                    member.chmod(0o600)
 
     def test_recorded_publication_through_real_gate_with_fixture_test_result(self):
         self.publication_through_gate()

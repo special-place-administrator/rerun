@@ -68,16 +68,22 @@ class Refused(RuntimeError):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, lock_path=None, prepare=None):
         self.path = path
         self.account_ledgers = lambda: (self,)
-        self._lock = open(path + ".lock", "a")
+        self._lock = open(lock_path or path + ".lock", "a")
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self._lock.close()
             raise RuntimeError("store is locked by another writer")
-        self.db = sqlite3.connect(path, isolation_level=None)
+        try:
+            if prepare:
+                prepare()
+            self.db = sqlite3.connect(path, isolation_level=None)
+        except BaseException:
+            self._lock.close()
+            raise
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")

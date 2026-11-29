@@ -9,7 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends git gh ca-certi
       > /usr/local/bin/git-askpass \
     && chmod 755 /usr/local/bin/git-askpass \
     && useradd --system --uid 10001 --create-home runner \
-    && mkdir /state && chown 10001:10001 /state
+    && mkdir /state && chown 10001:10001 /state \
+    && install -d -m 0700 -o 10001 -g 10001 /state/ledger
 ENV GIT_ASKPASS=/usr/local/bin/git-askpass GIT_TERMINAL_PROMPT=0
 USER runner
 WORKDIR /app

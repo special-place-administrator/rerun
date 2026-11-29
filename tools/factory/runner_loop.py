@@ -18,7 +18,20 @@ def log(msg):
     print("runner: " + msg, flush=True)
 
 def store_path(cfg):
-    return cfg.get("store_file") or os.path.join(os.environ.get("FACTORY_DATA_DIR", "/state"), "ledger.db")
+    return cfg.get("store_file") or os.path.join(os.environ.get("FACTORY_DATA_DIR", "/state"), "ledger", "ledger.db")
+
+def state_root(cfg):
+    path = store_path(cfg)
+    parent = os.path.dirname(path)
+    return os.path.dirname(parent) if path.endswith('/ledger/ledger.db') else parent
+
+def open_store(cfg):
+    path = store_path(cfg)
+    if not path.endswith('/ledger/ledger.db'):
+        return S.Store(path)
+    from ledger_layout import prepare
+    root = state_root(cfg)
+    return S.Store(path, lock_path=os.path.join(root, 'ledger.db.lock'), prepare=lambda: prepare(root))
 
 STATE_NAME = "runner-state.json"
 STUB = {"name": "stub", "provider": "custom", "baseUrl": "http://stub-model:8080/v1", "models": ["stub-fast", "stub-hold"]}
@@ -28,7 +41,7 @@ class NeedsSetup(RuntimeError):
     pass
 
 def state_path(cfg):
-    return cfg.get("state_file") or os.path.join(os.path.dirname(store_path(cfg)), STATE_NAME)
+    return cfg.get("state_file") or os.path.join(state_root(cfg), STATE_NAME)
 
 def read_state(cfg):
     try:
@@ -113,7 +126,7 @@ def iso(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 def inbox_path(cfg):
-    return cfg.get("inbox_dir") or os.path.join(os.path.dirname(store_path(cfg)), INBOX_NAME)
+    return cfg.get("inbox_dir") or os.path.join(state_root(cfg), INBOX_NAME)
 
 def enqueue(inbox, job, stage, chunk="", payload=None):
     os.makedirs(inbox, exist_ok=True)
@@ -386,7 +399,7 @@ class Runner:
             self.st.set(job, 'publication-deferred:%d' % f['id'], proof['sha'])
             return False
         paths = ready['paths']
-        d = self.cfg.get('work_dir') or os.path.join(os.path.dirname(store_path(self.cfg)), 'work')
+        d = self.cfg.get('work_dir') or os.path.join(state_root(self.cfg), 'work')
         os.makedirs(d, exist_ok=True)
         try:
             with tempfile.TemporaryDirectory(dir=d) as work:
@@ -676,9 +689,13 @@ def build(cfg=None, eng=None, clock=time.time, gh=None):
     cfg = load_runtime(cfg)
     gh = gh or GH.Client(cfg.get("github_api", "https://api.github.com"), cfg.get("repo", "special-place-ai-heaven/moldwright"))
     eng = eng or E.Engine()
-    tokens = T.ensure_triggers(eng, cfg)
-    st = S.Store(store_path(cfg))
-    return Runner(eng, st, cfg, tokens, clock, open_pr=gh.open_pr, issues=gh, pr_by_head=lambda b: gh.pr_by_head(b), compare_diff=getattr(gh, "compare_diff", None), evidence=lambda f: stage_evidence(gh, st, f), repo=gh if cfg.get("repo_events") else None)
+    st = open_store(cfg)
+    try:
+        tokens = T.ensure_triggers(eng, cfg)
+        return Runner(eng, st, cfg, tokens, clock, open_pr=gh.open_pr, issues=gh, pr_by_head=lambda b: gh.pr_by_head(b), compare_diff=getattr(gh, "compare_diff", None), evidence=lambda f: stage_evidence(gh, st, f), repo=gh if cfg.get("repo_events") else None)
+    except BaseException:
+        st.close()
+        raise
 
 def unmerged_receipts(st, job):
     merged = {c for (c,) in st.db.execute("SELECT chunk FROM ready_chunks WHERE job=? AND state='merged'", (job,))}
@@ -749,6 +766,7 @@ def main(argv=None):
     sub.add_parser("run")
     sub.add_parser("once")
     sub.add_parser("setup")
+    sub.add_parser("migrate-ledger")
     en = sub.add_parser("enqueue")
     en.add_argument("job")
     en.add_argument("stage")
@@ -759,9 +777,13 @@ def main(argv=None):
     ik.add_argument("--base", default="dev")
     a = ap.parse_args(argv)
     cfg = T.load_config()
+    if a.cmd == 'migrate-ledger':
+        open_store(cfg).close()
+        print('Runner ledger ready')
+        return 0
     if a.cmd == "intake":
         repo, _, n = a.ref.rpartition("#")
-        st = S.Store(store_path(cfg))
+        st = open_store(cfg)
         try:
             state, errors = intake_issue(st, GH.Client(cfg.get("github_api", "https://api.github.com"), repo), repo, int(n), a.base)
         except (GH.GhError, ValueError) as e:
