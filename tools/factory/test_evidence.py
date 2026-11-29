@@ -1,6 +1,7 @@
 import os, sys, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import evidence as E
+import review_fixture as RF
 import gate as G
 
 FULL = "special-place-ai-heaven/testpilot"
@@ -63,16 +64,16 @@ class TestEvidence(unittest.TestCase):
 class TestBuild(unittest.TestCase):
     FIRED = "2026-11-12T08:05:00Z"
     REFS = "repos/%s/git/matching-refs/heads/chunk/209-2" % FULL
-    CMP = "repos/%s/compare/job/209...chunk/209-2" % FULL
+    CMP = "repos/%s/compare/%s...%s" % (FULL, "a"*40, "b"*40)
     CHUNK = {"id": "2", "test": "tools/factory/test_x.py", "paths": ["tools/factory/x.py", "tools/factory/test_x.py", "tools/factory/systemd/**"], "max_lines": 300}
 
     def compare(self, dates, files):
-        return {"commits": [{"sha": "c%d" % i, "commit": {"committer": {"date": d}}} for i, d in enumerate(dates)],
+        return {"base_commit":{"sha":"a"*40}, "merge_base_commit":{"sha":"a"*40}, "commits": [{"sha": "b"*40 if i == len(dates)-1 else "c"*40, "commit": {"committer": {"date": d}}} for i, d in enumerate(dates)],
                 "files": [{"filename": f, "additions": n, "deletions": 0} for f, n in files]}
 
     def run_build(self, cmp, refs=None):
-        refs = [{"ref": "refs/heads/chunk/209-2", "object": {"sha": "c9"}}] if refs is None else refs
-        return E.build(fake({self.REFS: refs, self.CMP: cmp}), FULL, 209, "job/209", self.CHUNK, self.FIRED)
+        refs = [{"ref": "refs/heads/chunk/209-2", "object": {"sha": "b"*40}}] if refs is None else refs
+        return E.build(fake({self.REFS: refs, self.CMP: cmp}), FULL, 209, "a"*40, self.CHUNK, self.FIRED)
 
     def test_branch_not_pushed(self):
         self.assertEqual(self.run_build({}, refs=[{"ref": "refs/heads/chunk/209-20", "object": {"sha": "x"}}]),
@@ -92,7 +93,7 @@ class TestBuild(unittest.TestCase):
 
     def test_ok_flags_size_only(self):
         verdict, d = self.run_build(self.compare(["2026-11-12T08:06:00Z"], [("tools/factory/test_x.py", 200), ("tools/factory/systemd/a/b.timer", 150)]))
-        self.assertEqual((verdict, d["sha"], d["lines"]), ("OK", "c9", 350))
+        self.assertEqual((verdict, d["sha"], d["lines"]), ("OK", "b"*40, 350))
         self.assertEqual(d["flags"], ["350 changed lines > max-lines 300"])
 
 
@@ -101,10 +102,13 @@ class TestReview(unittest.TestCase):
     FIRED = "2026-11-12T08:05:00Z"
 
     def test_sha_bound_verdict_after_fired(self):
-        rv = lambda i, t, sha, name, v: cm(i, t, "Review %s @%s: %s %s @%s: note" % (v, sha, name, v, sha))
-        c = [rv(1, "08:04", "abcdef01", "LINUS", "ACCEPT"), rv(2, "08:06", "11111111", "LINUS", "ACCEPT"), rv(3, "08:07", "abcdef01", "BRUCE", "ACCEPT")]
+        self.enterContext(RF.assignments())
+        def rv(i, t, sha, name, v):
+            row = cm(i, t, "Review %s @%s: %s %s @%s: note" % (v, sha, name, v, sha))
+            return dict(row, **RF.author(name, row['created_at']))
+        c = [rv(1, "08:04", self.HEAD, "LINUS", "ACCEPT"), rv(2, "08:06", "1" * 40, "LINUS", "ACCEPT"), rv(3, "08:07", self.HEAD, "BRUCE", "ACCEPT")]
         self.assertEqual(E.review(fake({COMMENTS: c}), FULL, 209, self.HEAD, "LINUS", self.FIRED)[0], "NONE")
-        verdict, d = E.review(fake({COMMENTS: c + [rv(4, "08:08", "abcdef01", "LINUS", "REJECT")]}), FULL, 209, self.HEAD, "linus", self.FIRED)
+        verdict, d = E.review(fake({COMMENTS: c + [rv(4, "08:08", self.HEAD, "LINUS", "REJECT")]}), FULL, 209, self.HEAD, "linus", self.FIRED)
         self.assertEqual((verdict, d["comment"], d["url"]), ("REJECT", 4, "https://github.com/x/4"))
         self.assertEqual(E.review(fake({COMMENTS: c}), FULL, 209, self.HEAD, "BRUCE", self.FIRED)[0], "ACCEPT")
 

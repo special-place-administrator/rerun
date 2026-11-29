@@ -58,6 +58,17 @@ describe('updateConnectionKeys', () => {
         expect(isCredentialRejected(cnx.id)).toBe(false)
     })
 
+    it('keeps the Codex home selector private and resets the previous sign-in limit', async () => {
+        const { CODEX_GENERATION_KEY } = await import('./loader.js')
+        const { armPlanLimitLatch, isPlanLimitLatched } = await import('./plan-limits.js')
+        const conn = await createConnection({ provider: 'codex', name: 'Fixture', models: [], keys: { CODEX_OAUTH_TOKEN: 'old' } })
+        armPlanLimitLatch(conn.id)
+        await expect(updateConnectionKeys(conn.id, { set: { [CODEX_GENERATION_KEY]: 'invalid' }, remove: [] })).rejects.toMatchObject({ status: 400 })
+        expect(await updateConnectionKeys(conn.id, { set: { CODEX_OAUTH_TOKEN: 'new' }, remove: [] })).toEqual(['CODEX_OAUTH_TOKEN'])
+        expect((await getConnection(conn.id)).env).toEqual({ CODEX_OAUTH_TOKEN: 'new' })
+        expect(isPlanLimitLatched(conn.id)).toBe(false)
+    })
+
     it('refuses the keyless Rerun connection', async () => {
         await ensureMoldwrightConnection()
         await expect(updateConnectionKeys(RERUN_CONNECTION_ID, { set: { X: 'y' }, remove: [] })).rejects.toMatchObject({ status: 400, message: 'The Rerun connection is keyless' })

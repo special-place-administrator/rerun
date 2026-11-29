@@ -58,8 +58,16 @@ class TokenPerCall(unittest.TestCase):
             return next(procs)
 
         gh = D.make_gh(lambda: "ghs_app", run, shared=lambda: "shared")
-        self.assertEqual(gh(["api", "-X", "PATCH", "x"]), "done")
+        self.assertEqual(gh(["issue", "view", "5"]), "done")
         self.assertEqual(self.seen, ["ghs_app", "shared"])
+
+    def test_partial_close_with_empty_stdout_is_not_repeated(self):
+        def run(argv, **kw):
+            self.seen.append(kw['env']['GH_TOKEN'])
+            return Proc(1, '', 'HTTP 403: Resource not accessible by integration')
+        with self.assertRaises(D.Error):
+            D.make_gh('fixture', run, shared=lambda: 'alternate')(['issue','close','5','--comment','receipt'])
+        self.assertEqual(self.seen, ['fixture'])
 
     def test_an_app_call_that_wrote_something_is_not_repeated(self):
         def run(argv, **kw):

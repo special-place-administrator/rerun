@@ -3,6 +3,13 @@ import { projectRun } from './run-projection'
 
 const base = { id: 'r1', status: 'done', sessionId: 's1', provider: null, model: null, triggerSource: 'api', triggerSlug: null, stepCount: 1, inputTokens: null, outputTokens: null, totalTokens: null, costMicros: null, startedAt: '2026-11-13T00:00:00.000Z', finishedAt: null, error: null }
 
+describe('projectRun error code', () => {
+    it('carries a structured terminal reason without inferring it from error text', () => {
+        expect(projectRun({ ...base, status: 'error', errorCode: 'provider_unauthorized' })).toMatchObject({ errorCode: 'provider_unauthorized' })
+        expect(projectRun({ ...base, status: 'error', error: 'provider_unauthorized' })).not.toHaveProperty('errorCode')
+    })
+})
+
 describe('projectRun goal', () => {
     it('returns the goal of the run unchanged', () => {
         const goal = { lastLineForms: [{ prefix: 'PR: ', rest: 'pull-url' as const }], turnLimit: 3, state: 'met' as const, verdicts: [{ turn: 1, met: true, reason: 'ok' }] }

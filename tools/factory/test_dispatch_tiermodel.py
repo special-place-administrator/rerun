@@ -76,16 +76,17 @@ class TierModel(T.Base):
         self.assertEqual(self.state(), "returned")
         self.assertEqual((self.args[-1]["model"], self.args[-1]["thinkingLevel"]), ("claude-opus-5-5", "medium"))
 
-    def test_no_tier_models_sends_todays_args(self):
+    def test_no_tier_models_binds_the_default_without_a_thinking_override(self):
         self.tick()
-        self.assertEqual(set(self.args[0]), {"agentId", "message", "waitSeconds", "goal", "copyIndex"})
+        self.assertEqual(set(self.args[0]), {"agentId", "message", "waitSeconds", "goal", "copyIndex", "connectionId", "model"})
+        self.assertEqual((self.args[0]["connectionId"], self.args[0]["model"]), ("c1", "claude-default"))
 
-    def test_bad_table_is_logged_and_sends_no_model(self):
+    def test_bad_table_is_logged_and_binds_the_default_model(self):
         self.cfg["tiers"] = SHIPPED["tiers"]
         self.cfg["tier_models"] = {"build": {"medium": {"model": "", "thinkingLevel": "medium"}}}
         self.tick()
         self.assertEqual(self.state(), "building")
-        self.assertNotIn("model", self.args[0])
+        self.assertEqual(self.args[0]["model"], "claude-default")
         self.assertIn("no tier written", self.out.getvalue())
 
 

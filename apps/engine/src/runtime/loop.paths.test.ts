@@ -112,7 +112,7 @@ vi.mock('../agents/providers.js', async importOriginal => {
 
 const { afterEach, beforeAll, describe, expect, it } = await import('vitest')
 const { mkdir } = await import('node:fs/promises')
-const { APICallError } = await import('ai')
+const { APICallError, LoadAPIKeyError } = await import('ai')
 const { migrate } = await import('../db/migrate.js')
 const { agentConfigSchema } = await import('../agents/types.js')
 const { writeAgentConfig } = await import('../agents/config-write.js')
@@ -251,6 +251,15 @@ describe('run loop paths', () => {
             stream.turns = [textTurn('Nothing to do.')]
             await run('hello')
             expect(sentTools(stream.calls[0])).toContain('linear_list_issues')
+        })
+
+        it('stores the last answer of a completed multi-step trigger, not its progress messages', async () => {
+            holdBackLinear()
+            stream.turns = searchThenList()
+            const { started, sessionId, outcome } = await run('read the fixture', { trigger: { source: 'trigger', slug: 'fixture', name: 'Fixture' } })
+            expect(outcome.kind).toBe('done')
+            expect(JSON.stringify(await listMessages(id, sessionId))).toContain('Reading the issues.')
+            expect((await getRun(id, started.runId))?.finalOutput).toBe('There are no new issues.')
         })
 
         it('sends the same list of tools on every step, whatever a search finds', async () => {
@@ -540,6 +549,12 @@ describe('run loop paths', () => {
         expect(sent.find(n => n.event === 'agent.notification')?.metadata).toMatchObject({ toolCallId: 'call-1', toolName: 'ask_user', authorId: 'u1' })
     })
 
+    it('does not turn a trigger waiting for an answer into a receipt', async () => {
+        stream.parts = toolTurn('ask_user', { question: 'Which color?' })
+        const { started } = await run('help me', { trigger: { source: 'trigger', slug: 'fixture', name: 'Fixture' } })
+        expect(await getRun(id, started.runId)).toMatchObject({ status: 'done', finalOutput: null })
+    })
+
     it('leaves the author out of a question raised by a scheduled run', async () => {
         stream.parts = toolTurn('ask_user', { question: 'Which color?' })
 
@@ -724,7 +739,7 @@ describe('run loop paths', () => {
     describe('a credential the provider turns away', () => {
         const unauthorized = () => [
             { type: 'stream-start', warnings: [] },
-            { type: 'error', error: new Error('401 Unauthorized: invalid x-api-key') },
+            { type: 'error', error: new APICallError({ message: '401 Unauthorized: invalid x-api-key', url: 'https://provider.test', statusCode: 401, requestBodyValues: {} }) },
         ]
         const anthropicKey = () => createConnection({ name: 'Anthropic', provider: 'anthropic', models: ['claude-sonnet-5'], extraModels: [], keys: { ANTHROPIC_API_KEY: 'sk-ant-api-revoked' } })
 
@@ -748,10 +763,23 @@ describe('run loop paths', () => {
             expect(isCredentialRejected(cnx.id)).toBe(false)
         })
 
+        it('does not make a connection unavailable from unstructured failure text', async () => {
+            const cnx = await anthropicKey()
+            stream.parts = [
+                { type: 'stream-start', warnings: [] },
+                { type: 'error', error: new Error('A tool received 401 Unauthorized from an unrelated service') },
+            ]
+
+            await run('tool failed', { override: { connectionId: cnx.id } })
+
+            expect(isCredentialRejected(cnx.id)).toBe(false)
+            expect(stream.calls).toHaveLength(1)
+        })
+
         describe('on a Claude sign-in', () => {
             const revoked = () => [
                 { type: 'stream-start', warnings: [] },
-                { type: 'error', error: new Error('AI_LoadAPIKeyError: Failed to authenticate. API Error: 401 OAuth access token has been revoked.') },
+                { type: 'error', error: new LoadAPIKeyError({ message: 'Failed to authenticate. API Error: 401 OAuth access token has been revoked.' }) },
             ]
             const claudeSignIn = () =>
                 createConnection({
@@ -775,6 +803,21 @@ describe('run loop paths', () => {
                 expect(outcome.errorCode).toBe('provider_auth_renewed')
                 expect(outcome.error).toContain('interrupted: Claude sign-in renewed during the run')
                 expect(isCredentialRejected(cnx.id)).toBe(false)
+            })
+
+            it('does not clear the rejection of a token renewed in place', async () => {
+                const cnx = await claudeSignIn()
+                stream.parts = textTurn('previous sign-in succeeded')
+                stream.beforeStream = () => {
+                    cnx.env.CLAUDE_CODE_OAUTH_TOKEN = 'renewed-token'
+                    recordCredentialRejected(cnx.id)
+                }
+                try {
+                    expect((await run('late success', { override: { connectionId: cnx.id } })).outcome.kind).toBe('done')
+                    expect(isCredentialRejected(cnx.id)).toBe(true)
+                } finally {
+                    stream.beforeStream = null
+                }
             })
 
             it('still flags the connection when the token it ran on is the current one', async () => {

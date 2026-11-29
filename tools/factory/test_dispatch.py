@@ -71,13 +71,13 @@ class World:
             self.send_args.append(dict(args))
             if "goal" in args and not self.goal_ok(args["goal"]):
                 self.sends.append((args["agentId"], args["message"], args["waitSeconds"]))
-                raise D.Error("account send_message failed: the tool reported an error invalid_goal")
+                raise D.InvalidGoal("account send_message failed: the tool reported an error invalid_goal")
             if getattr(self, "invalid_goal", False) and args.get("goal"):
                 self.sends.append((args["agentId"], args["message"], args["waitSeconds"]))
-                raise D.Error("account send_message failed: error invalid_goal")
+                raise D.InvalidGoal("account send_message failed: error invalid_goal")
             if self.ledger:
                 self.intent_seen.append(self.rows("SELECT status, run_id FROM fires ORDER BY id DESC LIMIT 1"))
-            rid = "run%d" % (len(self.sends) + 1)
+            rid = '%s%d' % (getattr(self, 'run_prefix', 'run'), len(self.sends) + 1)
             self.sends.append((args["agentId"], args["message"], args["waitSeconds"]))
             self.runs[rid] = {"status": "running"}
             self.order.append((rid, args["agentId"]))
@@ -95,9 +95,12 @@ class World:
             return [] if self.hide_runs else [{"runId": r, "status": "running", "startedAt": iso(self.sent_at[r])}
                                               for r, a in reversed(self.order) if a == args["agentId"]]
         if tool == "list_ai_connections":
-            return {"connections": [{"id": "c1", "provider": "claude", "isDefault": True, "connected": True}]}
+            return {"default": {"connectionId": "c1", "model": "claude-default"}, "connections": [
+                {"id": "c1", "provider": "claude", "isDefault": True, "connected": True, "credentialRejected": False,
+                 "models": ["claude-default", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"]}]}
         if tool == "get_agent":
-            return {"id": args["agentId"], "soul": self.souls.get(args["agentId"])}
+            return {"id": args["agentId"], "soul": self.souls.get(args["agentId"]),
+                    "runsOn": {"connectionId": "c1", "model": "claude-default", "followsWorkspaceDefault": True}}
         if tool == "update_agent":
             self.souls[args["agentId"]] = args["soul"]
             self.soul_updates.append((args["agentId"], args["soul"]))
@@ -857,21 +860,17 @@ class Cut(BaseException):
 
 
 class Restart(Base):
-    def test_delegator_stopped_during_a_send_adopts_the_run_after_restart(self):
-        real = self.w.account
-        def cut(tool, args):
-            r = real(tool, args)
-            if tool == "send_message":
-                raise Cut()
-            return r
+    def test_delegator_stopped_after_writing_a_receipt_recovers_it_after_restart(self):
         self.d = self.new()
-        self.d.account = cut
-        with self.assertRaises(Cut), contextlib.redirect_stdout(self.out):
+        with self.assertRaises(Cut), contextlib.redirect_stdout(self.out), unittest.mock.patch.object(self.d, "ack_send", side_effect=Cut):
             self.d.once()
+        self.assertEqual(self.d.store.get_job("5")["sending"], "build")
+        self.assertEqual(self.w.rows("SELECT run_id FROM fires"), [("run1",)])
         self.close()
         self.tick(3, fresh=True)
         self.assertEqual(len(self.w.sends), 1)
         self.assertEqual(self.state(), "building")
+        self.assertEqual(self.d.store.get_job("5")["run"], "run1")
         self.assertEqual(self.w.rows("SELECT run_id FROM fires")[0][0], "run1")
 
     def import_state(self, job):
@@ -886,7 +885,7 @@ class Restart(Base):
         self.assertNotIn("KeyError", self.out.getvalue())
         self.assertEqual(len(self.w.sends), 0)
 
-    def test_imported_run_older_than_ten_minutes_is_not_cancelled_at_the_first_beat(self):
+    def test_imported_run_without_an_owned_fire_remains_held_after_watchdog_limit(self):
         self.import_state({"state": "building", "run": "r-old"})
         self.w.clock = T0
         self.w.runs["r-old"] = run_shape("r-old", 40, T0 - 1200)
@@ -894,7 +893,9 @@ class Restart(Base):
         self.assertEqual(self.w.cancels, [])
         self.w.clock = T0 + 601
         self.tick()
-        self.assertEqual(self.w.cancels, [("b1", "r-old")])
+        self.assertEqual(self.w.cancels, [])
+        self.assertEqual(self.state(), "building")
+        self.assertEqual(self.w.sends, [])
 
     def test_fresh_dispatcher_every_pass_sends_each_step_once(self):
         self.tick(2, fresh=True)
@@ -912,23 +913,25 @@ class Restart(Base):
         self.assertEqual(len(self.w.issue(5)["comments"]), 2)
         self.assertEqual(len(self.w.edits(5)), 1)
 
-    def test_send_cut_off_after_it_went_out_is_found_in_the_run_list_and_never_sent_again(self):
+    def test_send_cut_off_before_a_receipt_is_never_adopted_or_sent_again(self):
         self.w.cut_off_next_send = True
         self.tick()
         self.tick(3, fresh=True)
         self.assertEqual(len(self.w.sends), 1)
         self.assertEqual(self.state(), "building")
-        self.assertEqual(self.w.rows("SELECT run_id, status FROM fires")[0], ("run1", "running"))
+        self.assertEqual(self.w.rows("SELECT run_id, status FROM fires")[0], (None, "intent"))
+        self.assertIn("b1", self.d.unresolved())
 
-    def test_send_never_found_in_three_beats_is_abandoned_and_goes_back_as_transient(self):
+    def test_send_not_found_in_three_beats_stays_reserved_without_retry(self):
         self.w.cut_off_next_send = True
         self.w.hide_runs = True
         self.tick()
         self.tick(2)
         self.assertEqual(self.state(), "building")
         self.tick()
-        self.assertEqual(self.state(), "queued")
-        self.assertEqual(self.w.rows("SELECT status FROM fires")[0][0], "lost")
+        self.assertEqual(self.state(), "building")
+        self.assertEqual(self.w.rows("SELECT status FROM fires")[0][0], "intent")
+        self.assertEqual(self.d.store.get_job("5")["lost_beats"], 3)
         self.assertEqual(len(self.w.sends), 1)
 
 
@@ -988,7 +991,7 @@ class Secrets(Base):
             if send and args.get("agentId") == "b1":
                 raise urllib.error.HTTPError(req.full_url, 500, "echo " + self.KEY, {}, io.BytesIO(self.KEY.encode()))
             fake = self.w.account(json.loads(req.data)["params"]["name"], args)
-            body = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps(fake)}]}}
+            body = {"jsonrpc": "2.0", "id": json.loads(req.data)["id"], "result": {"content": [{"type": "text", "text": json.dumps(fake)}]}}
             return Resp("event: message\ndata: " + json.dumps(body) + "\n\n")
 
         class Proc:
@@ -1008,6 +1011,7 @@ class Secrets(Base):
         self.w.issues.append({"number": 6, "title": "Fix y", "body": ready("SMALL FIX"), "comments": []})
         err = io.StringIO()
         d = D.Dispatcher(self.cfg, D.make_account("https://acct.example/mcp", self.KEY, opener), D.make_gh(self.TOKEN, run))
+        self.addCleanup(d.close)
         with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(err):
             for _ in range(3):
                 d.once()
@@ -1167,7 +1171,8 @@ class Goals(Base):
 
     def test_goal_missing_or_null_goes_on_as_before(self):
         for g in (None, "null"):
-            self.setUp(); self.d = None
+            self.close()
+            self.setUp()
             self.tick()
             self.w.finish("b1", PR_LINE)
             if g == "null":

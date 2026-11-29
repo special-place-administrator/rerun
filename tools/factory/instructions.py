@@ -130,10 +130,6 @@ def digest(text):
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
 
-def count(x):
-    return x if isinstance(x, int) and not isinstance(x, bool) and x >= 0 else 0
-
-
 class Station:
     def __init__(self, cfg, store, account, gh, now, log):
         self.cfg = cfg
@@ -156,7 +152,7 @@ class Station:
         for n, row in self.records().items():
             if row.get("state") not in ("review", "unsent"):
                 continue
-            if row.get("state") == "review" and row.get("run") and not stops.cancel(self.account, self.store, row["agent"], row["run"], log):
+            if row.get("state") == "review" and not stops.cancel(self.account, self.store, "instr:%d" % n, row, log, "instructions", self.cfg):
                 continue
             self.store.set("instr:%d" % n, "state", stops.CANCELLED)
 
@@ -206,41 +202,34 @@ class Station:
             return
         reviewer, copy = got
         name = self.names.get(reviewer, reviewer)
-        fire = self.store.intent(job, "", "instructions", coworker=name)
-        for k, v in (("state", "review"), ("agent", reviewer), ("copy", copy), ("target", target), ("name", name),
-                     ("started", self.now()), ("run", ""), ("fire", fire), ("sha", digest(issue.get("body")))):
-            self.store.set(job, k, v)
+        with self.store._tx():
+            fire = self.store.intent(job, "", "instructions", coworker=name, agent_id=reviewer)
+            for k, v in (("state", "review"), ("agent", reviewer), ("copy", copy), ("target", target), ("name", name),
+                         ("started", self.now()), ("run", ""), ("fire", fire), ("sha", digest(issue.get("body")))):
+                self.store.set(job, k, v)
         args = {"agentId": reviewer, "message": review_brief(self.repo, n, parsed), "waitSeconds": 1,
                 "goal": {"lastLineForms": [dict(f) for f in FORMS], "turnLimit": 3}}
         try:
-            res = self.account("send_message", args) or {}
-        except Exception as e:
-            self.store.abandon(fire, str(e)[:200])
-            return self.unsent(n, "send to %s raised: %s" % (name, str(e)[:200]))
-        rid = res.get("runId")
-        if not rid:
-            self.store.abandon(fire, "no run id after send")
-            return self.unsent(n, "no run id from %s" % name)
-        self.store.fired(fire, rid)
-        self.store.set(job, "run", rid)
+            rid = stops.send(self.account, args)
+        except stops.Refused as e:
+            with self.store._tx():
+                self.store.abandon(fire, str(e)[:200])
+                return self.unsent(n, "send refused before execution")
         busy.append((reviewer, copy))
+        if not rid:
+            return
+        with self.store._tx():
+            self.store.fired(fire, rid)
+            self.store.set(job, 'run', rid)
         self.log(n, "instructions review -> %s (run %s)" % (name, rid))
 
     def poll(self, n, row):
-        agent, run = row["agent"], row["run"]
-        if not run:
-            self.store.abandon(int(row["fire"]), "the send was cut off before a run id was kept")
-            return self.unsent(n, "the send was cut off before a run id was kept")
-        got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
-        status = got.get("status")
-        if status == "running":
-            limit = int((self.cfg.get("clocks") or {}).get("run_limit_s", RUN_LIMIT))
-            if self.now() - float(row["started"]) <= limit:
-                return
-            self.account("cancel_run", {"agentId": agent, "runId": run})
-            status = "cancelled"
-        self.store.close_run(run, status if status in ("done", "cancelled") else "error", tokens_in=count(got.get("inputTokens")),
-                             tokens_out=count(got.get("outputTokens")), cache_read=count(got.get("cachedInputTokens")))
+        limit = int((self.cfg.get('clocks') or {}).get('run_limit_s', RUN_LIMIT))
+        fid, got = stops.terminal(self.account, self.store, "instr:%d" % n, row, "instructions", self.cfg,
+                                  lambda: self.now() - float(row['started']) > limit)
+        if got is None or not self.store.close_fire(fid, row['run'], got['status'], **stops.counts(got)):
+            return
+        status = got['status']
         if status != "done":
             return self.reject(n, row, "the run ended %s" % status)
         kind, line = verdict(got.get("output"))

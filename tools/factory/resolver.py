@@ -88,15 +88,13 @@ class Resolver:
         for key, r in self.records(d).items():
             if r.get("state") not in ("resolving", "resolve_wait"):
                 continue
-            if r.get("state") == "resolving" and r.get("run") and not stops.cancel(d.account, d.store, r["agent"], r["run"], log):
+            if r.get("state") == "resolving" and not stops.cancel(d.account, d.store, str(r["issue"]), r, log, "resolve", d.cfg):
                 continue
             r.update(state=stops.CANCELLED, agent=None, copy=None, run=None)
             self.put(d, key, r)
             self.log(r.get("issue", "-"), "problem %s: cancelled by the owner's hard stop" % key)
 
     def running(self, d):
-        if not self.switches(d)[1]:
-            return []
         return [(r["agent"], r.get("copy")) for r in self.records(d).values() if r["state"] == "resolving" and r.get("agent")]
 
     def waiting(self, d):
@@ -113,6 +111,14 @@ class Resolver:
 
     def beat(self, d, heard, line):
         detect, resolve = self.switches(d)
+        if not resolve:
+            for key, row in self.records(d).items():
+                if row['state'] == 'resolving' and row.get('run'):
+                    fid, result = stops.terminal(d.account, d.store, str(row['issue']), row, 'resolve', d.cfg)
+                    if result:
+                        with d.store._tx():
+                            if d.store.close_fire(fid, row['run'], result['status'], **stops.counts(result)):
+                                self.put(d, key, dict(row, state='verify', agent=None, copy=None, run=None))
         if not detect:
             return
         self.beats += 1
@@ -182,6 +188,8 @@ class Resolver:
         self.capped = text
 
     def ticket(self, d, key, r, found, resolve):
+        if r["state"] == "resolving" and (not resolve or not r.get("run")):
+            return
         if key in found:
             if found[key] != r["evidence"]:
                 d.gh(["issue", "edit", str(r["issue"]), "-R", d.repo, "--body", body(key, found[key])])
@@ -240,8 +248,9 @@ class Resolver:
         args = {"agentId": agent, "message": self.brief(d.repo, key, r), "waitSeconds": 1,
                 "goal": {"lastLineForms": [dict(f) for f in FORMS], "turnLimit": 3}}
         r.update(state="resolving", agent=agent, copy=copy, run=None, sent_at=d.now(), sends=r.get("sends", 0) + 1)
-        r["fire"] = d.store.intent(str(r["issue"]), "", "resolve", coworker=name)
-        self.put(d, key, r)
+        with d.store._tx():
+            r["fire"] = d.store.intent(str(r["issue"]), "", "resolve", coworker=name, agent_id=agent)
+            self.put(d, key, r)
         try:
             try:
                 model = tiers.model_for("resolve", tiers.tier_for("resolve", "medium", d.cfg.get("tiers")), d.cfg.get("tier_models"))
@@ -249,25 +258,20 @@ class Resolver:
                 model = None
             if model:
                 args.update(model)
-            run = d.account("send_message", args)
-        except Exception as e:
-            d.store.abandon(r["fire"], str(e)[:200])
-            r["fire"] = None
-            self.put(d, key, r)
-            self.log(r["issue"], "problem %s: send to %s raised, its copy stays taken until the run limit: %s" % (key, name, e))
+            run = stops.send(d.account, args)
+        except stops.Refused as e:
+            with d.store._tx():
+                d.store.abandon(r['fire'], str(e)[:200])
+                self.back(d, key, r, 'send refused before execution')
             return
-        r["run"] = (run or {}).get("runId")
-        d.store.fired(r["fire"], r["run"])
-        self.put(d, key, r)
+        if not run:
+            self.log(r['issue'], 'resolver send outcome unknown; original copy reserved')
+            return
+        with d.store._tx():
+            r['run'] = run
+            d.store.fired(r['fire'], run)
+            self.put(d, key, r)
         self.log(r["issue"], "problem %s -> %s (run %s)" % (key, name, r["run"]))
-
-    def close_fire(self, d, r, run):
-        counts = [run.get(k) for k in ("inputTokens", "outputTokens", "cachedInputTokens")]
-        good = lambda x: isinstance(x, int) and not isinstance(x, bool) and x >= 0
-        ti, to, cr = counts[0] if good(counts[0]) else 0, counts[1] if good(counts[1]) else 0, counts[2] if good(counts[2]) else None
-        status = run.get("status") if run.get("status") in ("done", "cancelled", "lost") else "error"
-        error = {"cancelled": "past the run limit, cancelled", "lost": "get_run failed past the run limit"}.get(status)
-        d.store.close_run(r["run"], status, tokens_in=ti, tokens_out=to, cache_read=cr, error=error)
 
     def back(self, d, key, r, why):
         r.update(state="resolve_wait", agent=None, copy=None, run=None)
@@ -277,29 +281,23 @@ class Resolver:
     def finished(self, d, key, r):
         limit = int((d.cfg.get("clocks") or {}).get("run_limit_s", 2700))
         late = d.now() - r["sent_at"] > limit
-        if r["run"] is None:
-            if not late:
+        if not r.get("run"):
+            return
+        fid, run = stops.terminal(d.account, d.store, str(r['issue']), r, 'resolve', d.cfg, lambda: late)
+        if run is None:
+            return
+        with d.store._tx():
+            if not d.store.close_fire(fid, r['run'], run['status'], **stops.counts(run)):
                 return
-            if r.get("fire"):
-                d.store.abandon(r["fire"], "no run id after the run limit")
-            return self.back(d, key, r, "no run id after the run limit, sent again")
-        try:
-            run = d.account("get_run", {"agentId": r["agent"], "runId": r["run"]})
-        except Exception:
-            if not late:
-                raise
-            run = {"status": "lost"}
-        if run.get("status") == "running":
-            if not late:
-                return
-            d.account("cancel_run", {"agentId": r["agent"], "runId": r["run"]})
-            self.log(r["issue"], "problem %s: run %s past %d s, cancelled" % (key, r["run"], limit))
+            actions = self.consume(d, key, r, run)
+        if actions:
+            rid, out = actions
             try:
-                after = d.account("get_run", {"agentId": r["agent"], "runId": r["run"]})
-            except Exception:
-                after = None
-            run = dict(after or run, status="cancelled")
-        self.close_fire(d, r, run)
+                self.do_lines(d, r, rid, out)
+            except Exception as e:
+                self.log(r["issue"], "problem %s: DO lines of run %s: %s" % (key, rid, e))
+
+    def consume(self, d, key, r, run):
         if run.get("status") == "error":
             k = clocks.klass("ERROR", run)
             if k == "plan_limit":
@@ -324,10 +322,7 @@ class Resolver:
             r["asked"] = 1
         self.put(d, key, r)
         self.log(r["issue"], "problem %s: run %s ended %s: %s" % (key, rid, run.get("status"), last or "no final line"))
-        try:
-            self.do_lines(d, r, rid, out)
-        except Exception as e:
-            self.log(r["issue"], "problem %s: DO lines of run %s: %s" % (key, rid, e))
+        return rid, out
 
     def handled(self, d, key):
         m = re.fullmatch(r"checkout failed #(\d+)", key)

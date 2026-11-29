@@ -25,7 +25,11 @@ class Publish(unittest.TestCase):
         with open(os.path.join(wt, "a.txt"), "w") as f:
             f.write("2")
         calls = []
-        sha = publish.publish(wt, 71, "C6e: x", "dev", lambda *a: calls.append(a) or "url", ["a.txt"])
+        from unittest.mock import patch
+        with patch.object(publish, '_git', wraps=publish._git) as invoked:
+            sha = publish.publish(wt, 71, "C6e: x", "dev", lambda *a: calls.append(a) or "url", ["a.txt"])
+        push, = [c.args for c in invoked.call_args_list if 'push' in c.args]
+        self.assertIn('http.followRedirects=false', push)
         self.assertEqual(git(bare, "rev-parse", "factory/job-71"), sha)
         self.assertEqual(calls, [("C6e: x", "factory/job-71", "dev", "")])
 

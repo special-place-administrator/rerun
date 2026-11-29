@@ -6,14 +6,17 @@ import { Dialog, DialogDescription, DialogHeader, DialogTitle } from '@/componen
 import { useWorkspaceSettingsStore } from '@/stores/workspace-settings.store'
 import type { Provider } from '@moldwright/contracts'
 import { useTranslations } from 'next-intl'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
-export function AiProvidersDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+export function AiProvidersDialog() {
     const t = useTranslations('dialogs.aiProviders')
+    const open = useWorkspaceSettingsStore(s => s.panel === 'ai_providers')
+    const setPanel = useWorkspaceSettingsStore(s => s.setPanel)
     const focus = useWorkspaceSettingsStore(s => s.focus)
     const clearFocus = useWorkspaceSettingsStore(s => s.clearFocus)
     const [initialConnection, setInitialConnection] = useState<InitialConnection | null>(null)
     const [initialAddProvider, setInitialAddProvider] = useState<Exclude<Provider, 'rerun'> | null>(null)
+    const heading = useRef<HTMLHeadingElement>(null)
 
     useEffect(() => {
         if (!focus?.connectionId && !focus?.addProvider) return
@@ -25,10 +28,13 @@ export function AiProvidersDialog({ open, onOpenChange }: { open: boolean; onOpe
     }, [focus, clearFocus])
 
     return (
-        <Dialog open={open} onOpenChange={onOpenChange}>
-            <PanelDialogContent className="sm:h-[min(48rem,90dvh)] sm:max-w-2xl">
+        <Dialog open={open} onOpenChange={next => setPanel(next ? 'ai_providers' : null)}>
+            <PanelDialogContent className="sm:h-[min(48rem,90dvh)] sm:max-w-2xl" onOpenAutoFocus={event => {
+                event.preventDefault()
+                heading.current?.focus()
+            }}>
                 <DialogHeader className="border-b px-4 py-4">
-                    <DialogTitle>{t('title')}</DialogTitle>
+                    <DialogTitle ref={heading} tabIndex={-1}>{t('title')}</DialogTitle>
                     <DialogDescription>{t('description')}</DialogDescription>
                 </DialogHeader>
 

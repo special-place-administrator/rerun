@@ -11,9 +11,11 @@ services:
       RERUN_DEV_ENGINE_KEY: ${RERUN_DEV_ENGINE_KEY:?set RERUN_DEV_ENGINE_KEY in deploy/vps/.env}
       RERUN_DEV_ENGINE_URL: http://engine-dev:3000
       FACTORY_DATA_DIR: /state
+      FACTORY_REVIEWER_IDS:
     volumes:
       - ../../tools/factory:/app:ro
       - factory-runner-data:/state
+      - factory-runner-ledger:/state/ledger
     read_only: true
     tmpfs:
       - /tmp
@@ -32,9 +34,32 @@ services:
     secrets:
       - gh_token
 
+  factory-gate:
+    profiles: [gate]
+    build:
+      context: .
+      dockerfile: factory-runner.Dockerfile
+    user: "10001:10001"
+    entrypoint: ["python3", "-I", "/app/gate.py"]
+    command: []
+    environment:
+      FACTORY_GH: /usr/bin/gh
+      FACTORY_WORK: /tmp/gate-work
+      FACTORY_REVIEWER_IDS:
+      GH_TOKEN: ${FACTORY_GATE_READ_TOKEN:-}
+      HOME: /tmp
+    volumes:
+      - ../../tools/factory:/app:ro
+      - factory-runner-ledger:/state/ledger:ro
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
 secrets:
   gh_token:
     file: ${FACTORY_GH_TOKEN_FILE:?set FACTORY_GH_TOKEN_FILE in deploy/vps/.env}
 
 volumes:
   factory-runner-data:
+  factory-runner-ledger:

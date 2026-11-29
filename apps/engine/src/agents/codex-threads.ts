@@ -1,12 +1,12 @@
-type CodexThread = { threadId: string; connectionId: string; throughMessageId: string }
+type CodexThread = { threadId: string; connectionId: string; generation?: string; throughMessageId: string }
 
 const threads = new Map<string, CodexThread>()
 
 const keyOf = (agentId: string, sessionId: string) => `${agentId}:${sessionId}`
 
-export function codexThreadToResume(agentId: string, sessionId: string, connectionId: string, lastMessageId: string | undefined): string | undefined {
+export function codexThreadToResume(agentId: string, sessionId: string, connectionId: string, lastMessageId: string | undefined, generation?: string): string | undefined {
     const thread = threads.get(keyOf(agentId, sessionId))
-    if (!thread || thread.connectionId !== connectionId || thread.throughMessageId !== lastMessageId) return undefined
+    if (!thread || thread.connectionId !== connectionId || thread.generation !== generation || thread.throughMessageId !== lastMessageId) return undefined
     return thread.threadId
 }
 

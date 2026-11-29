@@ -15,7 +15,7 @@ class Causes(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def job(self, n, at):
         self.st.put_job(str(n), "merged", {"issue": n, "title": "T", "body": BODY}, "r", at=at)

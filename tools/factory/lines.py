@@ -1,6 +1,9 @@
 import json
 import os
 import re
+import sqlite3
+from pathlib import Path
+from contextlib import closing
 import shutil
 import stat
 import threading
@@ -10,10 +13,13 @@ import urllib.parse
 import authors
 import cutshape
 import factory
+import intent_drain
+import store as ledger_store
 import limits
 import mirror
 import pools
 import projects
+import refresh
 import states
 import upload
 
@@ -113,15 +119,29 @@ class Lines:
         self.checks_run, self.future_asks = [], {}
         self.managed, self.cloning, self.unpacking = {}, None, None
         self.leftovers_checked = False
+        self.missing, self.archives = set(), {}
         self.kv = self.open(self.home).store
         self.active = self.home
         saved = self.read("project", {})
-        for repo in [saved.get("repo")] + list(self.read("finishing", [])):
+        finishing = self.read('finishing', [])
+        try:
+            known = self.ledger_inventory()
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+            self.missing.add('project inventory')
+            known, saved, finishing = set(), {}, []
+        self.missing.update(known - {self.home})
+        for repo in [saved.get('repo')] + list(finishing):
             if isinstance(repo, str) and REPO.match(repo) and repo not in self.lines:
+                self.missing.add(repo)
                 try:
                     self.open(repo)
                 except Exception as e:
                     self.problem("project %s not opened: %s" % (repo, e if isinstance(e, RuntimeError) else type(e).__name__))
+        for repo in known - set(self.lines) - set(finishing) - {saved.get('repo')}:
+            try:
+                self.archive(repo)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                self.problem('historical ledger unavailable: %s' % repo)
         if saved.get("repo") in self.lines:
             self.active, self.last = saved["repo"], saved
             self.mend()
@@ -134,6 +154,61 @@ class Lines:
             return default
         return got if isinstance(got, type(default)) else default
 
+    def ledger_inventory(self):
+        kv = self.kv.get_all('-')
+        known = {self.home}
+        def include(repo):
+            if not isinstance(repo, str) or not REPO.fullmatch(repo):
+                raise ValueError('invalid project name')
+            known.add(repo)
+        past = self.kv.db.execute("SELECT new FROM events WHERE key='project'").fetchall()
+        for raw, in past:
+            project = json.loads(json.loads(raw))
+            include(project['repo'])
+            if project.get('from') is not None:
+                include(project['from'])
+        if 'project' in kv:
+            include(json.loads(kv['project'])['repo'])
+        for k in kv:
+            if k.startswith('ledger:'):
+                include(k[7:])
+        directory = Path(self.cfg['ledger_file']).parent
+        for path in directory.iterdir():
+            if path.name.startswith('ledger-') and path.suffix == '.db' and path != Path(self.cfg['ledger_file']):
+                with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+                    row = db.execute("SELECT v FROM kv WHERE job='-' AND k='project_of'").fetchone()
+                    if not row and any(db.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
+                                       for table in ('jobs', 'fires', 'transitions')):
+                        self.problem('the ledger %s holds rows and names no project' % path.name)
+                if not row or path != Path(ledger_path(self.cfg, row[0])):
+                    raise ValueError('unidentified ledger')
+                include(row[0])
+        if 'finishing' in kv or len(known) > 1:
+            finishing = json.loads(kv['finishing'])
+            if not isinstance(finishing, list):
+                raise ValueError('invalid finishing list')
+            for repo in finishing:
+                include(repo)
+        if 'project' not in kv and (past or len(known) > 1):
+            raise ValueError('missing active project')
+        return known
+
+    def archive(self, repo):
+        path = ledger_path(self.cfg, repo)
+        if not os.path.isfile(path):
+            raise ValueError('missing ledger')
+        st = ledger_store.Store(path)
+        if st.get_all('-').get('project_of') != repo:
+            st.close()
+            raise ValueError('unverified historical ledger')
+        self.archives[repo] = st
+        self.missing.discard(repo)
+
+    def account_ledgers(self):
+        if self.missing:
+            return None
+        return tuple(d.store for d in self.lines.values()) + tuple(self.archives.values())
+
     def mend(self):
         raw = self.kv.get_all("-").get("project")
         if not any(e["key"] == "project" and e["to"] == raw for e in self.kv.events()):
@@ -141,7 +216,17 @@ class Lines:
             self.problem("project: the switch to %s had no events row; it is written now" % self.active)
 
     def open(self, repo):
+        if repo in self.missing and not os.path.isfile(ledger_path(self.cfg, repo)):
+            raise RuntimeError("saved ledger is unavailable")
+        if repo in self.archives:
+            self.archives.pop(repo).close()
+            self.missing.add(repo)
         self.lines[repo] = self.make(line_cfg(self.cfg, repo))
+        self.lines[repo].aggregated_drain = True
+        self.lines[repo].store.account_ledgers = self.account_ledgers
+        if repo != self.home:
+            self.kv.set('-', 'ledger:' + repo, repo)
+        self.missing.discard(repo)
         return self.lines[repo]
 
     def roles(self):
@@ -149,9 +234,20 @@ class Lines:
             d.taking = d.reporting = repo == self.active
             d.others = (lambda me: lambda: [p for r, x in self.lines.items() if r != me for p in x.own()])(repo)
             d.extra = self.extra if repo == self.active else dict
+            d.drain_report = self.drain_status
 
     def finishing(self):
-        return [(r, len(live(d))) for r, d in self.lines.items() if r != self.active and live(d)]
+        return [(r, n) for r, d in self.lines.items() if r != self.active
+                and (n := max(len(live(d)), d.drain_left()))]
+
+    def drain_status(self):
+        return intent_drain.status({r: d.store for r, d in self.lines.items()}, self.missing)
+
+    def update_drain_left(self):
+        d = self.lines[self.active]
+        if d.draining is True:
+            base = os.environ.get("FACTORY_DATA_DIR", "/state")
+            d.publish_drain_left(base, lambda: None if self.missing else sum(line.drain_left() for line in self.lines.values()))
 
     def control(self):
         saved = self.read("control", {})
@@ -426,7 +522,7 @@ class Lines:
         self.change("control", {"state": state, "by": printable(ask.get("by")), "at": self.mod.iso(self.now()), "asked_at": asked["at"]}, "%s -> %s" % (old, state))
 
     def drained(self):
-        if self.control() != "DRAINING" or any(d.store.running() or d.store.pending() for d in self.lines.values()):
+        if self.control() != "DRAINING" or self.drain_status() or any(d.store.running() for d in self.lines.values()):
             return
         self.change("control", dict(self.read("control", {}), state="STOPPED", by="factory", at=self.mod.iso(self.now())), "DRAINING -> STOPPED")
 
@@ -794,16 +890,26 @@ class Lines:
         self.draining = waiting
 
     def once(self):
+        base = os.environ.get("FACTORY_DATA_DIR", "/state")
+        try:
+            mark = os.path.getmtime(os.path.join(base, "drain"))
+        except FileNotFoundError:
+            mark = None
+        if mark is not None and self.now() - mark <= self.mod.DRAIN_MAX_S:
+            refresh.write(os.path.join(base, "drain-left"), "?")
+        if 'project inventory' in self.missing:
+            self.problem('cannot reconcile project ledger inventory')
+            return
         self.file_order()
         self.apply_controls()
         self.drain()
         self.lines[self.active].once()
         for repo in [r for r in self.lines if r != self.active]:
-            if live(self.lines[repo]):
+            if live(self.lines[repo]) or self.lines[repo].drain_left():
                 self.lines[repo].once()
             elif repo != self.home:
-                self.lines.pop(repo).close()
-        self.kv.set("-", "finishing", json.dumps([r for r, _ in self.finishing()]))
+                self.archives[repo] = self.lines.pop(repo).store
+        self.kv.set("-", "finishing", json.dumps(sorted(self.missing | {r for r, _ in self.finishing()})))
         before = self.control()
         self.learn(self.lines[self.active].answer)
         self.apply_controls()
@@ -818,6 +924,7 @@ class Lines:
         if self.control() != before and self.lines[self.active].reporting:
             self.lines[self.active].report_line()
             self.learn(self.lines[self.active].answer)
+        self.update_drain_left()
 
     def learn(self, answer):
         if isinstance(answer, dict):
@@ -865,5 +972,7 @@ class Lines:
         return self.lines[self.active].refresh_to
 
     def close(self):
+        for st in self.archives.values():
+            st.close()
         for d in self.lines.values():
             d.close()

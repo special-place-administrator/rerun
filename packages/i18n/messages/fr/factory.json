@@ -44,6 +44,14 @@
         "confirmRemoveBody": "Seule l'entrée disparaît : le dépôt et l'historique des tâches de la factory restent.",
         "confirmRemove": "Retirer"
     },
+    "providerRecovery": {
+        "enabledTitle": "Aucun fournisseur d’IA n’est activé pour Factory",
+        "enabledDescription": "Des tâches Factory sont en attente. Activez un fournisseur pour Factory dans les paramètres des fournisseurs d’IA.",
+        "workingTitle": "Aucun fournisseur d’IA ne fonctionne pour Factory",
+        "workingDescription": "Des tâches Factory sont en attente. Vérifiez les fournisseurs activés ou activez-en un autre dans les paramètres des fournisseurs d’IA.",
+        "dismiss": "Ignorer",
+        "openProviders": "Ouvrir les fournisseurs d’IA"
+    },
     "controls": {
         "groupLabel": "Démarrer et arrêter l'usine",
         "start": "Démarrer",

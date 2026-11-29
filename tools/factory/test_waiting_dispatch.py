@@ -75,6 +75,21 @@ class Waiters(Base):
 
     def test_a_building_row_closed_by_a_merged_pull_request_ends_merged(self):
         self.w.issues = [issue(5)]
+        self.tick()
+        self.assertEqual(self.state(), 'building')
+        self.w.unlabelled.add(5)
+        self.w.closers[5] = [11]
+        self.w.pr_state = 'MERGED'
+        self.d.store.set('5', 'order_consent', '1')
+        self.d.beats = 9
+        self.tick()
+        j = self.job(5)
+        assert j is not None
+        self.assertEqual((self.state(), j.get('pr')), ('merged', 11))
+        self.assertEqual(self.w.cancels, [('b1', 'run1')])
+
+    def test_merged_closer_does_not_settle_a_build_with_no_receipt(self):
+        self.w.issues = [issue(5)]
         self.w.unlabelled.add(5)
         self.w.closers[5] = [11]
         self.w.pr_state = "MERGED"
@@ -85,7 +100,9 @@ class Waiters(Base):
         self.d.beats = 9
         self.tick()
         j = self.job(5)
-        self.assertEqual((j["state"], j.get("pr")), ("merged", 11))
+        assert j is not None
+        self.assertEqual((j["state"], j.get("pr")), ("building", None))
+        self.assertEqual(self.w.cancels, [])
 
 
 class Window(Pair):

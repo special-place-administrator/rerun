@@ -50,17 +50,28 @@ vi.mock('@/components/factory/FactoryWorld', () => ({
     },
 }))
 vi.mock('@/components/agent/AgentPanel', () => ({ AgentPanel: () => createElement('div', { 'data-agent-panel': '' }) }))
-vi.mock('@/components/layout/WorkspaceSwitcher', () => ({ WorkspaceSwitcher: () => createElement('div', { 'data-workspace-switcher': '' }) }))
+vi.mock('@/components/layout/WorkspaceSwitcher', async () => {
+    const { AiProvidersDialog } = await import('@/components/dialogs/AiProvidersDialog')
+    return { WorkspaceSwitcher: () => createElement('div', { 'data-workspace-switcher': '' }, createElement(AiProvidersDialog)) }
+})
+vi.mock('@/hooks/useWorkspaceConnections', () => ({
+    useWorkspaceConnections: () => ({ connections: [], boxDefault: null, loading: false }),
+}))
+vi.mock('@/hooks/useMoldwrightCredit', () => ({ useMoldwrightCredit: () => ({}) }))
 vi.mock('@/components/control-center/ControlCenter', () => ({ ControlCenter: () => createElement('div', { 'data-control-center': '' }) }))
 vi.mock('next-themes', () => ({ useTheme: () => ({ resolvedTheme: mocks.theme }) }))
 vi.mock('@/stores/board.store', () => ({
     useBoardStore: Object.assign((select: (s: typeof mocks.board) => unknown) => select(mocks.board), { getState: () => mocks.board }),
 }))
-vi.mock('@/supabase/session/SessionProvider', () => ({ useSession: () => ({ workspace: mocks.workspace, user: mocks.user, role: mocks.role }) }))
+vi.mock('@/supabase/session/SessionProvider', () => ({
+    useSession: () => ({ workspace: mocks.workspace, user: mocks.user, role: mocks.role }),
+    useIsWorkspaceAdmin: () => mocks.role === 'admin',
+}))
 
 import { toast } from 'sonner'
 import { readFactoryControlsAction, readFactorySnapshotAction } from '@/app/api/_actions/factory.actions'
 import { FACTORY_OVERLAY_BELOW, SIDE_PANEL_GAP, loadSidePanelWidth } from '@/lib/side-panel-width'
+import { useWorkspaceSettingsStore } from '@/stores/workspace-settings.store'
 import { FactoryPage } from './FactoryPage'
 
 const NOW = Date.parse('2026-11-14T12:00:00Z')
@@ -95,6 +106,7 @@ const byText = (sel: string, text: string) => Array.from(host.querySelectorAll<H
 const click = (el: Element | undefined) => act(() => { el!.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
 
 beforeEach(() => {
+    useWorkspaceSettingsStore.getState().setPanel(null)
     host = document.createElement('div')
     document.body.appendChild(host)
     root = createRoot(host)
@@ -120,6 +132,92 @@ afterEach(() => {
 })
 
 describe('factory page', () => {
+    it('offers provider recovery once until a new snapshot shows the wait has cleared', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval'] })
+        const dialog = () => Array.from(document.querySelectorAll('[role="dialog"]')).find(el => el.textContent?.includes('No AI provider'))
+        const refresh = async (jobs: unknown[]) => {
+            mocks.answer = snapshotWith(jobs)
+            await act(async () => { vi.advanceTimersByTime(30_000) })
+        }
+        const disabled = job(1, { state: 'queued', reason: 'no enabled provider' })
+        const unavailable = job(1, { state: 'review_wait', reason: 'no working provider' })
+        const unknown = job(1, { state: 'queued', reason: 'connection list unreadable: re-checks next tick' })
+        try {
+            mocks.answer = snapshotWith([unknown, job(2, { state: 'failed', reason: 'no enabled provider' })])
+            await mount()
+            expect(dialog()).toBeUndefined()
+
+            const previous = host
+            previous.tabIndex = -1
+            act(() => previous.focus())
+            await refresh([disabled, { ...disabled, issue: 2 }])
+            expect(dialog()).toBeDefined()
+            expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1)
+            expect(dialog()?.textContent).toContain('No AI provider is enabled for Factory')
+            expect(dialog()?.getAttribute('aria-labelledby')).toBeTruthy()
+            expect(dialog()?.getAttribute('aria-describedby')).toBeTruthy()
+            expect(dialog()?.contains(document.activeElement)).toBe(true)
+
+            act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+            expect(dialog()).toBeUndefined()
+            await act(async () => { await vi.waitFor(() => expect(document.activeElement).toBe(previous)) })
+            await refresh([unknown])
+            await refresh([disabled])
+            expect(dialog()).toBeUndefined()
+
+            await refresh([job(1)])
+            await refresh([unavailable])
+            expect(dialog()?.textContent).toContain('No AI provider is working for Factory')
+            expect(dialog()?.textContent).not.toContain('no working provider')
+            await refresh([job(1)])
+            expect(dialog()).toBeUndefined()
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('opens AI providers settings and never stacks recovery over the settings dialog', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval'] })
+        const titles = () => Array.from(document.querySelectorAll('[role="dialog"] [data-slot="dialog-title"]'), el => el.textContent)
+        const outage = job(1, { state: 'queued', reason: 'no working provider' })
+        const refresh = async (jobs: unknown[]) => {
+            mocks.answer = snapshotWith(jobs)
+            await act(async () => { vi.advanceTimersByTime(30_000) })
+        }
+        try {
+            mocks.answer = snapshotWith([outage])
+            await mount()
+            const open = Array.from(document.querySelectorAll('button')).find(button => button.textContent === 'Open AI providers')
+            expect(open).toBeDefined()
+            click(open)
+            await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+            expect(titles()).toEqual(['AI providers'])
+            const settings = document.querySelector('[role="dialog"]')
+            expect(settings?.textContent).toContain('The plans and API keys your coworkers run on.')
+            expect(settings?.textContent).toContain('Default model')
+            expect(settings?.contains(document.activeElement)).toBe(true)
+            await refresh([outage])
+            expect(titles()).toEqual(['AI providers'])
+
+            act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+            expect(titles()).toEqual([])
+            await refresh([outage])
+            expect(titles()).toEqual([])
+
+            act(() => useWorkspaceSettingsStore.getState().openWorkspacePanel('ai_providers'))
+            await refresh([job(1)])
+            await refresh([outage])
+            expect(titles()).toEqual(['AI providers'])
+            act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+            expect(titles()).toEqual(['No AI provider is working for Factory'])
+            click(Array.from(document.querySelectorAll('[role="dialog"] button')).find(button => button.textContent === 'Dismiss'))
+            await refresh([outage])
+            expect(titles()).toEqual([])
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
     it('shows issue intake, the Start request and dispatcher hold after a reload', async () => {
         let reportAt = Date.now() - 2000
         const appliedAt = iso(reportAt - 1000)

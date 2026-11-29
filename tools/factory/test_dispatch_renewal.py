@@ -18,8 +18,9 @@ class Account(World):
         if tool == "list_ai_connections":
             if self.broken:
                 raise KeyError("list_ai_connections")
-            return {"connections": [{"id": "c1", "provider": "claude", "isDefault": True,
-                                 "signIn": self.sign_in}]}
+            reply = super().account(tool, args)
+            reply["connections"][0]["signIn"] = self.sign_in
+            return reply
         return super().account(tool, args)
 
 
@@ -233,8 +234,10 @@ class UsedConnections(unittest.TestCase):
         def account(tool, args, timeout=30):
             if tool == "list_ai_connections":
                 return {"connections": [
-                    {"id": "open", "provider": "custom", "isDefault": True, "signIn": None, "planLimits": None},
-                    {"id": "sub", "provider": "claude", "isDefault": False, "signIn": {"minutesLeft": 50, "renewalDue": True},
+                    {"id": "open", "provider": "custom", "isDefault": True, "connected": True, "credentialRejected": False, "models": ["custom-test"],
+                     "signIn": None, "planLimits": None},
+                    {"id": "sub", "provider": "claude", "isDefault": False, "connected": True, "credentialRejected": False, "models": ["claude-default"],
+                     "signIn": {"minutesLeft": 50, "renewalDue": True},
                      "planLimits": {"windows": [{"kind": "weekly", "usedPercent": 97, "resetsAt": "2099-01-01T00:00:00.000Z"}]}}]}
             if tool == "get_agent":
                 return dict(inner(tool, args), runsOn={"connectionId": "sub"})

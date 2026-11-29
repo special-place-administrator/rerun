@@ -86,9 +86,15 @@ export const triggersDir = (id: string) => resolve(agentDir(id), 'triggers')
 
 export const triggerFile = (id: string, slug: string) => resolve(triggersDir(id), `${pathSegment(slug, 'trigger slug')}.md`)
 
-export const codexHomeDir = (connectionId: string) => resolve(connectionDir(connectionId), '.codex')
+export const codexGenerationsDir = (id: string) => resolve(connectionDir(id), '.codex-homes')
 
-export const codexAuthPath = (connectionId: string) => resolve(codexHomeDir(connectionId), 'auth.json')
+export const codexHomeDir = (id: string, generation?: string) => {
+    if (generation === undefined) return resolve(connectionDir(id), '.codex')
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(generation)) throw badRequest('Invalid Codex credential generation')
+    return resolve(codexGenerationsDir(id), generation)
+}
+
+export const codexAuthPath = (id: string, generation?: string) => resolve(codexHomeDir(id, generation), 'auth.json')
 
 export const mcpDir = (id: string) => resolve(agentDir(id), 'mcp')
 

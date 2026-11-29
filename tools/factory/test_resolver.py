@@ -374,7 +374,7 @@ class Station(Resolving):
         self.w.account = lambda tool, args: (orig(tool, args) and {"status": "running"}) if tool == "send_message" and args["agentId"] == "h1" else orig(tool, args)
         self.tick()
         self.assertNotIn("problems: KeyError", self.out.getvalue())
-        self.assertIn("(run None)", self.out.getvalue())
+        self.assertIn("original copy reserved", self.out.getvalue())
 
     def test_the_brief_keeps_house_off_the_labels_the_dispatcher_reads(self):
         self.tick()
@@ -446,15 +446,17 @@ class Station(Resolving):
         self.assertEqual(p["comments"], ["```\nESCALATE: Rob decides\n```"])
         self.assertEqual(len(self.house()), 1)
 
-    def test_a_send_that_raised_keeps_the_copy_until_the_run_limit_then_sends_again(self):
+    def test_a_send_that_raised_stays_reserved_after_reopen_and_expiry(self):
         self.cfg["clocks"] = {"run_limit_s": 100}
         self.w.cut_off_next_send = True
         self.tick(3)
         self.assertEqual(len(self.house()), 1)
         self.assertEqual((self.rec()["state"], self.rec()["run"]), ("resolving", None))
         self.w.clock += 101
-        self.tick()
-        self.assertEqual(len(self.house()), 2)
+        self.tick(fresh=True)
+        self.assertEqual(len(self.house()), 1)
+        self.assertEqual(len(self.d.store.pending()), 1)
+        self.assertEqual(self.d.resolver.running(self.d), [("h1", self.rec()["copy"])])
 
     def test_a_waiting_problem_whose_key_is_gone_is_not_sent(self):
         self.d = self.new()
@@ -480,7 +482,7 @@ class Station(Resolving):
         self.assertEqual(len(self.house()), 2)
         self.assertNotIn("ended without a final line", self.house()[1])
 
-    def test_a_get_run_that_keeps_failing_is_given_up_after_the_run_limit(self):
+    def test_an_acknowledged_run_is_not_replayed_after_a_failed_read(self):
         self.cfg["clocks"] = {"run_limit_s": 100}
         orig = self.w.account
 
@@ -493,13 +495,15 @@ class Station(Resolving):
         self.assertEqual(len(self.house()), 1)
         self.w.clock += 101
         self.tick()
-        self.assertEqual(len(self.house()), 2)
+        self.assertEqual(len(self.house()), 1)
+        self.assertEqual(self.rec()["state"], "resolving")
 
-    def test_switching_resolve_off_frees_house_and_lets_a_resolving_problem_close(self):
+    def test_switching_resolve_off_releases_house_only_after_original_terminal(self):
         self.tick()
         self.assertEqual(self.d.running(), [("h1", 1)])
         self.cfg["resolver"]["resolve"] = False
-        self.assertEqual(self.d.running(), [])
+        self.assertEqual(self.d.running(), [("h1", 1)])
+        self.w.finish("h1", "RESOLVED: verified")
         self.w.issue(6)["body"] = ready()
         self.tick(3)
         self.assertEqual(self.w.problems[0]["state"], "CLOSED")

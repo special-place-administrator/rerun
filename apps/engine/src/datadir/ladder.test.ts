@@ -9,7 +9,7 @@ const { beforeEach, describe, expect, it } = await import('vitest')
 const { chmod, mkdir, readFile, rm, stat, symlink, writeFile } = await import('node:fs/promises')
 const { existsSync, readFileSync, readdirSync } = await import('node:fs')
 const { RERUN_CONNECTION_ID } = await import('@moldwright/contracts')
-const { agentEnvPath, agentDir, agentsDir, boxPlanPath, codexAuthPath, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, connectionsDir, connectionsMigratedPath, dataVersionPath, mcpDir, mcpPackagesDir, mcpPendingPath, mcpTokenPath } = await import('../config/paths.js')
+const { agentEnvPath, agentDir, agentsDir, boxPlanPath, codexAuthPath, codexGenerationsDir, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, connectionsDir, connectionsMigratedPath, dataVersionPath, mcpDir, mcpPackagesDir, mcpPendingPath, mcpTokenPath } = await import('../config/paths.js')
 const { writeEnvFile, readEnvFile } = await import('../lib/env-file.js')
 const { raw } = await import('../db/client.js')
 const { buildCommit } = await import('../runtime/build-info.js')
@@ -290,6 +290,17 @@ describe('v5 to v6: everos-direct', () => {
     })
 })
 
+it('upgrades a v8 Codex home without moving the installed CLI credentials', async () => {
+    await mkdir(codexHomeDir('fixture'), { recursive: true })
+    await writeFile(codexAuthPath('fixture'), 'fixture')
+    await writeDataVersion(8)
+    await migrateDataDir()
+    await DATA_DIR_MIGRATIONS.find(s => s.id === 'codex-credential-homes')!.up()
+    expect(readDataVersion()).toBe(DATA_DIR_VERSION)
+    expect((await stat(codexGenerationsDir('fixture'))).mode & 0o777).toBe(0o700)
+    expect(await readFile(codexAuthPath('fixture'), 'utf8')).toBe('fixture')
+})
+
 describe('v6 to v7: everos-shared-allowlist', () => {
     it('creates the allowlist table with no rows', async () => {
         await writeDataVersion(6)
@@ -355,6 +366,10 @@ describe('data-dir ladder', () => {
             [
               8,
               "bus-tables",
+            ],
+            [
+              9,
+              "codex-credential-homes",
             ],
           ]
         `)

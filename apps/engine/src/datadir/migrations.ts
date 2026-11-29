@@ -7,7 +7,7 @@ import { latestVersion } from '../db/ladder.js'
 import { foldAgentKeysIntoConnections } from '../connections/migrate.js'
 import { EVEROS_ALLOWLIST_DDL } from '../agents/everos-allowlist.js'
 import { ensureBusTables } from '../bus/ddl.js'
-import { agentsDir, boxPlanPath, codexAuthPath, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, connectionsDir, isPathSegment, mcpDir, mcpPackagesDir } from '../config/paths.js'
+import { agentsDir, boxPlanPath, codexAuthPath, codexGenerationsDir, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, connectionsDir, isPathSegment, mcpDir, mcpPackagesDir } from '../config/paths.js'
 import { raw } from '../db/client.js'
 import { logger } from '../lib/logger.js'
 import { EVEROS_MCP_SERVER, EVEROS_WRAPPER_COMMAND } from '../tools/mcp-everos.js'
@@ -208,6 +208,15 @@ export const DATA_DIR_MIGRATIONS: DataDirMigration[] = [
         version: 8,
         id: 'bus-tables',
         up: ensureBusTables,
+    },
+    {
+        version: 9,
+        id: 'codex-credential-homes',
+        up: async () => {
+            for (const id of await listConnectionFolders()) {
+                if ((await lstat(codexHomeDir(id)).catch(() => null))?.isDirectory()) await mkdir(codexGenerationsDir(id), { recursive: true, mode: 0o700 })
+            }
+        },
     },
 ]
 

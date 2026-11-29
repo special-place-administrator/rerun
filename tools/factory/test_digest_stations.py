@@ -17,7 +17,7 @@ class Stations(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def put(self, n, state, hhmmss):
         self.st.put_job(str(n), state, {"issue": n, "title": "T", "body": BODY}, "r", at="2026-11-15T%sZ" % hhmmss)

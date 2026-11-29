@@ -40,6 +40,21 @@ describe('connection registry', () => {
         expect(await getConnection('a')).toBe(reloaded)
     })
 
+    it('shares the first load between callers and discovery', async () => {
+        await connection('a')
+        const [first, second, all] = await Promise.all([getConnection('a'), getConnection('a'), listConnections()])
+        expect(second).toBe(first)
+        expect(all.find(c => c.id === 'a')).toBe(first)
+    })
+
+    it('can read a repaired connection after a failed load', async () => {
+        await connection('a')
+        await writeFile(connectionConfigPath('a'), '{')
+        await expect(getConnection('a')).rejects.toThrow()
+        await connection('a')
+        expect((await getConnection('a')).id).toBe('a')
+    })
+
     it('404s on a connection that does not exist', async () => {
         await expect(getConnection('missing')).rejects.toMatchObject({ status: 404, message: 'connection not found' })
         await expect(reloadConnection('missing')).rejects.toMatchObject({ status: 404 })
