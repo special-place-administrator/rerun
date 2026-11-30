@@ -65,6 +65,12 @@ class Check(unittest.TestCase):
                          [{"issue": 20, "want": "factory-blocked"}, {"issue": 22, "want": "factory-unsolvable"},
                           {"issue": 23, "want": "factory-done"}])
 
+    def test_a_returned_job_may_carry_factory_plan(self):
+        d = data(jobs={"40": job("returned"), "41": job("returned")})
+        out = labelcheck.check([issue(40, "factory-plan"), issue(41)], d, [])
+        self.assertEqual(out["plan_label_no_plan"], [])
+        self.assertEqual(out["ended_unlabelled"], [{"issue": 41, "want": "factory-blocked"}])
+
     def test_every_list_is_capped_and_counts_what_it_left_out(self):
         issues = [issue(i, "factory-plan") for i in range(labelcheck.CAP + 3)]
         out = labelcheck.check(issues, data(), [])
