@@ -44,6 +44,14 @@ class Replan(Base):
             self.assertIn(part, sent[0][1])
         self.assertEqual(self.data()["replans"], 1)
 
+    def test_the_replan_brief_keeps_proof_counts_out_of_corrections(self):
+        self.block()
+        sent = self.planner_sends()
+        self.assertEqual(len(sent), 1)
+        self.assertIn("never carries a count from your own local proof", sent[0][1])
+        self.assertIn("issue comment", sent[0][1])
+        self.assertIn("not in either Change or Corrections", sent[0][1])
+
     def test_an_ordinary_block_is_not_replanned(self):
         self.block("BLOCKED: cannot write the file")
         self.assertEqual(self.state(), "blocked")
