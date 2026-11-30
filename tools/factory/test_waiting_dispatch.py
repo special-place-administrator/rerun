@@ -232,7 +232,9 @@ class Window(Pair):
         self.assertEqual(len(self.w.sends), 1)
         self.assertEqual(len(self.w.issue(5)["comments"]), 1)
         found = problems.Watch().find(line.store.jobs(), {}, self.w.open_numbers, "", 0, [])
-        self.assertIn("dependency #7 ended unsolvable", found["ended #5"])
+        self.assertIn("dead chain #7", found)
+        self.assertIn("waits on it:", found["dead chain #7"])
+        self.assertIn("#5", found["dead chain #7"].split("waits on it: ")[1].split(", "))
 
     def test_a_retried_blocked_dependency_still_releases_its_waiter(self):
         self.w.issues = [issue(5, "#7")]
