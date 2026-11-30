@@ -41,9 +41,10 @@ class Find(unittest.TestCase):
     def test_a_job_that_waits_on_a_job_the_factory_ended_is_no_problem_of_its_own(self):
         for state in ("rejected", "blocked", "returned", "failed", "unsolvable"):
             jobs = [job(6, "waiting", dead=[[532, state]], wait_line="waits on dead #532 (%s)" % state)]
-            self.assertEqual(self.find(problems.Watch(), jobs), {}, state)
+            self.assertEqual(self.find(problems.Watch(), jobs), {"dead chain #532": "job #532 ended %s\nwaits on it: #6" % state}, state)
         mixed = [job(6, "waiting", dead=[[532, "blocked"], [533, "not found"]], wait_line="waits on two")]
-        self.assertEqual(self.find(problems.Watch(), mixed), {"dead #6": "waits on two"})
+        self.assertEqual(self.find(problems.Watch(), mixed),
+                         {"dead chain #532": "job #532 ended blocked\nwaits on it: #6", "dead #6": "waits on two"})
 
     def test_a_job_that_ended_blocked_failed_or_rejected_on_an_open_issue_is_a_problem(self):
         jobs = [job(1, "blocked", reason="BLOCKED: plan: x", pr=40), job(2, "failed", reason="merge refused"),

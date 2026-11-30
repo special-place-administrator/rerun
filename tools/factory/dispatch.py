@@ -350,7 +350,8 @@ def replan_brief(j, repo, n):
         'Do three things:',
         '1. Read the issue against today\'s dev in a throwaway checkout.',
         '2. Rewrite each bullet of **Change**, **Files**, **Done-test** and **Run** that no longer holds where it stands, so no bullet a correction voids is left: the prover gets every **Change** and **Corrections** bullet as an ask. Then add a `**Corrections**` block to the issue with one `- ` bullet per rewrite, and run each changed Run line once. A new or changed Run line is written inside the `**Run**` block itself, not only in Corrections: the red-before-green check reads only that block. Before you save the body, run `python3 -I tools/factory/issuecheck.py <file>` from the root of the throwaway checkout and save only when it prints OK. When the issue has a **Proven branch** line and you change Files or Change, take that line out: you cannot push the branch again, and the builder starts from today\'s dev.',
-        '3. Put the issue back in the queue: `/data/tools/bin/gh issue edit %s -R %s --add-label factory --remove-label factory-blocked`' % (j["issue"], repo),
+        '3. Put the issue back in the queue: `/data/tools/bin/gh issue edit %s -R %s --add-label factory --remove-label factory-blocked --remove-label factory-plan`. '
+        'If that command exits non-zero because a label is not on the issue, run it again without that absent `--remove-label`.' % (j["issue"], repo),
         '',
         'If the reason is not true on today\'s dev, say so in a comment and relabel unchanged.',
     ])
@@ -1332,7 +1333,7 @@ class Dispatcher:
                                      commented=said, relabelled=False)
                             continue
                         if self.store.get_all(str(i["number"])).get("dead_deps", "") != digest:
-                            if unresolved := [pair for pair in dead if pair[0] not in promote]:
+                            if unresolved := [pair for pair in dead if pair[0] not in promote and pair[1] not in states.PROBLEM]:
                                 self.gh(["issue", "comment", str(i["number"]), "-R", self.repo, "--body", dead_comment(unresolved)])
                             self.store.set(str(i["number"]), "dead_deps", digest)
                         continue
@@ -2568,6 +2569,11 @@ class Dispatcher:
                 text = "The factory dispatcher merged pull request %s at %s." % (pr, j["head"][:7])
             elif j["state"] == "returned":
                 text = "The factory dispatcher stopped this job: returned to the planner. Pull request: %s. Reason: %s" % (pr, j.get("reason") or "-")
+                kind = next((k for k in ("proof", "review") if (j.get("reason") or "").startswith("plan: %s: " % k)), None)
+                if kind:
+                    who = j.get({"proof": "prover", "review": "reviewer"}[kind])
+                    text += "\nFound by %s in the %s of pull request #%s at %s." % (
+                        self.names.get(who, who) if who else "-", kind, j.get("pr"), (j.get("head") or "-")[:7])
             elif j["state"] == "superseded":
                 text = "The factory dispatcher closed this issue: the Run lines pass on today's dev, so the work was already done by %s." % j.get("done_by")
             elif j["state"] == "unsolvable":
@@ -2583,7 +2589,7 @@ class Dispatcher:
             j["commented"] = True
             self.save(j, "commented")
         if not j.get("relabelled"):
-            done = "factory-done" if j["state"] in ("merged", "superseded") else "factory-unsolvable" if j["state"] == "unsolvable" else "factory-blocked"
+            done = "factory-plan" if j["state"] == "returned" and self.re_plannable(j["issue"], "returned") else "factory-done" if j["state"] in ("merged", "superseded") else "factory-unsolvable" if j["state"] == "unsolvable" else "factory-blocked"
             off = ["--remove-label", "factory-blocked"] if done == "factory-unsolvable" else []
             self.gh(["issue", "edit", n, "-R", self.repo, "--remove-label", self.label, *off, "--add-label", done])
             j["relabelled"] = True

@@ -838,7 +838,7 @@ class Clocks(Base):
         self.assertEqual(self.state(), "returned")
         self.assertEqual(self.job_data()["reason"], "BLOCKED: plan: a file outside its paths")
         self.assertIn("returned to the planner", self.w.issue(5)["comments"][-1])
-        self.assertEqual(self.w.edits(5)[0][-1], "factory-blocked")
+        self.assertEqual(self.w.edits(5)[0][-1], "factory-plan")
         self.tick()
         self.assertEqual(self.state(6), "waiting")
         self.assertEqual(self.job_data(6)["waits_on_returned"], [5])

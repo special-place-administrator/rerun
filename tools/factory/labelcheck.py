@@ -34,14 +34,15 @@ def check(issues, data, rows):
         n, have = i["number"], names(i)
         j = jobs.get(str(n))
         plan = (kv.get("plan:%d" % n) or {}).get("state")
-        if planning.LABEL in have and (plan is None or plan in planning.ENDED + ("unsent",)):
+        returned = j is not None and j["state"] == "returned"
+        if planning.LABEL in have and not returned and (plan is None or plan in planning.ENDED + ("unsent",)):
             out["plan_label_no_plan"].append(n)
         if PAUSED in have and str(n) in moving:
             out["parked_but_moving"].append(n)
         if planning.READY in have and j is None and PAUSED not in have:
             waiting += 1
         if j is not None and j["state"] in states.END and json.loads(j.get("data") or "{}").get("relabelled"):
-            want = END_LABEL.get(j["state"], "factory-blocked")
+            want = planning.LABEL if returned and planning.LABEL in have else END_LABEL.get(j["state"], "factory-blocked")
             if planning.READY in have and want in have:
                 out["ready_label_ended_job"].append(n)
             if want not in have and planning.READY not in have and PAUSED not in have and (plan is None or plan in ("blocked", "lost")):
