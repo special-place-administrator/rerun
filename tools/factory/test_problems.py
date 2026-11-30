@@ -55,6 +55,17 @@ class Find(unittest.TestCase):
                                "ended #3": "job #3 ended rejected: VERDICT: REJECT @abc: y; pull request #41"})
         self.assertEqual(self.find(problems.Watch(), jobs, open_issues=None), {})
 
+    def test_a_dead_chain_is_one_problem_that_names_the_waiters(self):
+        jobs = [job(7, "failed", reason="20 passes in a row failed in state building", ended_at="2026-11-15T12:00:00Z"),
+                job(5, "waiting", dead=[[7, "failed"]], waiting=[7], wait_line="waits on dead #7 (failed)"),
+                job(6, "waiting", waiting=[5]),
+                job(8, "returned", reason="r"),
+                job(10, "blocked", reason="dependency #8 ended returned", dead=[[8, "returned"]], ended_at="2026-11-15T12:00:00Z")]
+        got = self.find(problems.Watch(), jobs, open_issues={5, 6, 7, 8, 10}, since="2026-11-15T11:00:00Z")
+        self.assertEqual(got, {
+            "dead chain #7": "job #7 ended failed: 20 passes in a row failed in state building; pull request none\nwaits on it: #5, #6",
+            "dead chain #8": "job #8 ended returned: r; pull request none\nwaits on it: #10"})
+
     def test_a_job_that_ended_and_was_cut_into_children_is_no_problem(self):
         ended = job(1, "failed", reason="20 passes in a row failed in state building")
         self.assertEqual(self.find(problems.Watch(), [ended, job(2, "merged", body="**Part of**: #1")], open_issues={1}), {})
