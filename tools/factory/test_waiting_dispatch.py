@@ -5,7 +5,7 @@ import holds
 import pools
 import problems
 import store as S
-from test_dispatch import Base, ready
+from test_dispatch import Base, ready, HEAD
 from test_lines import Pair
 
 
@@ -71,6 +71,24 @@ class Waiters(Base):
         self.d.work = {"wait": None, "issues": [5], "order": [5, 8]}
         self.tick()
         self.assertIsNotNone(self.job(5))
+        self.assertEqual(self.job(8)["state"], "queued")
+
+    def test_a_built_job_outside_the_work_order_is_still_reviewed(self):
+        self.w.issues = [issue(5), issue(8)]
+        self.d = self.new()
+        self.d.store.put_job("8", "review_wait", {"issue": 8, "title": "t8", "body": ready(), "state": "review_wait", "pr": 11,
+                                                  "head": HEAD, "round": 1, "worker": "coder", "builder": "b1"})
+        self.d.work = {"wait": None, "issues": [5], "order": [5]}
+        self.tick()
+        self.assertNotEqual(self.job(8)["state"], "review_wait")
+
+    def test_a_queued_job_outside_the_work_order_stays_parked(self):
+        self.w.issues = [issue(5), issue(8)]
+        self.d = self.new()
+        self.d.store.put_job("8", "queued", {"issue": 8, "title": "t8", "body": ready(), "state": "queued", "round": 1,
+                                             "worker": "coder", "paths": ["c/d.py"], "test": "c/test_d.py"})
+        self.d.work = {"wait": None, "issues": [5], "order": [5]}
+        self.tick()
         self.assertEqual(self.job(8)["state"], "queued")
 
     def test_a_building_row_closed_by_a_merged_pull_request_ends_merged(self):

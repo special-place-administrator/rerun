@@ -9,8 +9,8 @@ def job(n, state, **kw):
 
 
 class Find(unittest.TestCase):
-    def find(self, w, jobs=(), refused=None, open_issues=None, line="L", now=0.0, texts=(), since="", held=False):
-        return w.find(list(jobs), refused or {}, open_issues, line, now, list(texts), since, held)
+    def find(self, w, jobs=(), refused=None, open_issues=None, line="L", now=0.0, texts=(), since="", held=False, **kw):
+        return w.find(list(jobs), refused or {}, open_issues, line, now, list(texts), since, held, **kw)
 
     def test_only_a_job_that_ended_since_the_watch_began_is_a_problem(self):
         jobs = [job(1, "blocked", reason="old", ended_at="2026-11-15T10:00:00Z"),
@@ -22,6 +22,12 @@ class Find(unittest.TestCase):
         w = problems.Watch()
         for _ in range(12):
             got = self.find(w, [job(5, "queued")], held=True)
+        self.assertEqual(got, {})
+
+    def test_no_idle_line_when_every_waiting_job_is_parked_by_the_work_order(self):
+        w = problems.Watch()
+        for _ in range(12):
+            got = self.find(w, [job(5, "queued")], parked={5})
         self.assertEqual(got, {})
 
     def test_a_refused_issue_is_a_problem_with_its_cutshape_errors(self):
