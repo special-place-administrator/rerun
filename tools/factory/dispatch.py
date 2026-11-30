@@ -2481,6 +2481,19 @@ class Dispatcher:
         passed = {r.get("workflow_id") for r in runs if r.get("conclusion") == "success" and r.get("workflow_id") is not None}
         return head if checks_verdict(runs)[0] == "OK" and failed <= passed else None
 
+    def red_before(self, sha, failed):
+        if not failed:
+            return None
+        try:
+            parent = self.gh(["api", "repos/%s/commits/%s" % (self.repo, sha), "--jq", ".parents[0].sha"]).strip()
+            if not parent:
+                return None
+            runs = json.loads(self.gh(["api", "repos/%s/actions/runs?head_sha=%s&per_page=100" % (self.repo, parent)])).get("workflow_runs") or []
+        except (Error, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            return None
+        red = {r.get("workflow_id") for r in runs if r.get("conclusion") in ("failure", "timed_out")}
+        return parent if failed <= red else None
+
     def dev_results(self):
         for j in self.jobs():
             if j["state"] != "merged" or not j.get("own_merge") or j.get("dev_result") in ("green", "unproved"):
@@ -2496,11 +2509,14 @@ class Dispatcher:
             passed_on_merge = {r.get("workflow_id") for r in runs if r.get("conclusion") in OK_CONCLUSIONS}
             unproven = {r.get("workflow_id") for r in runs if r.get("workflow_id") not in passed_on_merge}
             healed = self.dev_healed(j["merge_sha"], unproven) if verdict == "FAIL" else None
+            failed = {r.get("workflow_id") for r in runs if r.get("conclusion") in ("failure", "timed_out")}
             if verdict == "OK":
                 result = "green"
             elif healed:
                 result, why = "green", "dev green again at %s, a later commit that contains this merge" % healed[:7]
                 j["dev_healed_by"] = healed
+            elif verdict == "FAIL" and (parent := self.red_before(j["merge_sha"], failed)):
+                result, why = "unproved", "dev was already red at %s before this merge: %s" % (parent[:7], why)
             elif verdict == "FAIL" and "dev_rerun" not in j:
                 for r in runs:
                     if r.get("conclusion") in ("failure", "timed_out") and r.get("id") is not None:
