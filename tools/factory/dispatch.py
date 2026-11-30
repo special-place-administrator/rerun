@@ -2133,6 +2133,8 @@ class Dispatcher:
             return
         if st == "queued" and proven_line(j.get("body")) and not depends_on({"number": int(j["issue"]), "body": j.get("body") or ""}):
             if self.take(j):
+                if self.recheck_first(j):
+                    return
                 self.open_proven(j, proven_line(j.get("body")))
             return
         if st == "queued":
