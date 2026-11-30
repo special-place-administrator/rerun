@@ -1191,7 +1191,7 @@ class Dispatcher:
         if self.run_state in ("DRAINING", "STOPPED"):
             return
         jobs = self.jobs()
-        parked = set() if self.work is None else {j["issue"] for j in jobs if j["state"] in states.QUEUE and j["issue"] not in self.work["issues"]}
+        parked = set() if self.work is None else {j["issue"] for j in jobs if j["state"] == "queued" and j["issue"] not in self.work["issues"]}
         queued = {j["issue"]: j.get("worker", "coder") for j in jobs if self.work is not None and j["state"] == "queued"
                   and not j.get("sending") and j["issue"] not in parked}
         self.deferred_starts = set(queued)
@@ -2122,7 +2122,7 @@ class Dispatcher:
                 return
         if st in states.QUEUE and j.get("not_before") and self.now() < j["not_before"]:
             return
-        if st in states.QUEUE and self.work is not None and j["issue"] not in self.work["issues"]:
+        if st == "queued" and self.work is not None and j["issue"] not in self.work["issues"]:
             return
         if st == "queued" and (not self.taking or j["issue"] in self.deferred_starts):
             return
