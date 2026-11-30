@@ -151,6 +151,11 @@ class Copies(unittest.TestCase):
         self.assertEqual((retry["state"], retry["run"], retry["attempt"]), ("building", "run3", 2))
         self.assertNotEqual(self.copies()[1], self.copies()[2])
 
+    def test_the_proof_brief_lets_an_adapted_test_outside_files_through(self):
+        b = D.proof_brief({"issue": 5, "title": "T", "pr": 1, "review": "r"}, 1, "abcdef1234", ["x"])
+        self.assertIn("so it is never a NOT MET (plan) for that reason", b)
+        self.assertIn("neither in Files nor listed under `## Tests adapted`", b)
+
 
 if __name__ == "__main__":
     unittest.main()
