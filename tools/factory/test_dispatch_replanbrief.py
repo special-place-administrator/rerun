@@ -20,6 +20,15 @@ class ReplanBrief(unittest.TestCase):
         self.assertEqual(len(step2), 1)
         self.assertTrue(step2[0].endswith("save only when it prints OK. " + SENTENCE))
 
+    def test_a_correction_bullet_names_a_change_of_the_diff(self):
+        brief = dispatch.replan_brief({"issue": 5, "title": "T", "reason": "BLOCKED: x"}, "o/r", 1)
+        self.assertIn("bullet per rewrite that changes what the diff must do", brief)
+
+    def test_a_correction_of_the_text_alone_goes_on_the_plan_ready_line(self):
+        brief = dispatch.replan_brief({"issue": 5, "title": "T", "reason": "BLOCKED: x"}, "o/r", 1)
+        self.assertIn("gets no Corrections bullet: write it in one sentence on the PLAN READY line", brief)
+        self.assertIn("When no rewrite changes what the diff must do, add no **Corrections** block.", brief)
+
 
 if __name__ == "__main__":
     unittest.main()
