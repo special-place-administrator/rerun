@@ -175,5 +175,18 @@ class ProvenTest(Base):
         self.assertIn("once the child is filed, push it as `plan/<child>`", text)
 
 
+class ProvenDependsTest(ProvenTest):
+    def test_a_proven_job_that_depends_on_another_is_built_from_dev(self):
+        self.w.issues[0]["body"] = ready("**Proven branch**: plan/5", deps="#4")
+        self.w.compare_files = ["a/b.py", "c/d.py"]
+        self.tick()
+        self.assertEqual(self.state(), "building")
+        self.assertEqual(len(self.w.sends), 1)
+        self.assertEqual(self.pr_creates(), [])
+        calls = [" ".join(map(str, c)) for c in self.w.gh_calls]
+        self.assertFalse([c for c in calls if "compare/dev...sha5aaaaaaaaaaa" in c])
+        self.assertFalse([c for c in calls if "repos/o/r/git/refs" in c])
+
+
 if __name__ == "__main__":
     unittest.main()
