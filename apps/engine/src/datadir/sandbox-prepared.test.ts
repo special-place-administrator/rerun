@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, resolve } from 'node:path'
@@ -8,8 +9,9 @@ process.env.RERUN_DATA_DIR = dataDir
 delete process.env.RERUN_FS_EXTRA_ROOTS
 const EXECUTABLE = 0o755
 const fakeBin = mkdtempSync(resolve(tmpdir(), 'rerun-sandbox-prepared-bin-'))
+const realSetfacl = spawnSync('sh', ['-c', 'command -v setfacl'], { encoding: 'utf8' }).stdout.trim() || resolve(fakeBin, 'missing-setfacl')
 writeFileSync(resolve(fakeBin, 'getent'), `#!/bin/sh\nfile="${fakeBin}/$1"\nif [ -s "$file" ]; then cat "$file"; exit 0; fi\nexit 2\n`, { mode: EXECUTABLE })
-writeFileSync(resolve(fakeBin, 'setfacl'), `#!/bin/sh\nflag="${fakeBin}/setfacl-fail"\nif [ -f "$flag" ]; then\n    target=$(cat "$flag")\n    for arg in "$@"; do\n        if [ "$arg" = "$target" ]; then exit 1; fi\n    done\nfi\nexec /usr/bin/setfacl "$@"\n`, { mode: EXECUTABLE })
+writeFileSync(resolve(fakeBin, 'setfacl'), `#!/bin/sh\nflag="${fakeBin}/setfacl-fail"\nif [ -f "$flag" ]; then\n    target=$(cat "$flag")\n    for arg in "$@"; do\n        if [ "$arg" = "$target" ]; then exit 1; fi\n    done\nfi\nexec '${realSetfacl}' "$@"\n`, { mode: EXECUTABLE })
 process.env.PATH = `${fakeBin}${delimiter}${process.env.PATH ?? ''}`
 
 vi.mock('node:fs/promises', async importOriginal => ({ ...(await importOriginal<typeof import('node:fs/promises')>()), lchown: async () => {} }))
@@ -22,7 +24,6 @@ function setAccounts(passwd: string, group: string) {
 const { beforeEach, describe, expect, it } = await import('vitest')
 const { lstat, mkdir, readFile, rm, writeFile } = await import('node:fs/promises')
 const { existsSync } = await import('node:fs')
-const { spawnSync } = await import('node:child_process')
 const { agentsDir, configPath, dataVersionPath, sharedDir, sharedEnvPath, workspaceDir } = await import('../config/paths.js')
 const { raw } = await import('../db/client.js')
 const { buildCommit } = await import('../runtime/build-info.js')
