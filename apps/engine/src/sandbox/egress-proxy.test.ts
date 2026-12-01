@@ -22,6 +22,7 @@ const NAMES: Record<string, string[]> = {
     'mixed.test': ['93.184.216.34', '10.0.0.5'],
     'hub.test': ['93.184.216.35'],
     'blackhole.test': ['192.0.2.1'],
+    'pin.test': ['127.0.0.1'],
 }
 
 async function lookup(host: string): Promise<{ address: string; family: number }[]> {
@@ -247,6 +248,36 @@ describe('startEgressProxy', () => {
             expect(statusOf(response)).toBe('302')
             expect(response.toLowerCase()).toContain('location: /elsewhere')
             expect(targetRequests).toHaveLength(1)
+        })
+
+        it('tunnels CONNECT to the address the pinned name resolved to', async () => {
+            await proxy({ pinnedOrigin: `http://pin.test:${echoPort}` })
+
+            const { socket, response } = await openTunnel(`pin.test:${echoPort}`)
+            expect(statusOf(response)).toBe('200')
+
+            socket.write('ping through the pinned name')
+            expect(await readUntil(socket, data => data.includes('ping through the pinned name'))).toBe('ping through the pinned name')
+        })
+
+        it('forwards a plain request to the address the pinned name resolved to', async () => {
+            await proxy({ pinnedOrigin: `http://pin.test:${targetPort}` })
+
+            const response = await exchange(`GET http://pin.test:${targetPort}/ HTTP/1.1\r\nHost: pin.test:${targetPort}\r\nConnection: close\r\n\r\n`)
+
+            expect(statusOf(response)).toBe('200')
+            expect(response).toContain('hello from target')
+            expect(targetRequests).toHaveLength(1)
+        })
+
+        it('refuses a pinned name that does not resolve', async () => {
+            await proxy({ pinnedOrigin: `http://nowhere.test:${echoPort}` })
+
+            const { response } = await openTunnel(`nowhere.test:${echoPort}`)
+
+            expect(statusOf(response)).toBe('403')
+            expect(echoConnections).toBe(0)
+            expect(mocks.info).toHaveBeenCalledWith({ sandbox: 'box-1', method: 'CONNECT', host: 'nowhere.test', port: echoPort, allowed: false }, 'egress')
         })
 
         it('lets the hub check win over the pin', async () => {
