@@ -4,12 +4,15 @@ import { resolve } from 'node:path'
 
 const dataDir = mkdtempSync(resolve(tmpdir(), 'rerun-datadir-ladder-'))
 process.env.RERUN_DATA_DIR = dataDir
+const extraRoot = mkdtempSync(resolve(tmpdir(), 'rerun-datadir-extra-root-'))
+process.env.RERUN_FS_EXTRA_ROOTS = extraRoot
 
 const { beforeEach, describe, expect, it } = await import('vitest')
 const { chmod, mkdir, readFile, rm, stat, symlink, writeFile } = await import('node:fs/promises')
 const { existsSync, readFileSync, readdirSync } = await import('node:fs')
+const { execFileSync, spawnSync } = await import('node:child_process')
 const { RERUN_CONNECTION_ID } = await import('@moldwright/contracts')
-const { agentEnvPath, agentDir, agentsDir, boxPlanPath, codexAuthPath, codexGenerationsDir, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, connectionsDir, connectionsMigratedPath, dataVersionPath, mcpDir, mcpPackagesDir, mcpPendingPath, mcpTokenPath } = await import('../config/paths.js')
+const { agentDataDbPath, agentDataDir, agentEnvPath, agentDir, agentsDir, boxPlanPath, codexAuthPath, codexGenerationsDir, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, connectionsDir, connectionsMigratedPath, dataVersionPath, dbPath, mcpDir, mcpPackagesDir, mcpPendingPath, mcpTokenPath, schedulesDir, sharedDir, sharedEnvPath, soulPath, systemDbPath, triggersDir, workspaceDir } = await import('../config/paths.js')
 const { writeEnvFile, readEnvFile } = await import('../lib/env-file.js')
 const { raw } = await import('../db/client.js')
 const { buildCommit } = await import('../runtime/build-info.js')
@@ -326,6 +329,110 @@ describe('v7 to v8: bus-tables', () => {
     })
 })
 
+describe('v9 to v10: data-dir-permissions', () => {
+    const uid = process.getuid!()
+    const aclTools = spawnSync('getfacl', ['--version']).status === 0
+    const groupSettable = uid === 0 || process.getgroups!().includes(10002)
+    const mode = async (path: string) => (await stat(path)).mode & 0o7777
+    const generation = '0b5c3f9e-1d2a-4c3b-8a7e-123456789abc'
+    const engineKey = resolve(dataDir, 'engine.key')
+    const toolToken = resolve(dataDir, 'tools', 'factory', 'token')
+
+    async function looseFile(path: string, content = '{}', fileMode = 0o644) {
+        await mkdir(resolve(path, '..'), { recursive: true })
+        await writeFile(path, content, 'utf8')
+        await chmod(path, fileMode)
+    }
+
+    async function looseDir(path: string) {
+        await mkdir(path, { recursive: true })
+        await chmod(path, 0o755)
+    }
+
+    async function looseDataDir(withCodexHomes: boolean) {
+        await raw().execute('SELECT 1')
+        await chmod(dbPath(), 0o644)
+        await looseFile(sharedEnvPath(), 'A=1\n')
+        await looseFile(engineKey, 'key')
+        await looseFile(toolToken, 'token')
+        await looseDir(connectionsDir())
+        await looseFile(resolve(connectionsDir(), 'default.json'))
+        await looseDir(codexHomeDir('openai-1'))
+        await chmod(connectionDir('openai-1'), 0o755)
+        for (const path of [connectionConfigPath('openai-1'), connectionEnvPath('openai-1'), codexAuthPath('openai-1')]) await looseFile(path)
+        if (withCodexHomes) {
+            await looseDir(codexHomeDir('openai-1', generation))
+            await chmod(codexGenerationsDir('openai-1'), 0o755)
+            await looseFile(codexAuthPath('openai-1', generation))
+        }
+        await looseFile(configPath('alpha'), JSON.stringify({ name: 'alpha' }))
+        await looseFile(agentEnvPath('alpha'), 'B=2\n')
+        await looseFile(soulPath('alpha'), '# alpha\n')
+        await looseFile(agentDataDbPath('alpha'), '')
+        await looseFile(systemDbPath('alpha'), '')
+        await looseFile(resolve(mcpDir('alpha'), 'srv.json'))
+        for (const dir of [agentDataDir('alpha'), triggersDir('alpha'), schedulesDir('alpha'), mcpDir('alpha'), resolve(workspaceDir('alpha'), 'sub'), workspaceDir('alpha'), agentDir('alpha'), agentsDir(), dataDir]) await looseDir(dir)
+        await looseFile(resolve(workspaceDir('alpha'), 'notes.md'), 'notes', 0o600)
+        await rm(sharedDir(), { recursive: true, force: true })
+        await looseDir(sharedDir())
+        await looseFile(resolve(sharedDir(), 'shared.md'), 'shared')
+        await rm(extraRoot, { recursive: true, force: true })
+        await looseDir(extraRoot)
+        await looseFile(resolve(extraRoot, 'extra.md'), 'extra')
+    }
+
+    function aclEntries(path: string): string[] {
+        return execFileSync('getfacl', ['-p', '-n', path], { encoding: 'utf8' }).split('\n').map(line => line.split(/\s/)[0]!)
+    }
+
+    async function expectLockedDown(withCodexHomes: boolean) {
+        for (const path of [dbPath(), sharedEnvPath(), engineKey, toolToken, resolve(connectionsDir(), 'default.json'), connectionConfigPath('openai-1'), connectionEnvPath('openai-1'), codexAuthPath('openai-1')]) expect(await mode(path), path).toBe(0o600)
+        for (const path of [`${dbPath()}-wal`, `${dbPath()}-shm`]) if (existsSync(path)) expect(await mode(path), path).toBe(0o600)
+        for (const path of [connectionsDir(), connectionDir('openai-1'), codexHomeDir('openai-1')]) expect(await mode(path), path).toBe(0o700)
+        if (withCodexHomes) {
+            expect(await mode(codexGenerationsDir('openai-1'))).toBe(0o700)
+            expect(await mode(codexHomeDir('openai-1', generation))).toBe(0o700)
+            expect(await mode(codexAuthPath('openai-1', generation))).toBe(0o600)
+        }
+        for (const path of [dataDir, agentsDir(), agentDir('alpha')]) expect(await mode(path), path).toBe(0o711)
+        for (const path of [agentEnvPath('alpha'), configPath('alpha'), soulPath('alpha'), agentDataDbPath('alpha'), systemDbPath('alpha'), resolve(mcpDir('alpha'), 'srv.json')]) expect(await mode(path), path).toBe(0o600)
+        for (const path of [agentDataDir('alpha'), triggersDir('alpha'), schedulesDir('alpha'), mcpDir('alpha')]) expect(await mode(path), path).toBe(0o700)
+        const roots = [workspaceDir('alpha'), sharedDir(), extraRoot]
+        for (const root of roots) expect(await mode(root), root).toBe(0o2770)
+        if (groupSettable) for (const root of roots) expect((await stat(root)).gid, root).toBe(10002)
+        if (process.env.CI) expect(aclTools).toBe(true)
+        if (!aclTools) return
+        for (const root of roots) expect(aclEntries(root)).toEqual(expect.arrayContaining([`user:${uid}:rwx`, 'user:10002:rwx', `default:user:${uid}:rwx`, 'default:user:10002:rwx']))
+        for (const file of [resolve(workspaceDir('alpha'), 'notes.md'), resolve(extraRoot, 'extra.md')]) expect(aclEntries(file)).toEqual(expect.arrayContaining([`user:${uid}:rw-`, 'user:10002:rw-']))
+        expect(aclEntries(resolve(workspaceDir('alpha'), 'sub'))).toContain('default:user:10002:rwx')
+    }
+
+    async function expectStepReplays(withCodexHomes: boolean) {
+        const step = DATA_DIR_MIGRATIONS.find(s => s.id === 'data-dir-permissions')
+        expect(step).toBeDefined()
+        await step!.up()
+        await expectLockedDown(withCodexHomes)
+    }
+
+    it('locks secrets down and opens the shared roots to the coworker, from v5, and replays without harm', async () => {
+        await looseDataDir(false)
+        await writeDataVersion(5)
+        await migrateDataDir()
+        expect(readDataVersion()).toBe(DATA_DIR_VERSION)
+        await expectLockedDown(false)
+        await expectStepReplays(false)
+    })
+
+    it('also locks the Codex credential homes down, from v9, and replays without harm', async () => {
+        await looseDataDir(true)
+        await writeDataVersion(9)
+        await migrateDataDir()
+        expect(readDataVersion()).toBe(DATA_DIR_VERSION)
+        await expectLockedDown(true)
+        await expectStepReplays(true)
+    })
+})
+
 describe('data-dir ladder', () => {
     it('numbers its steps from 1 without gaps', () => {
         expect(DATA_DIR_MIGRATIONS.map(s => s.version)).toEqual(DATA_DIR_MIGRATIONS.map((_, i) => i + 1))
@@ -370,6 +477,10 @@ describe('data-dir ladder', () => {
             [
               9,
               "codex-credential-homes",
+            ],
+            [
+              10,
+              "data-dir-permissions",
             ],
           ]
         `)
