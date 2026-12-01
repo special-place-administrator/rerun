@@ -20,9 +20,8 @@ const unavailable = (code: CheckedUnavailable['code'], reason: string): CheckedU
 
 async function checkSandbox(dataRoot: string, selftest: typeof runSandboxSelftest): Promise<SandboxStatus> {
     const current = dataDir()
-    if (current !== dataRoot) return unavailable('data_dir_unsupported', `the data dir is ${current}, the sandbox needs ${dataRoot}`)
-    const holder = configuredExtraRoots().find(root => containsPath(root, resolve(current)))
-    if (holder) return unavailable('data_dir_unsupported', `the extra root ${holder} holds the data dir`)
+    if (current !== dataRoot) return unavailable('data_dir_unsupported', `the data dir is not ${SANDBOX_DATA_ROOT}`)
+    if (configuredExtraRoots().some(root => containsPath(root, resolve(current)))) return unavailable('data_dir_unsupported', 'an extra root holds the data dir')
     if (!(await imageCoworkerPresent())) return unavailable('coworker_absent', 'the image coworker user is absent')
     const problem = await preparedRecordProblem()
     if (problem !== null) return unavailable('permissions_not_prepared', problem)
