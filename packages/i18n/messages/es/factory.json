@@ -44,6 +44,14 @@
         "confirmRemoveBody": "Solo se va la entrada: el repositorio y el historial de tareas de la factory se quedan.",
         "confirmRemove": "Quitar"
     },
+    "providerRecovery": {
+        "enabledTitle": "No hay ningún proveedor de IA habilitado para Factory",
+        "enabledDescription": "Hay tareas de Factory en espera. Habilita un proveedor para Factory en los ajustes de proveedores de IA.",
+        "workingTitle": "No funciona ningún proveedor de IA para Factory",
+        "workingDescription": "Hay tareas de Factory en espera. Revisa los proveedores habilitados o habilita otro en los ajustes de proveedores de IA.",
+        "dismiss": "Cerrar",
+        "openProviders": "Abrir proveedores de IA"
+    },
     "controls": {
         "groupLabel": "Iniciar y detener la fábrica",
         "start": "Iniciar",

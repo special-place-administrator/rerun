@@ -13,7 +13,7 @@ RUN_KEYS = (("id", "id"), ("agent_id", "agentId"), ("session_id", "sessionId"), 
             ("step_count", "stepCount"), ("started_at", "startedAt"), ("finished_at", "finishedAt"), ("error", "error"),
             ("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
             ("cached_input_tokens", "cachedInputTokens"), ("trigger_source", "triggerSource"),
-            ("trigger_slug", "triggerSlug"))
+            ("trigger_slug", "triggerSlug"), ("output", "output"), ("final_output", "finalOutput"))
 
 
 class TriggerError(Exception):
@@ -117,6 +117,24 @@ def map_run(row):
 
 def read_run(eng, agent, run_id):
     return map_run(eng.get_run(agent, run_id))
+
+
+def fire_payload(messages, session):
+    first = messages[0] if messages else None
+    if not isinstance(first, dict) or first.get('role') != 'user' or first.get('sessionId') != session:
+        return None
+    try:
+        parts = json.loads(first['contentJson'])
+        text = parts[0]['text'] if isinstance(parts, list) and parts[0]['type'] == 'text' else parts
+        if not isinstance(text, str):
+            return None
+        header, separator, body = text.rpartition('\n<trigger_payload ')
+        if not header or not separator or not body.endswith('\n</trigger_payload>'):
+            return None
+        payload = json.loads(body.partition('>')[2].removesuffix('\n</trigger_payload>'))
+        return payload if isinstance(payload, dict) else None
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None
 
 
 def input_tokens(row):

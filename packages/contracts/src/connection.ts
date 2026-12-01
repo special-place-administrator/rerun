@@ -166,6 +166,10 @@ export const CONNECTION_SATELLITE_KEYS: Record<z.infer<typeof providerSchema>, s
 
 export const CONNECTION_ENV_KEYS: string[] = [...Object.values(CONNECTION_TOKEN_KEY).filter(Boolean), ...Object.values(CONNECTION_SATELLITE_KEYS).flat()]
 
+export function replacementConnectionKeys(provider: Provider, keys: Record<string, string>): UpdateConnectionKeysInput {
+    return { set: keys, remove: CONNECTION_SATELLITE_KEYS[provider].filter(key => !Object.hasOwn(keys, key)) }
+}
+
 export const DEFAULT_CONNECTION_MODELS: Record<z.infer<typeof providerSchema>, string[]> = {
     rerun: [RERUN_MODELS.balanced, RERUN_MODELS.fast, RERUN_MODELS.smart],
     anthropic: [

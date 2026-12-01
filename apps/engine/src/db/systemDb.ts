@@ -312,6 +312,20 @@ export const SYSTEM_DB_MIGRATIONS: SqliteMigration[] = [
             await ensureColumns(client, 'runs', RUN_HANDOVER_COLUMNS)
         },
     },
+    {
+        version: 11,
+        id: 'run-error-code',
+        up: async client => {
+            await ensureColumns(client, 'runs', ['error_code TEXT'])
+        },
+    },
+    {
+        version: 12,
+        id: 'run-final-output',
+        up: async client => {
+            await ensureColumns(client, 'runs', ['final_output TEXT'])
+        },
+    },
 ]
 
 export const SYSTEM_DB_VERSION = latestVersion(SYSTEM_DB_MIGRATIONS)

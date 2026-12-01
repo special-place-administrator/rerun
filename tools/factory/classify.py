@@ -185,28 +185,31 @@ class Pass:
                  "Classified %s (%s, %s) by model: %s." % (got["priority"], got["area"], got["kind"], got["reason"])])
 
     def poll(self, repo, rules, listed, cap, calls):
-        settings = self.cfg.get("classify", {})
-        agent = settings.get("agent")
         open_now = {i["number"]: i for i in listed}
-        for row in self.store.running():
-            if row["stage"] != "classify" or not row.get("run_id"):
-                continue
+        for row in self.outstanding():
             job, run = row["job"], row["run_id"]
-            got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
-            status = got.get("status")
-            if status == "running":
+            held = self.receipt(row)
+            if held is None:
                 continue
+            fid, got = stops.terminal(self.account, self.store, job, held, 'classify', self.cfg)
+            if got is None:
+                continue
+            status = got['status']
             n = int(job.split(":", 1)[1])
             placed = answer(got.get("output"), rules) if status == "done" else None
             live = open_now.get(n)
-            apply = placed is not None and live is not None and not skipped(live, rules)
+            current = self.current(row)
+            apply = current and placed is not None and live is not None and not skipped(live, rules)
             if apply and calls + 2 > cap:
                 continue
-            tokens_in, tokens_out = got.get("tokensIn"), got.get("tokensOut")
-            self.store.close_run(run, "done" if status == "done" else "failed",
-                                 tokens_in=tokens_in if isinstance(tokens_in, int) else 0,
-                                 tokens_out=tokens_out if isinstance(tokens_out, int) else 0)
-            self.store.set(job, "run", "")
+            costs = stops.counts(got)
+            for field, key in (('tokens_in', 'tokensIn'), ('tokens_out', 'tokensOut')):
+                if type(got.get(key)) is int and got[key] >= 0:
+                    costs.setdefault(field, got[key])
+            if not self.store.close_fire(fid, run, 'done' if status == 'done' else 'failed', **costs):
+                continue
+            if current:
+                self.store.set(job, 'run', '')
             if apply:
                 self.label_model(repo, rules, n, placed)
                 calls += 2
@@ -216,44 +219,63 @@ class Pass:
                 self.store.set(job, "how", "model")
         return calls
 
+    def outstanding(self):
+        return [row for row in self.store.pending() + self.store.running() if row['stage'] == 'classify' and not row['slug']]
+
+    def receipt(self, row):
+        if not row['run_id']:
+            return None
+        state = self.store.get_all(row['job'])
+        fid, run = state.get('fire'), state.get('run')
+        if fid or run:
+            pointer = self.store.db.execute("SELECT 1 FROM fires WHERE job=? AND chunk='' AND stage='classify' AND slug='' "
+                                            "AND (?='' OR CAST(id AS TEXT)=?) AND (?='' OR run_id=?)",
+                                            (row['job'], fid or '', fid, run or '', run)).fetchone()
+            if not pointer:
+                return None
+        return dict(agent=row['agent_id'], run=row['run_id'], fire=row['id'])
+
+    def current(self, row):
+        state = self.store.get_all(row['job'])
+        return state.get('run') == row['run_id'] and state.get('fire') == str(row['id'])
+
     def running(self):
-        agent = self.cfg.get("classify", {}).get("agent")
-        return [(agent, None) for row in self.store.running() if row["stage"] == "classify"] if agent else []
+        return [(row['agent_id'], None) for row in self.outstanding()]
 
     def owner_stop(self, log):
-        agent = self.cfg.get("classify", {}).get("agent")
-        if not (self.account and agent):
-            return
-        for row in self.store.running():
-            if row["stage"] == "classify" and row.get("run_id") and stops.cancel(self.account, self.store, agent, row["run_id"], log):
-                self.store.set(row["job"], "run", "")
+        if self.account:
+            for row in self.outstanding():
+                held = self.receipt(row)
+                if held and stops.cancel(self.account, self.store, row['job'], held, log, 'classify', self.cfg) and self.current(row):
+                    self.store.set(row['job'], 'run', '')
 
     def send(self, issue, rules, settings):
         job = "classify:%s" % issue["number"]
         agent = settings["agent"]
-        fire = self.store.intent(job, "", "classify", coworker=settings.get("agent_name", ""), at=planning.stamp(self.now()))
+        fire = self.store.intent(job, "", "classify", coworker=settings.get("agent_name", ""), at=planning.stamp(self.now()), agent_id=agent)
         args = {"agentId": agent, "message": brief(issue, rules), "waitSeconds": 1,
                 "goal": {"lastLineForms": [{"prefix": "CLASS:", "rest": "sentence"}], "turnLimit": 1}}
         for key in ("model", "thinkingLevel"):
             if settings.get(key):
                 args[key] = settings[key]
         try:
-            result = self.account("send_message", args)
-            run = result["runId"]
-        except Exception as e:
+            run = stops.send(self.account, args)
+        except stops.Refused as e:
             self.store.abandon(fire, str(e)[:200])
             return False
-        self.store.fired(fire, run)
-        self.store.set(job, "run", run)
-        self.store.set(job, "fire", fire)
-        self.store.set(job, "hash", digest(issue))
-        self.store.set(job, "issue", json.dumps({"number": issue["number"], "title": issue.get("title"),
-                                                  "body": issue.get("body"), "labels": labels(issue)}))
+        if not run:
+            return False
+        with self.store._tx():
+            self.store.fired(fire, run)
+            self.store.set_many(job, [('run', run), ('fire', fire), ('hash', digest(issue)),
+                                      ('issue', json.dumps({k: issue.get(k) for k in ('number', 'title', 'body')} | {'labels': labels(issue)}))])
         return True
 
-    def once(self):
+    def once(self, admit=True):
         settings = self.cfg.get("classify", {})
-        if not settings.get("on"):
+        if not admit or not settings.get("on"):
+            if self.account and self.outstanding():
+                self.poll(self.cfg['repo'], load(), [], 0, 0)
             return
         rules = load()
         repo = self.cfg["repo"]
@@ -269,15 +291,17 @@ class Pass:
         self.store.set("-", "issues_open", json.dumps(counts))
         groups = {i["title"]: i["number"] for i in listed}
         joined = set()
-        if modelled:
+        if self.account and self.outstanding():
             calls = self.poll(repo, rules, listed, cap, calls)
+        if modelled:
             left = pools.room(self.cfg, settings.get("agent_name") or "classify")
             room = 0 if self.cfg.get("held") or self.cfg.get("held_plan") else settings.get("model_runs", 1) - self.sent_since(start) if left is None else left
+        outstanding = {row["job"] for row in self.outstanding()}
         for issue in listed:
             if skipped(issue, rules) or kind(issue, rules) == "problem":
                 continue
             job = "classify:%s" % issue["number"]
-            if self.store.get_all(job).get("hash") == digest(issue):
+            if job in outstanding or self.store.get_all(job).get("hash") == digest(issue):
                 continue
             where = place(issue, rules)
             if where is None:
@@ -320,7 +344,8 @@ class Pass:
             self.store.set(job, "priority", where["priority"])
             self.store.set(job, "at", int(self.now()))
             self.store.set(job, "how", "rules")
-        self.similar_pass(repo, rules, [i for i in listed if i["number"] not in joined], cap, calls)
+        held_jobs = {row['job'] for row in self.outstanding()}
+        self.similar_pass(repo, rules, [i for i in listed if i['number'] not in joined and 'classify:%s' % i['number'] not in held_jobs], cap, calls)
 
     def similar_counts(self):
         counts = {}
@@ -331,6 +356,7 @@ class Pass:
 
     def similar_pass(self, repo, rules, listed, cap, calls):
         eligible = [i for i in listed if not untouchable(i, rules)]
+        labelled = {i["number"] for i in eligible if "similar" in labels(i)}
         most = rules["similar_max"]
         counts = self.similar_counts()
         for a, b, why in similar(eligible, rules):
@@ -340,20 +366,23 @@ class Pass:
                 continue
             if counts.get(a, 0) >= most or counts.get(b, 0) >= most:
                 continue
-            flag = self.store.get_all("-").get("similar_label")
-            if calls + (4 if flag else 5) > cap:
-                return
-            if not flag:
-                self.gh(["label", "create", "similar", "-R", repo, "--force", "--description", "Another open issue looks like this one"])
-                self.store.set("-", "similar_label", "1")
-                calls += 1
+            notify = not (a in labelled and b in labelled)
+            if notify:
+                flag = self.store.get_all("-").get("similar_label")
+                if calls + (4 if flag else 5) > cap:
+                    continue
+                if not flag:
+                    self.gh(["label", "create", "similar", "-R", repo, "--force", "--description", "Another open issue looks like this one"])
+                    self.store.set("-", "similar_label", "1")
+                    calls += 1
             self.store.set(job, "why", why)
             counts[a] = counts.get(a, 0) + 1
             counts[b] = counts.get(b, 0) + 1
-            for num, other in ((a, b), (b, a)):
-                self.gh(["issue", "edit", str(num), "-R", repo, "--add-label", "similar"])
-                self.gh(["issue", "comment", str(num), "-R", repo, "--body", "Similar to #%d: %s." % (other, why)])
-            calls += 4
+            if notify:
+                for num, other in ((a, b), (b, a)):
+                    self.gh(["issue", "edit", str(num), "-R", repo, "--add-label", "similar"])
+                    self.gh(["issue", "comment", str(num), "-R", repo, "--body", "Similar to #%d: %s." % (other, why)])
+                calls += 4
             self.store.set(job, "at", int(self.now()))
 
 

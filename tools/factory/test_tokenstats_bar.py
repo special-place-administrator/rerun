@@ -50,7 +50,7 @@ class DigestBar(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
         self.now = limits.ts("2026-11-15T12:00:00Z")
 
     def put(self, n, state, at, **extra):
@@ -61,7 +61,7 @@ class DigestBar(unittest.TestCase):
     def fire(self, job, stage, run, tin, tout):
         fid = self.st.intent(job, "", stage, at="2026-11-15T09:30:00Z")
         self.st.fired(fid, run)
-        self.st.close_run(run, "done", tokens_in=tin, tokens_out=tout)
+        self.st.close_fire(fid, run, "done", tokens_in=tin, tokens_out=tout)
 
     def test_the_digest_carries_the_bar_from_the_store(self):
         self.put(1, "queued", "08:00:00")

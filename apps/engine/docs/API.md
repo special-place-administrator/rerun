@@ -447,9 +447,15 @@ Request:
 { "sessionId": "optional-existing-session", "message": "Write hello.txt in your workspace", "connectionId": "abc...", "model": "opus" }
 ```
 
-`connectionId` and `model` override the agent's default for this turn only; omit them to run on
-what `config.json` carries. A connection that cannot serve the model is not silently substituted
-here — that repair only happens for automations.
+`connectionId` and `model` override the agent's default for this turn only. An explicit connection
+is not replaced with another connection. With only `connectionId`, the engine selects a supported
+model on it; with both fields, the model must be supported after applying the workspace plan.
+
+Account API sends (`source: "api"`) pinned to a known rejected connection return HTTP 503 with
+`code: "no_usable_connection"` before creating a run. Connection inventory reports rejected
+credentials as `connected: false, credentialRejected: true`. If the provider rejects a turn that
+has already been accepted, the turn fails on that connection; the engine does not replay it on
+another provider.
 
 Returns an **SSE stream** (AI SDK UI message stream protocol). The new/used session id is in the `x-session-id` response header. Event lines look like:
 

@@ -8,6 +8,7 @@ import { resolveInWorkspace } from '../sandbox.js'
 import { CLI_PROVIDERS, modelFor, type ModelOverride } from '../../agents/providers.js'
 import { modelSeesImages, opencodeVisionModel } from '../../agents/opencode.js'
 import { ensureCliAuth } from '../../connections/cli-auth.js'
+import { trustRefusal } from '../../agents/everos-allowlist.js'
 import { deadlineSignal, raceAbort } from '../../lib/abort.js'
 import type { RunContext } from '../../runtime/context.js'
 
@@ -66,6 +67,10 @@ export function visionTools(ctx: RunContext, timeoutMs = VISION_TIMEOUT_MS): Too
                 if (!existsSync(target)) return `Image not found: ${imagePath}`
                 const mediaType = MEDIA_TYPES[extname(imagePath).toLowerCase()]
                 if (!mediaType) return `Unsupported image type: ${imagePath}`
+                if (CLI_PROVIDERS.has(ctx.agent.resolved.provider)) {
+                    const blocked = await trustRefusal(ctx.agent)
+                    if (blocked) return blocked
+                }
                 let messages: ModelMessage[]
                 try {
                     messages = await imageMessages(ctx, target, mediaType, prompt)

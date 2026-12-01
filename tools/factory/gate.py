@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-import fnmatch, json, os, re, subprocess, sys
+import fnmatch, json, os, re, sqlite3, subprocess, sys
+from contextlib import closing
+from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import publication
+import publish
+import trigger
+import authors
 import cutshape
 import factory as F
 
 GH = F.GH
 TESTF = cutshape.TESTF
-REVIEW_RE = re.compile(r"^\s*Review (ACCEPT|REJECT) @([0-9a-f]{8}): ([A-Za-z][A-Za-z0-9_-]*) (ACCEPT|REJECT)\b")
+REVIEW_RE = re.compile(r"^\s*Review (ACCEPT|REJECT) @([0-9a-f]{40}): ([A-Za-z][A-Za-z0-9_-]*) (\1) @\2:")
 ANSI = re.compile(r"(?:\x1b|\^\[)\[[0-9;]*m")
 
 
@@ -15,6 +21,26 @@ LAST = {}
 
 class NoAnswer(Exception):
     pass
+
+
+def reviewer_identity(user, role):
+    try:
+        principals = json.loads(os.environ.get('FACTORY_REVIEWER_IDS', '{}'))
+    except ValueError as e:
+        raise NoAnswer('invalid reviewer principal configuration') from e
+    if not isinstance(principals, dict) or not all(re.fullmatch('[A-Z][A-Z0-9_-]*', key) and
+            type(uid) is int and uid > 0 for key, uid in principals.items()) or len(set(principals.values())) != len(principals):
+        raise NoAnswer('invalid reviewer principal configuration')
+    return (isinstance(user, dict) and type(user.get('id')) is int and user['id'] == principals.get(role.upper())
+            and user.get('type') in ('User', 'Bot') and bool(user.get('login')) and not authors.is_factory({'user': user}))
+
+
+def authenticated_review(comment, head):
+    match = REVIEW_RE.match(comment.get('body') or '')
+    if (not match or match[2] != head or not reviewer_identity(comment.get('user'), match[3])
+            or not comment.get('created_at') or comment.get('updated_at') != comment['created_at']):
+        return None
+    return match
 
 
 def gh_json(path, paginate=False, jq=".[]"):
@@ -231,13 +257,59 @@ def chunk_limits(full, n, jobrepo, jobn, ids):
     return why
 
 
-RECEIPT_RE = re.compile(r"^\s*Receipt (\w+): done-test (\w+) \(base exit (-?\d+), head exit (-?\d+)\)\s*$", re.M)
+def recorded_receipt(job):
+    path = os.environ.get('FACTORY_PUBLICATION_DB')
+    if path is None:
+        from runner_loop import store_path
+        path = store_path(trigger.load_config())
+    if not os.path.isabs(path):
+        raise NoAnswer('publication receipt requires an absolute runner ledger path')
+    with closing(sqlite3.connect(Path(path).as_uri() + '?mode=ro', uri=True)) as db:
+        def record(key):
+            row = db.execute('SELECT v FROM kv WHERE job=? AND k=?', (job, key)).fetchone()
+            if row is None:
+                raise NoAnswer('publication receipt missing from runner ledger')
+            return row[0]
+
+        db.execute('BEGIN')
+        op = publication.load(record(publication.KEY))
+        fire = op['fire']
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM fires WHERE job=? AND id=? AND stage='build' AND status IN ('running','done')",
+                         (job, fire['id'])).fetchone()
+        if (row is None or not row['dispatch_key'] or not row['run_id'] or type(fire['id']) is not int
+                or publication.owner(row) != fire):
+            raise NoAnswer('publication receipt does not match its original build fire')
+        return op, json.loads(record('receipt:' + fire['chunk']))
 
 
-def receipts(body, ref):
-    if not re.fullmatch(r"factory/job-\d+", ref or ""):
-        return {}
-    return {c: (v == "ok" and int(h) == 0, int(b) != 0) for c, v, b, h in RECEIPT_RE.findall(body or "")}
+def publication_receipt(full, n, pr):
+    ref = pr['head']['ref']
+    expected = os.environ.get('GATE_PUBLICATION')
+    if expected is None and not ref.startswith('factory/job-') and '<!-- factory-publication:' not in (pr.get('body') or ''):
+        return None
+    branch = re.fullmatch(r'factory/job-([0-9]+)-[0-9a-f]{32}', ref)
+    if not branch:
+        raise NoAnswer('publication receipt requires the recorded one-shot branch')
+    job = branch[1]
+    try:
+        op, test = recorded_receipt(job)
+        if (op['phase'] not in ('published', 'status_attempted', 'gated') or op['fire']['job'] != job
+                or not re.fullmatch(r'\w+', op['fire']['chunk']) or not all(publication.oid(op[k]) for k in ('base', 'sha', 'tree'))
+                or not all(type(op[k]) is int and op[k] > 0 for k in ('number', 'pr_id', 'actor_id'))
+                or (expected is not None and json.loads(expected) != op)
+                or op['repo'] != full or str(op['number']) != str(n)):
+            raise NoAnswer('publication receipt has no matching journaled operation')
+        if (type(pr['user']['id']) is not int or not publication.pr_matches(pr, op)
+                or pr['base']['sha'] != op['base'] or pr['state'] != 'open' or pr.get('draft') is not False or pr.get('merged_at')
+                or op['body'] != publish.handoff(op)):
+            raise NoAnswer('publication receipt does not match the current PR')
+        if (type(test['base']) is not int or not 0 < test['base'] < 126 or type(test['head']) is not int or test['head'] != 0
+                or test['verdict'] != 'ok' or json.dumps(test, sort_keys=True) != json.dumps(op['test'], sort_keys=True)):
+            raise NoAnswer('publication receipt does not confirm the recorded done-test')
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise NoAnswer('unreadable publication receipt in runner ledger') from e
+    return op
 
 
 def _list(x):
@@ -301,6 +373,11 @@ def ledger_builders(full, jobrepo, jobn, ids, ref):
 def gate(repo, n):
     full = F.repo_full(repo)
     pr = gh_json("repos/%s/pulls/%s" % (full, n))
+    if not isinstance(pr, dict):
+        raise NoAnswer("unreadable pull request")
+    op = publication_receipt(full, n, pr)
+    revision = op['base'] if op else None
+
     head = pr["head"]["sha"]
     s8 = head[:8]
     files = gh_json("repos/%s/pulls/%s/files?per_page=100" % (full, n), paginate=True)
@@ -329,13 +406,9 @@ def gate(repo, n):
     put("CI_GREEN", st == "GREEN", "%s: %d check-runs on %s, e.g. %s" % (st, len(cs), s8, cs[0]["url"] if cs else "none"))
 
     dt = fld.get("done-test")
-    jobpr = re.fullmatch(r"factory/job-\d+", pr["head"]["ref"]) is not None
-    rc = receipts(pbody, pr["head"]["ref"])
-    want = ids or sorted(rc)
-    if jobpr:
-        for i, (key, what) in enumerate((("DONE_TEST", "done-test"), ("FAIL_BEFORE", "fail-before"))):
-            bad = [c for c in want if not rc.get(c, (False, False))[i]]
-            put(key, want and not bad, ("%s receipt ok for chunk %s" % (what, ", ".join(want))) if want and not bad else "no %s receipt line that holds for chunk: %s" % (what, ", ".join(bad) or "none named"))
+    if op:
+        put('DONE_TEST', True, 'done-test receipt: head exit 0 for chunk ' + op['fire']['chunk'])
+        put('FAIL_BEFORE', True, 'fail-before receipt: base exit %d for chunk %s' % (op['test']['base'], op['fire']['chunk']))
     elif idconf:
         put("DONE_TEST", False, "chunk id mismatch: " + idconf)
     elif not dt:
@@ -362,7 +435,7 @@ def gate(repo, n):
 
     tfiles = [f["filename"] for f in files if f["status"] in ("added", "modified") and (re.search(TESTF, f["filename"]) or inline_rust_test(f))]
     commits = [c["sha"] for c in gh_json("repos/%s/pulls/%s/commits?per_page=100" % (full, n), paginate=True) if c["sha"] != head]
-    if jobpr:
+    if op:
         pass
     elif not tfiles:
         put("FAIL_BEFORE", False, "PR touches no test file: nothing that failed before")
@@ -394,11 +467,13 @@ def gate(repo, n):
     builder = (fld.get("builder") or "").strip().lower() or None
     builders, unbound = ([builder] if builder else []), None
     if m and not mb:
-        builders, unbound = ledger_builders(full, jobrepo, jobn, ids, pr["head"]["ref"])
+        builders, unbound = ledger_builders(full, jobrepo, jobn, ids, pr['head']['ref'])
         builder = builders[0] if builders else None
     roster_err, ro = None, None
     try:
         ro = F.base_roster(full)
+        if revision is not None and F.base_roster(full, revision) != ro:
+            raise F.RosterError('target revision and repository review policy differ')
     except F.RosterError as e:
         roster_err = str(e)
     for f in files:
@@ -420,8 +495,8 @@ def gate(repo, n):
         need.add("ADA")
     verdict, refused = {}, []
     for cm in sorted(gh_json("repos/%s/issues/%s/comments?per_page=100" % (full, n), paginate=True), key=lambda c: c["created_at"]):
-        mm = REVIEW_RE.match(cm.get("body") or "")
-        if mm and mm.group(2) == s8:
+        mm = authenticated_review(cm, head)
+        if mm:
             if mm.group(3).lower() in builders and mm.group(4) == "ACCEPT":
                 refused.append(mm.group(3).upper())
                 continue
@@ -479,7 +554,7 @@ def gate(repo, n):
     for k, v in res.items():
         print("%s %s %s" % (k, "PASS" if v["ok"] else "FAIL", v["receipt"]))
     os.makedirs(F.STATE + "/gate", exist_ok=True)
-    json.dump({"repo": full, "pr": int(n), "head": head, "verdict": "FAIL" if failed else "PASS", "checks": res},
+    json.dump({"repo": full, "pr": int(n), "head": head, "base": pr.get("base", {}).get("sha"), "verdict": "FAIL" if failed else "PASS", "checks": res},
               open(F.STATE + "/gate/%s-%s-%s.json" % (F.folder(full), n, head), "w"), indent=1)
     return 3 if failed else 0
 
@@ -505,7 +580,7 @@ NOTE_MAX = 60000
 
 def review(a):
     if len(a) < 3 or a[2] not in ("ACCEPT", "REJECT") or "--as" not in a or "--note" not in a:
-        print("usage: review <repo> <PR> ACCEPT|REJECT --as <NAME> --note '<text>' [--sha <head commit you read>]")
+        print("usage: review <repo> <PR> ACCEPT|REJECT --as <NAME> --note '<text>' --sha <full head commit you read>")
         return 2
     full, n = F.repo_full(a[0]), a[1].lstrip("#")
     name = a[a.index("--as") + 1].upper()
@@ -513,18 +588,23 @@ def review(a):
     if not re.fullmatch(r"[A-Z][A-Z0-9_-]*", name):
         print("--as must be a name like LINUS, BRUCE")
         return 2
-    read = None
-    if "--sha" in a:
-        read = (a[a.index("--sha") + 1:] or [""])[0].lower()
-        if not re.fullmatch(r"[0-9a-f]{7,40}", read):
-            print("--sha must be the 7 to 40 hex characters of the head commit you read")
-            return 2
+    if "--sha" not in a:
+        print("--sha must name the full head commit you reviewed")
+        return 2
+    read = (a[a.index("--sha") + 1:] or [""])[0].lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", read):
+        print("--sha must be the 40 hex characters of the head commit you read")
+        return 2
     pr = gh_json("repos/%s/pulls/%s" % (full, n))
-    if read and not pr["head"]["sha"].startswith(read):
+    if not isinstance(pr, dict):
+        raise NoAnswer("unreadable pull request")
+    if read != pr["head"]["sha"]:
         print("REFUSED: PR head is now %s, you read %s. Read the new head and review again. Nothing posted." % (pr["head"]["sha"][:8], read[:8]))
         return 2
-    s8 = pr["head"]["sha"][:8]
-    body = "Review %s @%s: %s %s @%s: %s" % (a[2], s8, name, a[2], s8, note)
+    if not reviewer_identity(gh_json('user'), name):
+        print("REFUSED: the authenticated account is not the assigned reviewer. Nothing posted.")
+        return 2
+    body = "Review %s @%s: %s %s @%s: %s" % (a[2], read, name, a[2], read, note)
     r = subprocess.run([GH, "pr", "comment", n, "-R", full, "--body", body], capture_output=True, text=True)
     if r.returncode:
         print("review not posted: " + (r.stderr or r.stdout)[-200:])

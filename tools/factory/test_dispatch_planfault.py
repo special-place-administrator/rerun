@@ -76,6 +76,17 @@ class Flow(P.ProofBase):
         self.assertIn("#42", sent[0][1])
         self.assertEqual(self.data()["replans"], 1)
 
+    def test_a_plan_proof_is_labelled_factory_plan_and_names_the_review(self):
+        self.to_proving()
+        self.w.finish("r2", lines(2, 4) + "\nPROOF: FAIL @abcdef1: 2, 4")
+        self.tick(2)
+        self.assertEqual(self.state(), "returned")
+        edit = self.w.edits(5)[0]
+        self.assertEqual(edit[-1], "factory-plan")
+        self.assertIn(["--remove-label", "factory"], [edit[k:k + 2] for k in range(len(edit))])
+        self.assertIn("Found by R2 in the proof of pull request #42 at abcdef1.", self.w.issue(5)["comments"][-1])
+        self.assertEqual(len(self.planner_sends()), 1)
+
     def test_a_plan_proof_in_round_two_is_returned_not_rejected(self):
         self.to_proving()
         self.w.finish("r2", "PROOF: FAIL @abcdef1: 4, 5")

@@ -20,7 +20,7 @@ class Rework(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
         self.n = 0
 
     def job(self, n, state="merged", dev="green", at="2026-11-16T09:00:00Z", parent=None):
@@ -31,7 +31,7 @@ class Rework(unittest.TestCase):
         run = "run%d" % self.n
         fid = self.st.intent(str(job), "", stage, model=model, at="2026-11-16T10:00:00Z")
         self.st.fired(fid, run)
-        self.st.close_run(run, "done", at="2026-11-16T10:00:00Z", tokens_in=tin, tokens_out=tout)
+        self.st.close_fire(fid, run, "done", at="2026-11-16T10:00:00Z", tokens_in=tin, tokens_out=tout)
 
     def test_build_and_fix_runs_per_issue_solved_green(self):
         self.job(1)
@@ -145,7 +145,7 @@ class Beat(Base):
         run = "beat%d" % self.n
         fid = self.d.store.intent(str(job), "", stage, model="m", at="2026-11-16T10:00:00Z")
         self.d.store.fired(fid, run)
-        self.d.store.close_run(run, "done", at="2026-11-16T10:00:00Z", tokens_in=1000000, tokens_out=0)
+        self.d.store.close_fire(fid, run, "done", at="2026-11-16T10:00:00Z", tokens_in=1000000, tokens_out=0)
 
     def rework_rows(self):
         return [f for f in self.d.store.failures() if f["kind"] == "rework"]

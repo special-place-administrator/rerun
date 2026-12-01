@@ -58,9 +58,9 @@ describe('toSummary', () => {
         expect(summary).not.toHaveProperty('env')
     })
 
-    it('says when the provider turned the credential away, while it still reads as connected', async () => {
+    it('reports a provider-rejected credential as unusable even when a key is present', () => {
         recordCredentialRejected('cnx-rejected')
-        expect(toSummary(loaded('claude', { CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat-dead' }, 'cnx-rejected'))).toMatchObject({ connected: true, credentialRejected: true })
+        expect(toSummary(loaded('claude', { CLAUDE_CODE_OAUTH_TOKEN: 'synthetic-key' }, 'cnx-rejected'))).toMatchObject({ connected: false, credentialRejected: true })
     })
 
     it('carries the minutes the Claude sign-in has left and whether a renewal is due, never the key file\'s values', () => {

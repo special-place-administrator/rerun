@@ -8,6 +8,7 @@ import { serializeEnv, writeAgentEnv } from './env.js'
 import { writeAgentConfig } from './config-write.js'
 import { defaultSoul } from './soul.js'
 import { resolveConfiguredModel } from './availability.js'
+import { prepareSandboxRoot } from '../datadir/permissions.js'
 
 export type CreateAgentInput = {
     config: Partial<AgentConfig> & { name: string }
@@ -22,6 +23,7 @@ export async function createAgent(input: CreateAgentInput): Promise<LoadedAgent>
     const env = input.keys ?? {}
     serializeEnv(env)
     await mkdir(workspaceDir(id), { recursive: true })
+    await prepareSandboxRoot(workspaceDir(id))
     await mkdir(skillsDir(id), { recursive: true })
     await mkdir(resolve(agentDir(id), 'memory'), { recursive: true })
     const soul = input.soul ?? defaultSoul(config)

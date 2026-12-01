@@ -73,7 +73,11 @@
         "subscriptionOffer.arguments.unplug.label": "Selling point: the subscription can be disconnected at any time.",
         "subscriptionOffer.key.add": "Button: save the pasted API key.",
         "viewSettings.groupByRequired": "Form error of a board view: the user must pick the column whose distinct values become the board's columns.",
-        "newBox.suggestedNames": "Box names offered as chips under the Box name field: a Box groups coworkers by company division. Short, one or two words, title case where the language uses it."
+        "newBox.suggestedNames": "Box names offered as chips under the Box name field: a Box groups coworkers by company division. Short, one or two words, title case where the language uses it.",
+        "engineSandbox.title": "The sandbox is the walled-off space on the workspace machine where coworkers run commands and tools. It is not the trial workspace, which is also called sandbox elsewhere.",
+        "engineSandbox.detail": "{reason} is a technical sentence sent by the machine, in English, shown as it is.",
+        "engineSandbox.checkedAt": "{time} is a date and time, like 1 Dec 2026, 14:05.",
+        "engineSandbox.hints.fallback": "Shown when the machine reports a sandbox problem the app has no specific advice for."
     },
     "account": {
         "emailChangeNeedsCurrentAddress": "This change still has to be confirmed from your current address.",
@@ -503,6 +507,35 @@
             "title": "Remove this server?",
             "description": "Your coworkers stop answering until a server is attached again. Everything they know stays on the machine: attach it again to get them back.",
             "confirm": "Remove"
+        }
+    },
+    "engineSandbox": {
+        "title": "Coworker sandbox",
+        "description": "Where coworkers run commands and tools, kept away from the machine's secrets.",
+        "available": "Ready",
+        "unavailable": "Unavailable",
+        "checking": "Checking…",
+        "unknown": "Unknown",
+        "availableDescription": "Coworkers can run commands and tools on this machine.",
+        "checkedAt": "Checked {time}",
+        "detail": "Details: {reason}",
+        "errors": {
+            "network": "Couldn't reach the machine to check the sandbox. It may be restarting, try again in a moment.",
+            "auth": "You are not allowed to see the sandbox status. Sign in again, or ask an admin of this workspace.",
+            "server": "The machine sent an answer the app does not understand. Try again in a moment, or update the engine.",
+            "noMachine": "This workspace has no machine yet."
+        },
+        "hints": {
+            "selftest_pending": "The machine has not tested the sandbox yet. This takes a moment after it starts.",
+            "selftest_running": "The machine is testing the sandbox. This takes a moment after it starts.",
+            "launcher_missing": "The sandbox program is missing from the machine. Update the engine image.",
+            "launcher_refused": "The machine did not let the sandbox start. Run the engine container with the settings from its install guide.",
+            "selftest_failed": "The sandbox test failed. Restart the machine to test it again, and update the engine if it keeps failing.",
+            "coworker_absent": "The coworker user is missing from the engine image. Update the engine image.",
+            "permissions_not_prepared": "The machine has not finished preparing its file permissions. Restart it to finish.",
+            "secrets_visible": "The sandbox could still read the machine's secrets, so it stays off. Update the engine and restart the machine.",
+            "data_dir_unsupported": "The engine's data folder is not at /data. Mount the data volume at /data and restart the machine.",
+            "fallback": "Coworkers cannot run commands or tools on this machine right now. Restart the machine, or update the engine."
         }
     },
     "aiProviders": {

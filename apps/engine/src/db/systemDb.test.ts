@@ -118,13 +118,13 @@ describe('run lineage migration', () => {
         expect(columns).toEqual(expect.arrayContaining(LINEAGE))
         const indexSql = "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'runs_agent_job_started_idx'"
         expect((await first.client.execute(indexSql)).rows).toHaveLength(1)
-        expect(await sqliteVersion(first.client)).toBe(10)
+        expect(await sqliteVersion(first.client)).toBe(12)
         closeSystemDb('v4')
 
         const second = await getSystemDb('v4')
         expect(await columnsOf('v4', 'runs')).toEqual(columns)
         expect((await second.client.execute(indexSql)).rows).toHaveLength(1)
-        expect(await sqliteVersion(second.client)).toBe(10)
+        expect(await sqliteVersion(second.client)).toBe(12)
     })
 })
 
@@ -144,7 +144,7 @@ describe('run goal migration', () => {
         const row = (await first.client.execute("SELECT goal_json, goal_state, goal_turns, goal_verdicts_json FROM runs WHERE id = 'r1'")).rows[0]
         expect([row.goal_json, row.goal_state, row.goal_turns, row.goal_verdicts_json]).toEqual([null, null, null, null])
         await expect(first.client.execute("UPDATE runs SET goal_state = 'bogus' WHERE id = 'r1'")).rejects.toThrow()
-        expect(await sqliteVersion(first.client)).toBe(10)
+        expect(await sqliteVersion(first.client)).toBe(12)
         expect(SYSTEM_DB_MIGRATIONS.find(step => step.version === 6)).toMatchObject({ version: 6, id: 'run-goal' })
         closeSystemDb('v5goal')
         expect(await columnsOf('v5goal', 'runs')).toEqual(columns)
@@ -164,7 +164,7 @@ describe('run compactions migration', () => {
         expect(columns).toEqual(expect.arrayContaining(['compactions', 'compact_summary_chars', 'compact_at_tokens']))
         const row = (await first.client.execute('SELECT compactions, compact_summary_chars, compact_at_tokens FROM runs WHERE id = \'r1\'')).rows[0]
         expect([row.compactions, row.compact_summary_chars, row.compact_at_tokens]).toEqual([null, null, null])
-        expect(await sqliteVersion(first.client)).toBe(10)
+        expect(await sqliteVersion(first.client)).toBe(12)
         expect(SYSTEM_DB_MIGRATIONS.find(step => step.version === 9)).toMatchObject({ version: 9, id: 'run-compactions' })
         closeSystemDb('v8c')
         expect(await columnsOf('v8c', 'runs')).toEqual(columns)
@@ -184,10 +184,41 @@ describe('run handover migration', () => {
         expect(columns).toContain('handover_path')
         const row = (await first.client.execute("SELECT handover_path FROM runs WHERE id = 'r1'")).rows[0]
         expect(row.handover_path).toBeNull()
-        expect(await sqliteVersion(first.client)).toBe(10)
-        expect(SYSTEM_DB_MIGRATIONS.at(-1)).toMatchObject({ version: 10, id: 'run-handover' })
+        expect(await sqliteVersion(first.client)).toBe(12)
+        expect(SYSTEM_DB_MIGRATIONS.find(step => step.version === 10)).toMatchObject({ version: 10, id: 'run-handover' })
         closeSystemDb('v9h')
         expect(await columnsOf('v9h', 'runs')).toEqual(columns)
+    })
+})
+
+describe('run error code migration', () => {
+    it('keeps legacy errors readable without assigning them a code', async () => {
+        const agent = 'v10error'
+        mkdirSync(agentDataDir(agent), { recursive: true })
+        const old = createClient({ url: `file:${systemDbPath(agent)}` })
+        await migrateSqlite(old, SYSTEM_DB_MIGRATIONS.filter(step => step.version <= 10), systemDbPath(agent))
+        await old.execute("INSERT INTO runs (id, agent_id, session_id, started_at, status, error) VALUES ('r1', 'v10error', 's', 'x', 'error', 'legacy failure')")
+        old.close()
+
+        const { client } = await getSystemDb(agent)
+        expect((await client.execute("SELECT status, error, error_code FROM runs WHERE id = 'r1'")).rows[0]).toMatchObject({
+            status: 'error', error: 'legacy failure', error_code: null,
+        })
+        closeSystemDb(agent)
+    })
+})
+
+describe('terminal output migration', () => {
+    it('leaves completed runs from version 11 without a terminal receipt', async () => {
+        const agent = 'v11output'
+        mkdirSync(agentDataDir(agent), { recursive: true })
+        const old = createClient({ url: `file:${systemDbPath(agent)}` })
+        await migrateSqlite(old, SYSTEM_DB_MIGRATIONS.filter(step => step.version <= 11), systemDbPath(agent))
+        await old.execute("INSERT INTO runs (id, agent_id, session_id, started_at, status) VALUES ('r1', 'v11output', 's', 'x', 'done')")
+        old.close()
+        const { client } = await getSystemDb(agent)
+        expect((await client.execute("SELECT final_output FROM runs WHERE id = 'r1'")).rows[0].final_output).toBeNull()
+        closeSystemDb(agent)
     })
 })
 

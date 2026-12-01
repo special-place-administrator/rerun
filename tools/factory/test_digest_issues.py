@@ -16,7 +16,7 @@ class Issues(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def test_an_empty_ledger_counts_zero(self):
         self.assertEqual(digest.build(self.st, CFG, NOW)["issues"],

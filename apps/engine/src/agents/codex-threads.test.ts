@@ -18,6 +18,10 @@ describe('codexThreadToResume', () => {
         expect(codexThreadToResume('agent', 'session', 'cnx-a', 'msg-3')).toBeUndefined()
     })
 
+    it('does not resume a thread from the previous sign-in home', () => {
+        expect(codexThreadToResume('agent', 'session', 'cnx-a', 'msg-2', 'replacement')).toBeUndefined()
+    })
+
     it('starts over on another connection', () => {
         expect(codexThreadToResume('agent', 'session', 'cnx-b', 'msg-2')).toBeUndefined()
     })

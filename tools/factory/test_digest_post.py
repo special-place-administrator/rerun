@@ -32,7 +32,7 @@ class Post(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def test_first_post_then_throttle_then_edit(self):
         gh = Gh()

@@ -12,14 +12,14 @@ class HeldFirst(unittest.TestCase):
         self.assertEqual([i["number"] for i in got], [3, 1, 2])
 
     def test_the_cut_shape_keeps_the_refused_children(self):
-        r = T.Rig()
+        r = T.Rig(self)
         r.store.set("plan:40", "state", "cut")
         r.station.shape(40, [41, 42, 43], {"42": ["no Run line"], "43": ["no Test file"]})
         self.assertEqual(json.loads(r.store.get_all("plan:40")["held"]), [42, 43])
         self.assertEqual(r.station.held_children(), {42, 43})
 
     def test_a_cut_from_before_this_change_names_its_refused_children_in_its_posted_shape(self):
-        r = T.Rig()
+        r = T.Rig(self)
         r.store.set("plan:1221", "state", "cut")
         r.store.set("plan:1221", "width", "## Cut shape\n\nNot labelled `factory`, refused by the checks: #1578, #1581")
         self.assertEqual(r.station.held_children(), {1578, 1581})
@@ -28,7 +28,7 @@ class HeldFirst(unittest.TestCase):
         saved = list(T.BACKLOG)
         self.addCleanup(T.BACKLOG.__setitem__, slice(None), saved)
         T.BACKLOG[:] = saved + [T.issue(42, "P2", "2026-11-11T00:00:00Z")]
-        r = T.Rig()
+        r = T.Rig(self)
         r.store.set("plan:40", "state", "cut")
         r.store.set("plan:40", "held", json.dumps([42]))
         r.station.once(1)

@@ -40,7 +40,7 @@ PROBES_MAX = 5
 ORDER_LIST_MAX = 50
 ENABLED_MAX = 50
 STATIONS_MAX = 20
-MINIMAL = ("version", "madeAt", "beat", "repo", "jobs", "holds", "pools", "endedToday", "control")
+MINIMAL = ("version", "madeAt", "beat", "repo", "jobs", "holds", "pools", "endedToday", "control", "intent_drain")
 MAX_PLANS = 5
 MAX_RUNS = 8
 

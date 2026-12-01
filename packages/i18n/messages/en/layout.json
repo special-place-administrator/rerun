@@ -133,6 +133,7 @@
         "brainProposals": "{count, plural, one {# proposal to review} other {# proposals to review}}",
         "aiProviders": "AI providers",
         "servers": "Servers",
+        "coworkerSandbox": "Coworker sandbox",
         "billing": "Billing",
         "newWorkspace": "New workspace",
         "templates": "Templates",

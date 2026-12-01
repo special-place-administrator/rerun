@@ -9,6 +9,7 @@ import { codexCommand, codexOffPin, parseCodexVersion } from '../runtime/codex-c
 import { recordCliModels } from './cli-models.js'
 import { ensureCodexAuth, syncCodexAuth } from './codex-auth.js'
 import { planLimitWindowsFromCodex, recordPlanLimits, type CodexRateLimits } from './plan-limits.js'
+import { forInvokedCredential } from './current-connection.js'
 import type { LoadedConnection } from './types.js'
 
 const READ_TIMEOUT_MS = 8000
@@ -22,10 +23,10 @@ export type CodexSession = { rateLimits: CodexRateLimits | null; models: string[
 
 type ModelList = { data?: { id?: unknown; hidden?: unknown }[]; nextCursor?: unknown }
 
-export function readCodexSession(connectionId: string, timeoutMs = READ_TIMEOUT_MS): Promise<CodexSession | null> {
+export function readCodexSession(connectionId: string, timeoutMs = READ_TIMEOUT_MS, generation?: string): Promise<CodexSession | null> {
     return new Promise(resolve => {
         const { cmd, args } = codexCommand()
-        const home = codexHomeDir(connectionId)
+        const home = codexHomeDir(connectionId, generation)
         const child = spawn(cmd, [...args, 'app-server', '--listen', 'stdio://'], {
             stdio: ['pipe', 'pipe', 'ignore'],
             env: { ...childProcessEnv({}), CODEX_HOME: home, RUST_LOG: process.env.RUST_LOG || 'error' },
@@ -85,38 +86,41 @@ export function readCodexSession(connectionId: string, timeoutMs = READ_TIMEOUT_
     })
 }
 
-const inFlight = new Map<string, Promise<void>>()
-const attemptedAt = new Map<string, number>()
+const inFlight = new WeakMap<LoadedConnection, Promise<void>>()
+const attemptedAt = new WeakMap<LoadedConnection, number>()
 
 export function refreshCodexPlanLimits(connection: LoadedConnection | null): Promise<void> {
     if (!connection || connection.config.provider !== 'codex' || !connection.env[CONNECTION_TOKEN_KEY.codex]) return Promise.resolve()
 
-    const pending = inFlight.get(connection.id)
+    const pending = inFlight.get(connection)
     if (pending) return pending
 
-    attemptedAt.set(connection.id, Date.now())
+    attemptedAt.set(connection, Date.now())
     const task = (async () => {
         await ensureCodexAuth(connection)
-        const session = await readCodexSession(connection.id)
+        const update = forInvokedCredential(connection)
+        const session = await readCodexSession(connection.id, READ_TIMEOUT_MS, connection.codexGeneration)
         await syncCodexAuth(connection)
-        recordPlanLimits(connection.id, planLimitWindowsFromCodex(session?.rateLimits ?? null))
-        if (session) recordCliModels(connection.id, session.models, session.version, codexOffPin(session.version))
-        await repairBoxDefault(connection)
+        await update(async current => {
+            recordPlanLimits(current.id, planLimitWindowsFromCodex(session?.rateLimits ?? null))
+            if (session) recordCliModels(current.id, session.models, session.version, codexOffPin(session.version))
+            await repairBoxDefault(current)
+        })
     })()
         .catch(err => logger.warn({ connection: connection.id, err: (err as Error).message }, 'codex plan limits read failed'))
-        .finally(() => inFlight.delete(connection.id))
+        .finally(() => inFlight.delete(connection))
 
-    inFlight.set(connection.id, task)
+    inFlight.set(connection, task)
     return task
 }
 
-export function pendingCodexPlanLimits(connectionId: string): Promise<void> | undefined {
-    return inFlight.get(connectionId)
+export function pendingCodexPlanLimits(connection: LoadedConnection): Promise<void> | undefined {
+    return inFlight.get(connection)
 }
 
 export function refreshStaleCodexPlanLimits(connections: LoadedConnection[]): void {
     for (const connection of connections) {
-        if (Date.now() - (attemptedAt.get(connection.id) ?? 0) < STALE_AFTER_MS) continue
+        if (Date.now() - (attemptedAt.get(connection) ?? 0) < STALE_AFTER_MS) continue
         void refreshCodexPlanLimits(connection)
     }
 }

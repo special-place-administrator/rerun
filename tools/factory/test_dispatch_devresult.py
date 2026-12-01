@@ -118,6 +118,41 @@ class DevResult(Base):
         self.tick()
         self.assertEqual(self.data()["dev_result"], "unproved")
 
+    def test_a_failure_that_was_already_on_the_parent_is_unproved_not_red(self):
+        parent = "beef000011112222"
+        gh = self.w.gh
+
+        def commits(args):
+            a = list(args)
+            if a[0] == "api" and a[1] == "repos/o/r/commits/%s" % SHA:
+                return parent + "\n"
+            return gh(a)
+        self.w.gh = commits
+        self.merged()
+        self.w.workflows[SHA] = [dict(wf("ci", "failure", wid=1), id=77)]
+        self.w.workflows[parent] = [wf("ci", "failure", wid=1)]
+        self.tick(3)
+        self.assertEqual(self.data()["dev_result"], "unproved")
+        self.assertIn("dev was already red at beef000", self.data()["dev_why"])
+        self.assertEqual([c for c in self.w.gh_calls if c[:2] == ["run", "rerun"]], [])
+        self.assertNotIn("dev_rerun", self.data())
+
+    def test_a_failure_that_the_parent_did_not_have_is_still_red(self):
+        parent = "beef000011112222"
+        gh = self.w.gh
+
+        def commits(args):
+            a = list(args)
+            if a[0] == "api" and a[1] == "repos/o/r/commits/%s" % SHA:
+                return parent + "\n"
+            return gh(a)
+        self.w.gh = commits
+        self.merged()
+        self.w.workflows[SHA] = [dict(wf("ci", "failure", wid=1), id=77)]
+        self.w.workflows[parent] = [wf("ci", "success", wid=1)]
+        self.tick(3)
+        self.assertEqual(self.data()["dev_result"], "red")
+
     def test_a_red_result_turns_green_when_the_failed_run_is_run_again(self):
         self.merged()
         self.w.workflows[SHA] = [wf("Factory tools", "failure", wid=2)]

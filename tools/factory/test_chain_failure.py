@@ -26,12 +26,13 @@ class ChainFailure(unittest.TestCase):
     def end_run(self):
         self.r.tick()
         f = self.r.st.running()[0]
-        self.eng.runs[f["run_id"]]["status"] = "done"
+        self.r.evidence = lambda f: ("OK", f["chunk"])
+        self.eng.runs[f["run_id"]].update(status="done", inputTokens=5, outputTokens=2)
         self.r.check(f)
         return f
 
     def test_first_failure_requeues_second_escalates(self):
-        def boom(f):
+        def boom(f, proof):
             raise R.ChainFailed("done-test fail")
         self.r.finish_build = boom
         self.r.st.add_ready("j", "A", paths=["A.py"])

@@ -7,6 +7,21 @@ import test_dispatch_holds as H
 import test_dispatch_renewal as R
 
 
+def openrouter_inventory(dispatcher):
+    inner = dispatcher.account
+
+    def account(tool, args, **kw):
+        got = inner(tool, args, **kw)
+        if tool == "list_ai_connections":
+            got["connections"].append({"id": "api", "provider": "openrouter", "connected": True,
+                                       "credentialRejected": False, "models": ["router-model"]})
+        if tool == "get_agent" and pools.provider_of({"builders": dispatcher.cfg["builders"]}, args["agentId"]) == "openrouter":
+            got["runsOn"] = {"connectionId": "api", "model": "router-model", "followsWorkspaceDefault": False}
+        return got
+
+    dispatcher.account = account
+
+
 class Pools(unittest.TestCase):
     CFG = {"types": {"coder": {"coworkers": [{"id": "c1", "name": "C1", "runs": 1},
                                              {"id": "o1", "name": "O1", "runs": 1, "provider": "openrouter"}]}}}
@@ -47,6 +62,7 @@ class OffTheSubscription(unittest.TestCase):
     def builders(self, provider):
         for b in self.d.cfg["builders"]:
             b["provider"] = provider
+        openrouter_inventory(self.d)
 
     def test_a_plan_week_hold_still_sends_to_a_builder_off_the_subscription_with_its_own_model(self):
         self.make(96)
@@ -56,7 +72,7 @@ class OffTheSubscription(unittest.TestCase):
         self.beat()
         self.assertEqual(self.hold()["kind"], "plan week")
         self.assertEqual(len(self.w.sends), 1)
-        self.assertNotIn("model", self.w.send_args[-1])
+        self.assertEqual((self.w.send_args[-1]["connectionId"], self.w.send_args[-1]["model"]), ("api", "router-model"))
         self.assertNotIn("thinkingLevel", self.w.send_args[-1])
 
     def test_a_plan_week_hold_still_stops_a_builder_on_the_subscription(self):
@@ -103,6 +119,7 @@ class OffTheSubscription(unittest.TestCase):
         self.make_many(94, [R.issue(n) for n in range(5, 11)])
         paid = self.d.cfg["builders"][0]
         paid["provider"] = "openrouter"
+        openrouter_inventory(self.d)
         self.beat()
         self.w.clock += 30
         self.beat()
@@ -137,15 +154,15 @@ class OffTheSubscription(unittest.TestCase):
     def fired_models(self):
         return {r[0] for r in self.d.store.db.execute("SELECT model FROM fires WHERE job='5'").fetchall()}
 
-    def test_the_run_record_and_the_send_name_no_model_off_the_subscription(self):
+    def test_the_run_record_and_send_bind_the_connection_model_off_the_subscription(self):
         self.make(96)
         self.builders("openrouter")
         self.with_a_tier_model()
         self.beat()
         self.w.clock += 30
         self.beat()
-        self.assertEqual(self.fired_models(), {None})
-        self.assertNotIn("model", self.w.send_args[-1])
+        self.assertEqual(self.fired_models(), {"router-model"})
+        self.assertEqual(self.w.send_args[-1]["model"], "router-model")
 
     def test_the_run_record_and_the_send_name_the_tier_model_on_the_subscription(self):
         self.make(10)
@@ -169,12 +186,11 @@ class OffTheSubscription(unittest.TestCase):
 class SpentKey(H.Holds):
     def test_a_spent_key_off_the_subscription_puts_the_job_back_and_pauses_only_that_coworker(self):
         self.make([H.issue(5), H.issue(6)])
+        self.d.cfg["builders"][0]["provider"] = "openrouter"
+        openrouter_inventory(self.d)
         self.d.once()
         agent = self.d.store.get_job("5")["agent"]
         other = self.d.store.get_job("6")["agent"]
-        for b in self.d.cfg["builders"]:
-            if b["id"] == agent:
-                b["provider"] = "openrouter"
         self.spend(agent)
         self.d.once()
         self.assertEqual(self.state(5), "queued")

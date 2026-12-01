@@ -20,13 +20,12 @@ class ResolverFires(Resolving):
         self.tick()
         return self.w.rows("SELECT status, run_id, tokens_in, tokens_out, cache_read, error FROM fires WHERE stage='resolve' ORDER BY id")
 
-    def test_send_without_run_id_closes_lost_at_the_run_limit(self):
+    def test_send_without_run_id_stays_reserved(self):
         def no_run_id(orig, tool, args, **kw):
             out = orig(tool, args, **kw)
             return {} if tool == "send_message" and args["agentId"] == "h1" else out
         rows = self.past_the_limit(wrap=no_run_id)
-        self.assertEqual(rows[0][:2], ("lost", None))
-        self.assertIn("no run id", rows[0][5])
+        self.assertEqual(rows, [("intent", None, 0, 0, None, None)])
 
     def test_run_cancelled_past_the_limit_closes_cancelled_with_its_tokens(self):
         rows = self.past_the_limit(tokens=True)
@@ -40,14 +39,14 @@ class ResolverFires(Resolving):
         rows = self.past_the_limit(wrap=get_run_fails_after_cancel, tokens=True)
         self.assertEqual(rows[0][:5], ("cancelled", "run1", 700, 80, 500))
 
-    def test_run_whose_get_run_keeps_failing_closes_lost(self):
+    def test_run_whose_get_run_keeps_failing_stays_reserved(self):
         def get_run_fails(orig, tool, args, **kw):
             if tool == "get_run" and args["agentId"] == "h1":
                 raise D.Error("account get_run failed: HTTP 404")
             return orig(tool, args, **kw)
         rows = self.past_the_limit(wrap=get_run_fails)
-        self.assertEqual(rows[0][0], "lost")
-        self.assertIn("get_run failed past the run limit", rows[0][5])
+        self.assertEqual(rows, [("running", "run1", 0, 0, None, None)])
+        self.assertEqual(len(self.w.sends), 1)
 
     def test_resolve_send_writes_a_running_fire(self):
         self.tick(2)
@@ -69,12 +68,11 @@ class ResolverFires(Resolving):
         self.tick()
         self.assertEqual(self.fires()[0][5:], ("error", 5, 6, None))
 
-    def test_raised_send_abandons_the_fire(self):
+    def test_raised_send_preserves_the_fire(self):
         self.w.cut_off_next_send = True
         self.tick(2)
         rows = self.w.rows("SELECT status, run_id, error FROM fires WHERE stage='resolve'")
-        self.assertEqual(rows[0][:2], ("lost", None))
-        self.assertIn("TimeoutError", rows[0][2])
+        self.assertEqual(rows, [("intent", None, None)])
 
 
 if __name__ == "__main__":

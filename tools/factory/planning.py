@@ -482,7 +482,12 @@ class Station:
 
     def records(self):
         rows = self.store.db.execute("SELECT job FROM kv WHERE k='state' AND job LIKE 'plan:%'").fetchall()
-        return {int(r[0].split(":")[1]): self.store.get_all(r[0]) for r in rows}
+        records = {int(r[0].split(":")[1]): self.store.get_all(r[0]) for r in rows}
+        for n, row in records.items():
+            if row.get('state') == 'unsent' and row.get('intent') and row.get('agent'):
+                row['state'] = 'sending'
+                self.store.set('plan:%d' % n, 'state', 'sending')
+        return records
 
     def live(self):
         return {n: r for n, r in self.records().items() if r.get("state") in LIVE}
@@ -567,35 +572,32 @@ class Station:
             self.answers()
             self.start()
 
+    def fire_stage(self, row):
+        stage = STAGES.get(row.get('state'))
+        stage = 'plan review' if stage == 'review' else stage
+        return stage if row.get('stage', stage) == stage else None
+
     def poll(self, n, row):
         state = row.get("state")
-        if state == "sending":
-            self.finish(n, "lost", "the send was cut off before a run id was kept")
+        if state == 'sending':
+            job = 'plan:%d' % n
+            fire = stops.interrupted(self.store, job, row, 'plan', self.cfg)
+            if fire and fire['run_id'] and row.get('run') in (None, '', fire['run_id']):
+                state = 'planning' if self.staged() else 'running'
+                self.store.set_many(job, (('run', fire['run_id']), ('state', state)))
             return
-        agent, run = row["agent"], row["run"]
-        got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
-        status = got.get("status")
-        if status == "running":
-            limit = self.cfg.get("clocks", {}).get("run_limit_s", RUN_LIMIT)
-            if self.now() - epoch(row["started"]) <= limit:
-                return
-            cancelled = self.account("cancel_run", {"agentId": agent, "runId": run}) or {}
-            if cancelled.get("wasRunning") is False:
-                got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
-                status = got.get("status")
-                if status == "running":
-                    return
-            else:
-                why = "the %s run passed its limit of %s s" % ("plan" if state not in FAIL_OPEN else state[:-3], limit)
-                self.close(run, "error", got, why)
+        limit = self.cfg.get('clocks', {}).get('run_limit_s', RUN_LIMIT)
+        fid, got = stops.terminal(self.account, self.store, 'plan:%d' % n, row, self.fire_stage(row), self.cfg,
+                                  lambda: self.now() - epoch(row['started']) > limit)
+        if got is None:
+            return
+        if got['status'] != 'done':
+            why = "the %s run ended %s" % ("plan" if state not in FAIL_OPEN else state[:-3], got['status'])
+            if self.close(fid, row, 'error', got, why):
                 self.lost(n, row, got, why)
-                return
-        if status != "done":
-            why = "the %s run ended %s" % ("plan" if state not in FAIL_OPEN else state[:-3], status)
-            self.close(run, "error", got, why)
-            self.lost(n, row, got, why)
             return
-        self.close(run, "done", got)
+        if not self.close(fid, row, 'done', got):
+            return
         if state == "reviewing":
             self.reviewed(n, row, got.get("output"))
             return
@@ -661,11 +663,11 @@ class Station:
 
     def owner_stop(self, log):
         for n, row in self.records().items():
-            if row.get("state") in ENDED or (row.get("state") in LIVE and row.get("run") and not stops.cancel(self.account, self.store, row["agent"], row["run"], log)):
+            if row.get("state") in ENDED or (row.get("state") in LIVE and not stops.cancel(self.account, self.store, "plan:%d" % n, row, log, self.fire_stage(row), self.cfg)):
                 continue
             self.store.set_many("plan:%d" % n, (("why", stops.WHY), ("state", stops.CANCELLED)))
         for n, row in self.live_rechecks().items():
-            if row.get("run") and stops.cancel(self.account, self.store, row["agent"], row["run"], log):
+            if row.get("run") and stops.cancel(self.account, self.store, str(n), row, log, "recheck", self.cfg):
                 self.recheck_result("recheck:%d" % n, stops.CANCELLED, stops.WHY)
 
     def opened_children(self, n):
@@ -734,49 +736,45 @@ class Station:
         agent, copy = got
         job = "recheck:%d" % j["issue"]
         at = stamp(self.now())
-        fire = self.store.intent(str(j["issue"]), "", "recheck", coworker=pools.names(self.cfg).get(agent, agent), at=at)
-        self.store.set_many(job, (("attempt", str(j.get("rechecks"))), ("agent", agent), ("copy", copy),
-                                  ("started", at), ("run", ""), ("fire", fire), ("head", head), ("why", ""), ("state", "sending")))
+        with self.store._tx():
+            fire = self.store.intent(str(j["issue"]), "", "recheck", coworker=pools.names(self.cfg).get(agent, agent), at=at, agent_id=agent)
+            self.store.set_many(job, (("attempt", str(j.get("rechecks"))), ("agent", agent), ("copy", copy),
+                                      ("started", at), ("run", ""), ("fire", fire), ("head", head), ("why", ""), ("state", "sending")))
         args = {"agentId": agent, "message": recheck_brief(self.repo, j, head), "waitSeconds": 1,
                 "goal": {"lastLineForms": RECHECK_GOAL, "turnLimit": 3}}
         args.update(self.model("recheck") or {})
         try:
-            result = self.account("send_message", args)
-        except Exception as e:
-            rid = self.try_adopt(j["issue"], agent, at)
-            if not rid:
+            rid = stops.send(self.account, args)
+        except stops.Refused as e:
+            with self.store._tx():
                 self.store.abandon(fire, str(e)[:200])
-                self.recheck_result(job, "fresh", "the recheck was not sent (%s): the job builds on what it has" % str(e)[:150])
-                return True
-            result = {"runId": rid}
-        self.store.fired(fire, result["runId"])
-        self.store.set_many(job, (("run", result["runId"]), ("state", "running")))
+                self.recheck_result(job, "fresh", "the recheck was refused before execution")
+            return True
+        if not rid:
+            return True
+        self.running_as(job, fire, rid, "recheck", "running")
         return True
 
     def poll_recheck(self, n, row):
         job = "recheck:%d" % n
-        if row.get("state") == "sending":
-            rid = self.try_adopt(n, row["agent"], row["started"])
-            if not rid:
-                self.recheck_result(job, "fresh", "the recheck send was cut off: the job builds on what it has")
+        if row.get('state') == 'sending':
+            fire = stops.interrupted(self.store, str(n), row, 'recheck', self.cfg)
+            if not fire or not fire['run_id'] or row.get('run') not in (None, '', fire['run_id']):
                 return
-            self.store.fired(row["fire"], rid)
-            self.store.set_many(job, (("run", rid), ("state", "running")))
-            row = dict(row, run=rid)
-        got = self.account("get_run", {"agentId": row["agent"], "runId": row["run"]}) or {}
-        status = got.get("status")
-        if status == "running":
-            limit = self.cfg.get("clocks", {}).get("run_limit_s", RUN_LIMIT)
-            if self.now() - epoch(row["started"]) > limit:
-                self.account("cancel_run", {"agentId": row["agent"], "runId": row["run"]})
-                self.close(row["run"], "error", got, "the recheck run passed its limit of %s s" % limit)
-                self.recheck_result(job, "fresh", "the recheck passed its time limit: the job builds on what it has")
+            row = dict(row, run=fire['run_id'], state='running')
+            self.store.set_many(job, (('run', row['run']), ('state', 'running')))
+        limit = self.cfg.get('clocks', {}).get('run_limit_s', RUN_LIMIT)
+        fid, got = stops.terminal(self.account, self.store, str(n), row, 'recheck', self.cfg,
+                                  lambda: self.now() - epoch(row['started']) > limit)
+        if got is None:
             return
-        if status != "done":
-            self.close(row["run"], "error", got, "the recheck run ended %s" % status)
-            self.recheck_result(job, "fresh", "the recheck run ended %s: the job builds on what it has" % status)
+        status = got['status']
+        if status != 'done':
+            if self.close(fid, row, 'error', got, 'the recheck run ended %s' % status):
+                self.recheck_result(job, 'fresh', 'the recheck run ended %s: the job builds on what it has' % status)
             return
-        self.close(row["run"], "done", got)
+        if not self.close(fid, row, 'done', got):
+            return
         found = RECHECKED.findall(got.get("output") or "")
         if not found:
             self.recheck_result(job, "fresh", "the recheck gave no FRESH:, CORRECTED: or BLOCKED: line: the job builds on what it has")
@@ -886,31 +884,27 @@ class Station:
         message = review_brief(item, self.repo, plan, round_no, earlier, notes.diff(row.get("reviewed_text") or "", plan) if earlier else "",
                                lens=lens, checks=checks, only=only)
         at = stamp(self.now())
-        fire = self.store.intent(job, "", "plan review", coworker=pools.names(self.cfg).get(agent, agent), at=at)
-        self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("run", ""), ("fire", fire)))
+        with self.store._tx():
+            fire = self.store.intent(job, "", "plan review", coworker=pools.names(self.cfg).get(agent, agent), at=at, agent_id=agent)
+            self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("run", ""), ("fire", fire),
+                                      ("stage", "plan review"), ("state", "reviewing")))
         args = {"agentId": agent, "message": self.noted(job, message, "review"), "waitSeconds": 1, "goal": {"lastLineForms": REVIEW_GOAL, "turnLimit": 3}}
         args.update(self.model("review_plan") or {})
         try:
-            result = self.account("send_message", args)
-        except Exception as e:
-            rid = self.try_adopt(n, agent, at)
-            if rid:
-                self.running_as(job, fire, rid, "plan review", "reviewing")
-                return
-            self.store.abandon(fire, str(e)[:200])
-            self.stopped(n, dict(self.store.get_all(job), state="reviewing"), "the review was not sent (%s)" % str(e)[:150])
+            rid = stops.send(self.account, args)
+        except stops.Refused as e:
+            with self.store._tx():
+                self.store.abandon(fire, str(e)[:200])
+                self.stopped(n, dict(self.store.get_all(job), state="reviewing"), "review refused before execution")
             return
-        self.running_as(job, fire, result["runId"], "plan review", "reviewing")
-
-    def try_adopt(self, n, agent, at):
-        try:
-            return self.adopt(n, agent, at)
-        except Exception:
-            return None
+        if not rid:
+            return
+        self.running_as(job, fire, rid, "plan review", "reviewing")
 
     def running_as(self, job, fire, rid, stage, state):
-        self.store.fired(fire, rid)
-        self.store.set_many(job, (("handover", ""), ("run", rid), ("stage", stage), ("state", state)))
+        with self.store._tx():
+            self.store.fired(fire, rid)
+            self.store.set_many(job, (("handover", ""), ("run", rid), ("stage", stage), ("state", state)))
 
     def reviewed(self, n, row, out):
         job = "plan:%d" % n
@@ -1089,23 +1083,23 @@ class Station:
         job = "plan:%d" % n
         faulty = json.loads(row.get("repair") or "{}")
         at = stamp(self.now())
-        fire = self.store.intent(job, "", "repair", coworker=pools.names(self.cfg).get(agent, agent), at=at)
-        self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("run", ""), ("fire", fire),
-                                  ("repair_tries", str(int(row.get("repair_tries") or 0) + 1))))
+        with self.store._tx():
+            fire = self.store.intent(job, "", "repair", coworker=pools.names(self.cfg).get(agent, agent), at=at, agent_id=agent)
+            self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("run", ""), ("fire", fire),
+                                      ("repair_tries", str(int(row.get("repair_tries") or 0) + 1)), ("stage", "repair"), ("state", "repairing")))
         args = {"agentId": agent, "message": self.noted(job, repair_brief(self.repo, n, faulty), "repair"), "waitSeconds": 1,
                 "goal": {"lastLineForms": REPAIR_GOAL, "turnLimit": 3}}
         args.update(self.model("repair", "small") or {})
         try:
-            result = self.account("send_message", args)
-        except Exception as e:
-            rid = self.try_adopt(n, agent, at)
-            if rid:
-                self.running_as(job, fire, rid, "repair", "repairing")
-                return
-            self.store.abandon(fire, str(e)[:200])
-            self.after_repair(n, self.store.get_all(job), str(e)[:200])
+            rid = stops.send(self.account, args)
+        except stops.Refused as e:
+            with self.store._tx():
+                self.store.abandon(fire, str(e)[:200])
+                self.after_repair(n, self.store.get_all(job), "repair refused before execution")
             return
-        self.running_as(job, fire, result["runId"], "repair", "repairing")
+        if not rid:
+            return
+        self.running_as(job, fire, rid, "repair", "repairing")
 
     def repaired(self, n, row, out):
         found = REPAIRED.findall(out or "")
@@ -1136,12 +1130,13 @@ class Station:
         except Exception:
             pass
 
-    def close(self, run, status, got, why=None):
+    def close(self, fid, row, status, got, why=None):
+        run = row["run"]
         counts = tokens(got)
         if counts is None:
             log(run, "token counts unknown: left at 0")
             counts = {}
-        self.store.close_run(run, status, error=None if why is None else why[:200], **counts)
+        return self.store.close_fire(fid, run, status, error=None if why is None else why[:200], **counts)
 
     def finish(self, n, state, why):
         job = "plan:%d" % n
@@ -1215,15 +1210,21 @@ class Station:
             self.held = held
         reset = False
         for i in issues:
+            rec = records.get(i['number']) or {}
+            if rec.get('state') in LIVE and not rec.get('run'):
+                continue
             if REPLAN in names(i) and self.again(i, records.get(i["number"])):
                 reset = True
         if reset:
             records = self.records()
+        for i in issues:
+            if records.get(i['number'], {}).get('state') == 'preflight':
+                i['labels'] = [label for label in i.get('labels', []) if label.get('name') != LABEL]
         for item in unplanned(issues, self.held_children()):
             if room <= 0:
                 break
             n = item["number"]
-            if n in records and records[n].get("state") != "unsent":
+            if n in records and records[n].get("state") not in ("unsent", "preflight"):
                 continue
             if self.open_children(n):
                 continue
@@ -1236,7 +1237,12 @@ class Station:
                 got = pools.pick_copy(self.cfg, "planner", running)
             if got is None:
                 break
-            self.send(item, got, records.get(n))
+            row = records.get(n) or {}
+            if row.get('state') == 'preflight':
+                self.send(item, got, row, row.get('sent_retry'), row.get('sent_review'),
+                          json.loads(row.get('sent_answers') or '[]'), row.get('sent_cut_notes'))
+            else:
+                self.send(item, got, row)
             room -= 1
 
     def again(self, item, row):
@@ -1283,8 +1289,8 @@ class Station:
         return pools.pick_copy(self.cfg, "planner", self.running(), exclude=other)
 
     def advance(self, waiting):
-        steps = {"planned": self.after_plan, "replan": self.replan, "revise": self.revise, "repair": self.repair, "resend": self.resend}
-        for state in ("planned", "replan", "revise", "repair", "resend"):
+        steps = {"planned": self.after_plan, "replan": self.replan, "revise": self.revise, "repair": self.repair, "resend": self.resend, "staged_preflight": self.resend}
+        for state in steps:
             for n in sorted(k for k, v in waiting.items() if v == state):
                 if self.parallel - len(self.live()) <= 0:
                     return
@@ -1307,8 +1313,10 @@ class Station:
         names = pools.names(self.cfg)
         at = stamp(self.now())
         item = {"number": n, "title": row.get("title", "")}
-        fire = self.store.intent(job, "", "cut", coworker=names.get(agent, agent), at=at)
-        self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("run", ""), ("fire", fire), ("cut_text", plans[-1])))
+        with self.store._tx():
+            fire = self.store.intent(job, "", "cut", coworker=names.get(agent, agent), at=at, agent_id=agent)
+            self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("run", ""), ("fire", fire), ("cut_text", plans[-1]),
+                                      ("stage", "cut"), ("state", "cutting")))
         left = notes.render_all(json.loads(row.get("open_notes") or "[]"))
         args = {"agentId": agent, "message": self.noted(job, cut_brief(item, self.repo, plans[-1], left or None), "cut"), "waitSeconds": 1,
                 "goal": {"lastLineForms": GOAL, "turnLimit": 3}}
@@ -1319,24 +1327,20 @@ class Station:
         if model:
             args.update(model)
         try:
-            result = self.account("send_message", args)
-        except Exception as e:
-            rid = None
-            try:
-                rid = self.adopt(n, agent, at)
-            except Exception:
-                pass
-            if rid:
-                self.cutting(job, fire, rid)
-                return
-            self.store.abandon(fire, str(e)[:200])
-            self.store.set_many(job, (("why", str(e)[:200]), ("state", "planned")))
+            rid = stops.send(self.account, args)
+        except stops.Refused as e:
+            with self.store._tx():
+                self.store.abandon(fire, str(e)[:200])
+                self.store.set_many(job, (("why", str(e)[:200]), ("state", "planned")))
             return
-        self.cutting(job, fire, result["runId"])
+        if not rid:
+            return
+        self.cutting(job, fire, rid)
 
     def cutting(self, job, fire, rid):
-        self.store.fired(fire, rid)
-        self.store.set_many(job, (("handover", ""), ("run", rid), ("stage", "cut"), ("state", "cutting")))
+        with self.store._tx():
+            self.store.fired(fire, rid)
+            self.store.set_many(job, (("handover", ""), ("run", rid), ("stage", "cut"), ("state", "cutting")))
 
     def replan(self, n, row):
         got = self.free("plan_by")
@@ -1345,15 +1349,6 @@ class Station:
         cut_notes = notes.render_all(json.loads(row.get("cut_notes") or "[]"))
         self.send({"number": n, "title": row.get("title", "")}, got, None, row.get("why"), cut_notes=cut_notes or None)
 
-    def adopt(self, n, agent, since):
-        got = self.account("list_runs", {"agentId": agent})
-        runs = got.get("runs", []) if isinstance(got, dict) else got or []
-        known = self.store.known_run_ids()
-        mine = sorted((r for r in runs if isinstance(r, dict) and (r.get("runId") or r.get("id")) not in known
-                       and r.get("startedAt") and epoch(r["startedAt"]) >= epoch(since)),
-                      key=lambda r: epoch(r["startedAt"]))
-        return (mine[0].get("runId") or mine[0].get("id")) if mine else None
-
     def send(self, item, got, old=None, retry=None, review=None, answers=None, cut_notes=None):
         n = item["number"]
         agent, copy = got
@@ -1361,61 +1356,43 @@ class Station:
         staged = self.staged()
         live = "planning" if staged else "running"
         at = stamp(self.now())
-        if old and old.get("intent") and old.get("agent"):
-            try:
-                rid = self.adopt(n, old["agent"], old["intent"])
-            except Exception:
-                rid = None
-            if rid:
-                names = pools.names(self.cfg)
-                fire = self.store.intent(job, "", "plan", coworker=names.get(old["agent"], old["agent"]), at=at)
-                self.store.fired(fire, rid)
-                self.store.set_many(job, (("fire", fire), ("run", rid)) + ((("stage", "plan"),) if staged else ()) + (("state", live),))
-                try:
-                    self.gh(["issue", "edit", str(n), "-R", self.repo, "--add-label", LABEL])
-                except Exception:
-                    pass
-                return True
         names = pools.names(self.cfg)
-        fire = self.store.intent(job, "", "plan", coworker=names.get(agent, agent), at=at)
-        self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", at), ("title", item["title"]), ("run", ""),
-                                  ("why", ""), ("intent", at), ("fire", fire), ("sent_retry", retry or ""), ("sent_review", review or ""),
-                                  ("sent_answers", json.dumps(answers or [])), ("sent_cut_notes", cut_notes or ""),
-                                  ("rules", rules_version(self.cfg.get("planning", {}))), ("state", "sending")))
+        previous = self.store.get_all(job).get('state')
+        phase = 'staged_preflight' if staged and previous in ('revise', 'resend', 'replan', 'staged_preflight') else 'preflight'
+        self.store.set_many(job, (('title', item['title']), ('intent', ''), ('sent_retry', retry or ''),
+                                  ('sent_review', review or ''), ('sent_answers', json.dumps(answers or [])),
+                                  ('sent_cut_notes', cut_notes or ''), ('state', phase)))
+        self.gh(["issue", "edit", str(n), "-R", self.repo, "--add-label", LABEL])
+        if staged:
+            args = {"agentId": agent, "message": plan_brief(item, self.repo, retry, reader=self.cfg.get("planning", {}), review=review,
+                                                            answers=answers, cut_notes=cut_notes), "waitSeconds": 1,
+                    "goal": {"lastLineForms": PLAN_GOAL, "turnLimit": 3}}
+        else:
+            args = {"agentId": agent, "message": brief(item, self.repo), "waitSeconds": 1,
+                    "goal": {"lastLineForms": GOAL, "turnLimit": 3}}
+        args["message"] = self.noted(job, args["message"], "plan")
         try:
-            self.gh(["issue", "edit", str(n), "-R", self.repo, "--add-label", LABEL])
-            if staged:
-                args = {"agentId": agent, "message": plan_brief(item, self.repo, retry, reader=self.cfg.get("planning", {}), review=review,
-                                                                answers=answers, cut_notes=cut_notes), "waitSeconds": 1,
-                        "goal": {"lastLineForms": PLAN_GOAL, "turnLimit": 3}}
-            else:
-                args = {"agentId": agent, "message": brief(item, self.repo), "waitSeconds": 1,
-                        "goal": {"lastLineForms": GOAL, "turnLimit": 3}}
-            args["message"] = self.noted(job, args["message"], "plan")
-            try:
-                model = tiers.model_for("plan", tiers.tier_for("plan", "medium", self.cfg.get("tiers")), self.cfg.get("tier_models"))
-            except ValueError:
-                model = None
-            if model:
-                args.update(model)
-            result = self.account("send_message", args)
-        except Exception as e:
-            rid = None
-            try:
-                rid = self.adopt(n, agent, at)
-            except Exception:
-                pass
-            if rid:
-                self.store.fired(fire, rid)
-                self.store.set_many(job, (("handover", ""), ("run", rid)) + ((("stage", "plan"),) if staged else ()) + (("state", live),))
-                return True
-            self.store.abandon(fire, str(e)[:200])
-            self.store.set_many(job, (("why", str(e)[:200]), ("state", "unsent")))
+            model = tiers.model_for("plan", tiers.tier_for("plan", "medium", self.cfg.get("tiers")), self.cfg.get("tier_models"))
+        except ValueError:
+            model = None
+        if model:
+            args.update(model)
+        with self.store._tx():
+            fire = self.store.intent(job, '', 'plan', coworker=names.get(agent, agent), at=at, agent_id=agent)
+            self.store.set_many(job, (('agent', agent), ('copy', copy), ('started', at), ('run', ''),
+                                      ('why', ''), ('intent', at), ('fire', fire),
+                                      ('rules', rules_version(self.cfg.get('planning', {}))), ('state', 'sending')))
+        try:
+            rid = stops.send(self.account, args)
+        except stops.Refused as e:
+            with self.store._tx():
+                self.store.abandon(fire, str(e)[:200])
+                self.store.set_many(job, (("intent", ""), ("why", str(e)[:200]), ("state", "unsent")))
             try:
                 self.gh(["issue", "edit", str(n), "-R", self.repo, "--remove-label", LABEL])
             except Exception:
                 pass
             return False
-        self.store.fired(fire, result["runId"])
-        self.store.set_many(job, (("handover", ""), ("run", result["runId"])) + ((("stage", "plan"),) if staged else ()) + (("state", live),))
+        if rid:
+            self.running_as(job, fire, rid, "plan", live)
         return True

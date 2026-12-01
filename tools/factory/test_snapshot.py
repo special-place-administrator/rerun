@@ -21,7 +21,7 @@ class Snapshot(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def put(self, n, state, **data):
         d = {"issue": n, "title": "T%d" % n, "body": "**Depends on**: none\n"}

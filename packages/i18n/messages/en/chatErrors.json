@@ -27,7 +27,8 @@
         "thinking_replay": "The run could not continue",
         "interrupted": "Run interrupted",
         "run_in_flight": "This conversation is still busy",
-        "session_gone": "Conversation unavailable"
+        "session_gone": "Conversation unavailable",
+        "sandbox_unavailable": "Sandbox unavailable"
     },
     "messages": {
         "budget": "The account behind Moldwright models has no balance left. Top it up, or switch to another model.",

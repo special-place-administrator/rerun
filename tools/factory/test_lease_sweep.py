@@ -50,7 +50,9 @@ class LeaseSweep(unittest.TestCase):
         self.r.st.add_ready("j", "A", paths=["a.py"])
         self.r.tick()
         rid = self.r.st.running()[0]["run_id"]
-        self.eng.runs[rid]["status"] = "done"
+        self.r.finish_build = lambda f, proof: True
+        self.r.evidence = lambda f: ("OK", f["chunk"])
+        self.eng.runs[rid].update(status="done", inputTokens=0, outputTokens=0)
         self.now += 5000
         self.r.sweep_leases()
         row = self.r.st.db.execute("SELECT status FROM fires WHERE run_id=?", (rid,)).fetchone()

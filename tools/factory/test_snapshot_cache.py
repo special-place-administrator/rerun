@@ -12,7 +12,7 @@ class CacheRead(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
         self.st.put_job("1", "building", {"issue": 1, "title": "T1", "body": "**Depends on**: none\n"}, None)
         self.n = 0
 
@@ -21,7 +21,7 @@ class CacheRead(unittest.TestCase):
         rid = "run-%d" % self.n
         fid = self.st.intent("1", "", "build", coworker="CODE")
         self.st.fired(fid, rid)
-        self.st.close_run(rid, "done", tokens_in=1, tokens_out=2, cache_read=cache_read)
+        self.st.close_fire(fid, rid, "done", tokens_in=1, tokens_out=2, cache_read=cache_read)
 
     def runs(self):
         snap = snapshot.build_snapshot(self.st, CFG, NOW, None)

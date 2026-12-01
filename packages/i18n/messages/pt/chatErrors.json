@@ -13,7 +13,8 @@
         "thinking_replay": "A execução não pôde continuar",
         "interrupted": "Execução interrompida",
         "run_in_flight": "Esta conversa ainda está ocupada",
-        "session_gone": "Conversa indisponível"
+        "session_gone": "Conversa indisponível",
+        "sandbox_unavailable": "Sandbox indisponível"
     },
     "messages": {
         "budget": "Os créditos Moldwright deste período acabaram. Adicione créditos ou aguarde a renovação mensal.",

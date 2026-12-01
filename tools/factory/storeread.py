@@ -1,4 +1,4 @@
-import datetime, re, sqlite3, sys
+import datetime, os, re, sqlite3, sys
 
 DAY = 86400
 TOP_GROUPS = 12
@@ -91,7 +91,14 @@ def report(db, now):
 
 
 def main(argv):
-    path = argv[1] if len(argv) > 1 else "/state/ledger.db"
+    if len(argv) > 1:
+        path = argv[1]
+    elif os.environ.get('FACTORY_DISPATCHER') == '1':
+        path = '/state/ledger.db'
+    else:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import runner_loop as R
+        path = R.store_path(R.T.load_config())
     db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
     try:
         print(report(db, datetime.datetime.now(datetime.timezone.utc).timestamp()))

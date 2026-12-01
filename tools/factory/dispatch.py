@@ -1,4 +1,6 @@
-import argparse, datetime, fnmatch, hashlib, json, os, re, signal, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+import argparse, contextlib, datetime, fnmatch, hashlib, json, os, re, signal, sqlite3, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+
+import uuid
 
 import acceptance
 import affinity
@@ -13,6 +15,7 @@ import clocks
 import cutshape
 import digest
 import drift
+from engine import direct_opener
 import escapes
 import factory
 import failures
@@ -23,6 +26,7 @@ import gatefiles
 import handover
 import holds
 import inboxsort
+import intent_drain
 import labelcheck
 import instructions
 import limits
@@ -33,12 +37,14 @@ import planning
 import pools
 import problems
 import proof
+import provider_routes
 import refresh
 import registry
 import renewal
 import resolver
 import sifter
 import slots
+import stops
 import tiers
 import weights
 import snapshot
@@ -76,8 +82,9 @@ RUNS_ON_TTL_S = 10 * 60
 ROUTE_UNREADABLE = "connection list unreadable: re-checks next tick"
 ROUTE_UNKNOWN = "coworker connection unknown: re-checks next tick"
 NO_PROVIDER = "no enabled provider"
+NO_WORKING_PROVIDER = "no working provider"
 NO_ROUTE = "no_usable_connection"
-DRAIN_SEND_S = 300
+AUTH_REJECTED = "Provider credentials were rejected for the selected connection."
 ORDER_VIEW_S = 300
 DRAIN_MAX_S = 3 * 3600
 MAX_TAKES = 3
@@ -93,6 +100,63 @@ HEARD = []
 
 class Error(Exception):
     pass
+
+
+class InvalidGoal(Error, stops.Refused):
+    pass
+
+
+class RouteRefused(Error, stops.Refused):
+    def __init__(self, message, scope="connection"):
+        super().__init__(message)
+        self.scope = scope
+
+
+def paid_model_refusal(message, model):
+    if not isinstance(model, str) or not re.search(r"opus|fable|astra", model):
+        return False
+    labels = {model}
+    claude = re.fullmatch(r"(?:anthropic/)?claude-(opus|fable)-([0-9]+)(?:[.-]([0-9]+))?", model)
+    if claude:
+        name, major, minor = claude.groups()
+        labels.add(f"{name.title()} {major}" + (f".{minor}" if minor else ""))
+    if model in ("gpt-6-astra", "openai/gpt-6-astra"):
+        labels.add("GPT-6 Astra")
+    return any(message == f"{label} is available with a paid plan." for label in labels)
+
+
+def pinned_route_refusal(message, args):
+    connection = provider_routes.wire_id(args.get("connectionId"), provider_routes.CONNECTION)
+    model = provider_routes.wire_id(args.get("model"), provider_routes.MODEL)
+    prefix = "The coworker could not be reached: 503 "
+    if not connection or not model or not isinstance(message, str) or not message.startswith(prefix):
+        return False
+    try:
+        body = json.loads(message[len(prefix):])
+    except ValueError:
+        return False
+    if not isinstance(body, dict) or body.keys() != {"code", "error"} or body["code"] != NO_ROUTE:
+        return False
+    prefix = f"No connection can run this coworker now: {connection} cannot run "
+    suffix = ", and the default picked under Providers cannot either. It runs once one of them is connected again."
+    text = body["error"]
+    return (isinstance(text, str) and text.startswith(prefix) and text.endswith(suffix)
+            and provider_routes.wire_id(text[len(prefix):-len(suffix)], provider_routes.MODEL) is not None)
+
+
+def legacy_route_refusal(payload):
+    message = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(message, str):
+        return False
+    prefix = "The coworker could not be reached: 503 "
+    if message.startswith(prefix):
+        try:
+            body = json.loads(message[len(prefix):])
+        except ValueError:
+            return False
+        message = body.get("error") if isinstance(body, dict) else None
+    return isinstance(message, str) and (message == "No connection can run this coworker now" or
+                                         message.startswith("No connection can run this coworker now:"))
 
 
 def log(n, msg):
@@ -162,7 +226,7 @@ def final_state(j, forms):
         '- Objective: rerun #%s, "%s", as the issue text states it.' % (j["issue"], j["title"]),
         '- Allowed files: %s, plus each existing test file the pull request body lists under `## Tests adapted`.' % issue_files(j.get("body")),
         '- Verification: %s' % issue_run(j.get("body")),
-        '- Your last line is exactly %s. Nothing may follow that line, not even a tools line.' % forms,
+        '- Your last line is exactly %s, written as plain text with no backticks, quotes or bullet around it. Nothing may follow that line, not even a tools line.' % forms,
     ])
 
 
@@ -260,6 +324,7 @@ def build_brief(j):
         *build_asks(j),
         '3. Run only the test files you touched, with the worker pool capped at 2. No full suite. Then run the lint and the type check of every package the change touched (`pnpm --filter <package> lint`, `pnpm --filter <package> ts-check`), and for Python files under `tools/factory` run `ruff check` on them where ruff is installed; fix what they report before opening the pull request. Lint warnings do not block; lint errors do. Give the lint and the type check each a shell call of their own, with `timeoutMs` set above the default of 120000 (the limit is 600000); never chain them with the commit or `pr-open`.',
         '4. Commit, push, and open one pull request into dev. Title: the issue title plus "(#%s)". Body: what changed, which test failed before and passes now, and the line "Closes #%s". The body also holds a section `## Asks` with one line per **Change** bullet of the issue, `ASK <n>: <file>:<line>`, where `git diff origin/dev...HEAD` does it. A Change bullet you cannot point to in that diff is not done: do it before pr-open. A bullet with no hunk of its own (one that only forbids something, or states a fact about dev) gets the line `ASK <n>: none, <why>`; never point it at an unrelated line. An ask that asks for a change you cannot make inside the Files ends the job with `BLOCKED: plan: ask <n> <why>` instead of pointing it at an unrelated line.' % (j["issue"], j["issue"]),
+        'When a red check of your pull request has a step with no result and no log to read, the runner was lost, not your change: start it again once with `gh run rerun <run id> --failed` and wait for it. When the run started again is red too, end with `BLOCKED: <one sentence>` naming the check and the run link.',
         '5. Leave the worktree open. It is closed after the merge by a sweep.',
         'A file you write that is not part of the change (the pull request body before pr-open, a note) goes into `/tmp`, carries the issue number in its name, and is removed once it is used. Never put one in your worktree or in the folder above it.',
         '',
@@ -285,8 +350,9 @@ def replan_brief(j, repo, n):
         '',
         'Do three things:',
         '1. Read the issue against today\'s dev in a throwaway checkout.',
-        '2. Rewrite each bullet of **Change**, **Files**, **Done-test** and **Run** that no longer holds where it stands, so no bullet a correction voids is left: the prover gets every **Change** and **Corrections** bullet as an ask. Then add a `**Corrections**` block to the issue with one `- ` bullet per rewrite, and run each changed Run line once. A new or changed Run line is written inside the `**Run**` block itself, not only in Corrections: the red-before-green check reads only that block. Before you save the body, run `python3 -I tools/factory/issuecheck.py <file>` from the root of the throwaway checkout and save only when it prints OK. When the issue has a **Proven branch** line and you change Files or Change, take that line out: you cannot push the branch again, and the builder starts from today\'s dev.',
-        '3. Put the issue back in the queue: `/data/tools/bin/gh issue edit %s -R %s --add-label factory --remove-label factory-blocked`' % (j["issue"], repo),
+        '2. Rewrite each bullet of **Change**, **Files**, **Done-test** and **Run** that no longer holds where it stands, so no bullet a correction voids is left: the prover gets every **Change** and **Corrections** bullet as an ask. So a Corrections bullet says only what the change must do or where; it never carries a count from your own local proof (added or removed lines, test counts, run times). Line or test counts and run times or results belong in the issue comment, not in either Change or Corrections. Then add a `**Corrections**` block to the issue with one `- ` bullet per rewrite that changes what the diff must do, naming the file and the change, because the builder points every such bullet at a hunk; and run each changed Run line once. A correction to the issue text alone (a bullet or a line taken out, a fact or a line number re-read, a Run line re-run, a **Proven branch** line removed) gets no Corrections bullet: write it in one sentence on the PLAN READY line. When no rewrite changes what the diff must do, add no **Corrections** block. A new or changed Run line is written inside the `**Run**` block itself, not only in Corrections: the red-before-green check reads only that block. Before you save the body, run `python3 -I tools/factory/issuecheck.py <file>` from the root of the throwaway checkout and save only when it prints OK. When the issue has a **Proven branch** line and you change Files or Change, take that line out: you cannot push the branch again, and the builder starts from today\'s dev.',
+        '3. Put the issue back in the queue: `/data/tools/bin/gh issue edit %s -R %s --add-label factory --remove-label factory-blocked --remove-label factory-plan`. '
+        'If that command exits non-zero because a label is not on the issue, run it again without that absent `--remove-label`.' % (j["issue"], repo),
         '',
         'If the reason is not true on today\'s dev, say so in a comment and relabel unchanged.',
     ])
@@ -349,7 +415,7 @@ def proof_brief(j, pr, head, asks):
         '',
         'For each ask write one line: `ASK <n>: MET <evidence>` (the file and the line in the diff and the test that shows it, or the check of this commit that shows it) or `ASK <n>: NOT MET <why>`; every ask number gets exactly one line, and only an ask you found not met is NOT MET. When the diff is right and the issue is wrong (an ask the checks refuse, a file the change must touch that is not in Files, a Run line that is not in the Run block), write that ask as `ASK <n>: NOT MET (plan) <what is wrong in the issue text, its Files or its Run block>`; the job then goes back to the planner, not to the builder. A Run line is MET when the check "Done-test red before green" passed at this commit: that check ran every Run line of the issue at this commit and passes only when each one passes there and the done-test fails on dev\'s code; name the test file and line the Run line runs. When the issue carries `**Red before green**: not applicable`, that check runs the Run lines at this commit only, without the run on dev\'s code: a Run line is MET when the check reports that the Run lines pass at the head (name the check and the line).',
         '',
-        'When the pull request body has a `## Tests adapted` section, read every test file listed there: it must still assert what the issue asks for. An ask whose test was weakened to pass is NOT MET.',
+        'When the pull request body has a `## Tests adapted` section, read every test file listed there: it must still assert what the issue asks for. An ask whose test was weakened to pass is NOT MET. A test file listed under `## Tests adapted` that is not in Files is not a file missing from Files: the build brief lets the builder change it and pr-open let it through, so it is never a NOT MET (plan) for that reason; judge it only by the rule on `## Tests adapted` above. A file the diff changes that is neither in Files nor listed under `## Tests adapted` is still `NOT MET (plan)` as above.',
         '',
         'Post those lines on the pull request with your review tool, and write the same lines in your answer, above your last line: the dispatcher reads your answer, not the pull request.',
         *(['', 'Your last answer could not be read: %s. Write every ASK line in the answer itself.' % j["proof_why"]] if j.get("proof_why") and j.get("proof_why_head") == head else []),
@@ -421,21 +487,28 @@ def problem_brief(repo, key, p):
     ])
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+def account_json(text):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('ambiguous response object')
+        return result
+    return json.loads(text, object_pairs_hook=unique)
 
 
-def make_account(url, key, opener=urllib.request.urlopen, fetcher=None):
+def make_account(url, key, opener=None, fetcher=None):
     hub = "%s://%s" % urllib.parse.urlsplit(url)[:2]
-    fetch = fetcher or urllib.request.build_opener(_NoRedirect).open
+    no_redirect = direct_opener()
+    opener = opener or no_redirect
+    fetch = fetcher or no_redirect
 
     def archive(pid, timeout=120):
         req = urllib.request.Request("%s/api/factory/projects/%d/archive" % (hub, int(pid)), headers={"Authorization": "Bearer " + key})
         return fetch(req, timeout=timeout)
 
     def call(tool, args, timeout=30):
-        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}).encode()
+        request_id = uuid.uuid4().hex
+        body = json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": {"name": tool, "arguments": args}}).encode()
         req = urllib.request.Request(url, data=body, method="POST", headers={"Authorization": "Bearer " + key,
                                      "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
         try:
@@ -446,30 +519,58 @@ def make_account(url, key, opener=urllib.request.urlopen, fetcher=None):
             raise Error("account %s failed: HTTP %d" % (tool, e.code)) from None
         except (urllib.error.URLError, OSError) as e:
             raise Error("account %s failed: %s" % (tool, type(getattr(e, "reason", e)).__name__)) from None
-        if not text.lstrip().startswith("{"):
-            m = re.search(r"(?m)^data: (.*)$", text)
-            text = m.group(1) if m else text
+        if not text.lstrip().startswith('{'):
+            frames = [frame for block in re.split(r'\r?\n\r?\n', text.strip())
+                      if (frame := [line for line in block.splitlines() if line and not line.startswith(':')])]
+            if len(frames) != 1 or any(not line.startswith(('event:', 'id:', 'data:')) for line in frames[0]):
+                raise Error('ambiguous account event stream')
+            events = [line[6:].strip() for line in frames[0] if line.startswith('event:')]
+            if events not in ([], ['message']):
+                raise Error('unrelated account event')
+            text = '\n'.join(line[5:].lstrip(' ') for line in frames[0] if line.startswith('data:'))
         try:
-            msg = json.loads(text)
+            msg = account_json(text)
         except ValueError:
             raise Error("account %s failed: answer is not JSON" % tool) from None
-        if msg.get("error"):
-            named = " invalid_goal" if "invalid_goal" in json.dumps(msg["error"]) else ""
-            raise Error("account %s failed: error %s%s" % (tool, msg["error"].get("code"), named))
-        res = msg.get("result") or {}
-        out = "".join(p.get("text", "") for p in res.get("content") or [] if p.get("type") == "text")
+        if (not isinstance(msg, dict) or msg.get('jsonrpc') != '2.0' or msg.get('id') != request_id
+                or 'method' in msg or ('error' in msg) == ('result' in msg)):
+            raise Error('uncorrelated account response')
+        if 'error' in msg:
+            raise Error('account %s failed: RPC error' % tool)
+        res = msg['result']
+        content = res.get('content') if isinstance(res, dict) else None
+        if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+                or content[0].get('type') != 'text' or not isinstance(content[0].get('text'), str)
+                or type(res.get('isError', False)) is not bool):
+            raise Error('unrecognized account result')
+        out = content[0]['text']
         if res.get("isError"):
             try:
-                code = json.loads(out).get("code")
-            except (ValueError, AttributeError):
-                code = None
+                payload = account_json(out)
+            except ValueError:
+                payload = None
+            code = payload.get("code") if isinstance(payload, dict) else None
             if isinstance(code, str) and code:
                 named = " " + code if code in ("invalid_goal", NO_ROUTE) else ""
             else:
-                named = " invalid_goal" if "invalid_goal" in out else " " + NO_ROUTE if "No connection can run this coworker now" in out else ""
-            raise Error("account %s failed: the tool reported an error%s" % (tool, named))
+                named = " " + NO_ROUTE if legacy_route_refusal(payload) else " invalid_goal" if "invalid_goal" in out else ""
+            failure = "account %s failed: the tool reported an error%s" % (tool, named)
+            if (tool == "send_message" and res["isError"] is True and "structuredContent" not in res
+                    and isinstance(payload, dict) and payload.keys() <= {"code", "error"}):
+                message = payload.get("error")
+                if code == 'invalid_goal' or (code is None and isinstance(message, str) and message.startswith('invalid_goal: ')):
+                    raise InvalidGoal(failure)
+                if named == " " + NO_ROUTE:
+                    scope = "check_connection" if code == NO_ROUTE and pinned_route_refusal(message, args) else "connection"
+                    raise RouteRefused(failure, scope)
+                if code is None and paid_model_refusal(message, args.get("model")):
+                    raise RouteRefused(failure, "model")
+            raise Error(failure)
         try:
-            return json.loads(out)
+            payload = account_json(out)
+            if 'structuredContent' in res and res['structuredContent'] != payload:
+                raise Error('conflicting account result')
+            return payload
         except ValueError:
             raise Error("account %s failed: result is not JSON" % tool) from None
     call.archive = archive
@@ -500,7 +601,8 @@ def make_gh(source, run=subprocess.run, shared=None):
     def call(args):
         token = get()
         p = once(args, token)
-        if p.returncode != 0 and shared and not p.stdout and APP_REFUSED.search(p.stderr or ""):
+        readonly = args[:2] in (['issue', 'view'], ['issue', 'list'], ['pr', 'view'], ['pr', 'list'], ['repo', 'view'])
+        if readonly and p.returncode != 0 and shared and not p.stdout and APP_REFUSED.search(p.stderr or ""):
             fallback = shared()
             if fallback and fallback != token:
                 token = fallback
@@ -599,11 +701,17 @@ class Dispatcher:
         self.renewal_unreadable = False
         self.connections = None
         self.plan_week_full = False
-        self.runs_on, self.runs_on_at, self.failover = {}, None, {}
+        self.runs_on, self.runs_on_at, self.routes = {}, None, {}
+        self.agent_models, self.route_defaults, self.route_refusals = {}, set(), {}
+        self.route_inventory, self.route_generation = None, None
         self.runs_on_unknown, self.off_why = set(), {}
         self.run_state, self.off_connections, self.work, self.order_views = "RUNNING", frozenset(), None, {}
+        self.deferred_starts = set()
         self.pace = 1.0
         self.draining = False
+        self.aggregated_drain = False
+        self.drain_report = lambda: intent_drain.status({self.repo: self.store})
+        self.drain_reported = None
         self.report_logged = set()
         self.started = now()
         self.names = pools.names(cfg)
@@ -618,17 +726,15 @@ class Dispatcher:
         self.refresh_to, self.refresh_logged = None, set()
 
     def fill_ids(self):
-        missing = [c for t in (self.cfg.get("types") or {}).values() for c in t.get("coworkers", []) if not c.get("id")]
+        missing = [c for c in pools.roster_rows(self.cfg) if not c.get("id")]
         if not missing:
             return
         agents = (self.account("list_agents", {}) or {}).get("agents") or []
         for c in missing:
-            low = c["name"].lower()
-            hit = next((a for a in agents if str(a.get("handle", "")).lower() == low), None) \
-                or next((a for a in agents if a.get("name") == c["name"]), None)
-            if not hit or not hit.get("id"):
-                raise Error("coworker %s has no id in the settings and is not in list_agents" % c["name"])
-            c["id"] = hit["id"]
+            agent = pools.resolved_id(agents, c["name"])
+            if not agent:
+                raise Error("coworker %s has no id in the settings and no unique match in list_agents" % c["name"])
+            c["id"] = agent
 
     def close(self):
         self.store.close()
@@ -700,19 +806,85 @@ class Dispatcher:
         return self.own() + [(r["agent"], r.get("copy")) for r in rows if r.get("agent")] + self.causes.running() + self.classifier.running()
 
     def unresolved(self):
-        return {j["agent"] for j in self.jobs() if j["state"] not in END and j.get("agent") and j.get("sending") and not j.get("run")}
+        return {j["agent"] for j in self.jobs() if j.get("agent") and j.get("sending") and not j.get("run")}
 
     def held_ids(self):
         return set(strikes.held(self.store, self.now())) | set(self.cfg.get("off_agents") or ())
 
     def no_provider(self, j):
-        worker = j.get("worker", "coder") if j["state"] == "queued" else None
-        kinds = [t for w, t in pools.types(self.cfg).items() if worker is None or w == worker]
-        coworkers = [c["id"] for t in kinds for c in t["coworkers"]]
+        kinds = pools.types(self.cfg)
+        state = j["state"]
+        if state == "fix_wait" and j.get("builder"):
+            coworkers = [j["builder"]]
+        elif state == "proof_wait":
+            judged = {j.get("builder"), j.get("reviewer"), (j.get("first_accept") or {}).get("by")}
+            reviewers = [c["id"] for c in kinds.get("reviewer", {}).get("coworkers", []) if c["id"] not in judged]
+            coworkers = reviewers or [c["id"] for c in kinds.get("acceptor", {}).get("coworkers", []) if c["id"] not in judged]
+        else:
+            worker = "reviewer" if state == "review_wait" else j.get("worker", "coder")
+            first = (j.get("first_accept") or {}).get("by") if state == "review_wait" else None
+            coworkers = [c["id"] for c in kinds.get(worker, {}).get("coworkers", []) if c["id"] != first]
         if not coworkers or not set(coworkers) <= set(self.cfg.get("off_agents") or ()):
             return None
         whys = {self.off_why.get(c, NO_PROVIDER) for c in coworkers}
-        return next((w for w in (ROUTE_UNREADABLE, ROUTE_UNKNOWN) if w in whys), NO_PROVIDER)
+        return next((w for w in (ROUTE_UNREADABLE, ROUTE_UNKNOWN, NO_WORKING_PROVIDER) if w in whys), NO_PROVIDER)
+
+    def route_coworkers(self):
+        inv = self.route_inventory
+        off, self.routes, self.off_why = [], {}, {}
+        for t in pools.types(self.cfg).values():
+            for c in t["coworkers"]:
+                agent = c["id"]
+                if inv is None:
+                    why = ROUTE_UNREADABLE
+                elif agent in self.runs_on_unknown:
+                    why = ROUTE_UNKNOWN
+                else:
+                    own = None if agent in self.route_defaults else self.runs_on.get(agent)
+                    refused = self.route_refusals.get(agent, {})
+                    route = provider_routes.choose(inv, own, self.agent_models.get(agent), refused)
+                    if route:
+                        self.routes[agent] = route
+                        continue
+                    why = NO_WORKING_PROVIDER if any(row["enabled"] for row in inv[0].values()) else NO_PROVIDER
+                off.append(agent)
+                self.off_why[agent] = why
+        self.cfg["off_agents"] = sorted(off)
+        self.cfg["routed_providers"] = {agent: route["provider"] for agent, route in self.routes.items()}
+
+    def refresh_routes(self):
+        if self.route_inventory is not None:
+            generation = provider_routes.fingerprint((self.route_inventory, self.cfg.get("tier_models")))
+            if self.route_generation is None:
+                stored = json.loads(self.store.get_all("-").get("provider_refusals", "{}"))
+                self.route_generation = stored.get("generation")
+                self.route_refusals = stored.get("agents", {})
+            changed = generation != self.route_generation
+            if changed:
+                self.route_generation, self.route_refusals = generation, {}
+            for agent, refused in list(self.route_refusals.items()):
+                if agent not in self.runs_on_unknown and refused["assignment"] != self.route_assignment(agent):
+                    del self.route_refusals[agent]
+                    changed = True
+            if changed:
+                self.keep_route_refusals()
+        self.route_coworkers()
+
+    def route_assignment(self, agent):
+        return [self.runs_on.get(agent), self.agent_models.get(agent), agent in self.route_defaults]
+
+    def keep_route_refusals(self):
+        self.store.set("-", "provider_refusals", json.dumps({"generation": self.route_generation, "agents": self.route_refusals}))
+
+    def connection_unusable(self, route):
+        try:
+            inv = provider_routes.inventory(self.account("list_ai_connections", {}), self.off_connections)
+        except (Error, ValueError, KeyError, TypeError):
+            return False
+        if inv is None:
+            return False
+        row = inv[0].get(route["id"])
+        return not provider_routes.working(row) or row["provider"] != route["provider"]
 
     def control_hold(self):
         now = self.now()
@@ -725,36 +897,26 @@ class Dispatcher:
                 holds.arm(self.store, kind, now + 2 * self.cfg.get("poll_s", 30))
             elif holds.until(self.store, kind) > now:
                 holds.clear(self.store, kind)
-        listed = (self.connections or {}).get("connections") if isinstance(self.connections, dict) else None
-        known = {c.get("id"): c for c in listed or [] if isinstance(c, dict) and isinstance(c.get("id"), str)}
-
-        def runnable(conn):
-            return conn in known and conn not in self.off_connections and known[conn].get("connected") is not False
-
-        picked = next((c for c in known.values() if c.get("isDefault") is True), None)
-        default = picked.get("id") if picked else None
-        fallback = {"id": default, "provider": picked.get("provider") or "claude"} if runnable(default) else None
-        off, self.failover, self.off_why = [], {}, {}
-        for t in pools.types(self.cfg).values():
-            for c in t["coworkers"]:
-                own = self.runs_on.get(c["id"])
-                if listed is None:
-                    self.off_why[c["id"]] = ROUTE_UNREADABLE
-                elif c["id"] in self.runs_on_unknown:
-                    self.off_why[c["id"]] = ROUTE_UNKNOWN
-                elif runnable(own) or (own is None and fallback):
-                    continue
-                elif fallback:
-                    self.failover[c["id"]] = fallback
-                    continue
-                else:
-                    self.off_why[c["id"]] = NO_PROVIDER
-                off.append(c["id"])
-        self.cfg["off_agents"] = sorted(off)
+        self.refresh_routes()
         if self.run_state == "STOPPED":
             self.stop_running()
         elif self.run_state == "DRAINING":
             self.clear_queue()
+
+    def dependency_order(self, roots, skipped):
+        rows = self.store.db.execute("SELECT job, data FROM jobs WHERE state='waiting'")
+        edges = {int(n): deps for n, data in rows if (deps := json.loads(data).get("order_blockers"))}
+        priority, seen = [], set(skipped)
+        stack = [(n, False) for n in reversed(roots) if n in edges]
+        while stack:
+            n, emit = stack.pop()
+            if emit:
+                priority.append(n)
+            elif n not in seen:
+                seen.add(n)
+                stack.append((n, True))
+                stack.extend((d, False) for d in reversed(edges.get(n, ())))
+        return priority
 
     def order_issues(self, issues):
         listed, mine = {i["number"]: i for i in issues}, []
@@ -782,6 +944,8 @@ class Dispatcher:
                 continue
             if kv.get("order_paused"):
                 self.store.set(str(n), "order_paused", "")
+            if "author" in i and not authors.trusted_author(i):
+                continue
             if not kv.get("order_consent"):
                 self.store.set(str(n), "order_consent", "1")
             mine.append(i)
@@ -831,9 +995,14 @@ class Dispatcher:
             (cleared if (self.store.get_job(str(n)) or {}).get("state") == "cancelled" else kept).append(n)
         return cleared, kept
 
+    def settling_drain(self):
+        return self.run_state in ("DRAINING", "STOPPED") or self.draining is True
+
     def stop_running(self):
         for j in self.jobs():
-            if j["state"] not in RUNNING or not j.get("run"):
+            if j["state"] not in RUNNING or not j.get("run") or j.get("sending"):
+                continue
+            if self.job_fire(j) is None:
                 continue
             run = j["run"]
             try:
@@ -841,7 +1010,10 @@ class Dispatcher:
             except Error as e:
                 log(j["issue"], "stop: run %s not cancelled yet, tried again next beat: %s" % (run, e))
                 continue
-            self.store.close_run(run, "cancelled", error="stopped by the owner", **self.kept_tokens(run))
+            if not self.cancel_result(j, c):
+                continue
+            if not self.close_job_fire(j, c["status"], c, error="stopped by the owner"):
+                continue
             log(j["issue"], "stopped by the owner: run %s cancelled (wasRunning %s)" % (run, c.get("wasRunning")))
             self.cancel_job(j)
         self.clear_queue()
@@ -854,6 +1026,13 @@ class Dispatcher:
             self.resolver.owner_stop(self, log)
         except Exception as e:
             log("-", "stop: resolver not stopped yet, tried again next beat: %s" % str(e)[:200])
+
+    def terminal_strike(self, j, ran_ok):
+        with self.store._tx():
+            updated = self.store.db.execute('UPDATE fires SET strike_applied=1 WHERE id=? AND run_id=? AND strike_applied=0',
+                                            (j['fire_id'], j['run']))
+            if updated.rowcount:
+                self.strike(j, ran_ok)
 
     def strike(self, j, ran_ok):
         agent = j.get("agent")
@@ -880,7 +1059,8 @@ class Dispatcher:
     def with_holds(self, cfg):
         now = self.now()
         return dict(cfg, held=bool(self.cfg.get("held") or holds.blocks_all(self.store, now)),
-                    held_plan=holds.blocks_subscription(self.store, now), pool=cfg.get("pool", self.cfg.get("pool")))
+                    held_plan=holds.blocks_subscription(self.store, now), pool=cfg.get("pool", self.cfg.get("pool")),
+                    routed_providers=self.cfg.get("routed_providers"))
 
     def cache_kind(self, agent):
         for t in (self.cfg.get("types") or {}).values():
@@ -978,10 +1158,21 @@ class Dispatcher:
         except Exception as e:
             log(j["issue"], "failures: %s" % type(e).__name__)
 
-    def file_holder(self, issue, paths):
+    def file_holder(self, issue, paths, *, stage=None):
+        if not paths:
+            return None
+        window = {n: i for i, n in enumerate((self.work or {}).get("issues", ()))}
+        rank = (stage in (None, "queued"), window.get(issue, issue))
         for j in self.jobs():
             if j["issue"] == issue or j["state"] in END + ("waiting",):
                 continue
+            if j["state"] in states.QUEUE and not j.get("sending"):
+                n = j["issue"]
+                if issue in window and (n not in window or (j["state"] == "queued" and n in self.deferred_starts)):
+                    continue
+                if issue in window or (self.work is None and stage is not None):
+                    if (j["state"] == "queued", window.get(n, n)) > rank:
+                        continue
             shared = [p for p in paths if p in (j.get("paths") or [])]
             if shared:
                 return (j["issue"], shared[0])
@@ -1008,21 +1199,31 @@ class Dispatcher:
         return None
 
     def retaken(self, old, labelled=False):
+        if old.get("sending") or old.get("credential_failure"):
+            return False
         if old["state"] == "cancelled":
-            return self.work is not None and old["issue"] in self.work["issues"]
+            return self.work is not None and old["issue"] in self.work["issues"] and self.retry_result_allows_replay(old)
         if old["state"] == "returned" and old.get("replan_run") and (self.work or {}).get("id"):
             return labelled and self.order_replan(old, self.work) == "done"
         return old["state"] in END and bool(old.get("relabelled"))
 
+    def work_rank(self, rows, key):
+        ranks = {n: pos for pos, n in enumerate((self.work or {}).get("issues", ()))}
+        return sorted(rows, key=lambda row: (ranks.get(row[key], len(ranks)), row[key]))
+
     def intake(self):
         if self.run_state in ("DRAINING", "STOPPED"):
             return
-        parked = set() if self.work is None else {j["issue"] for j in self.jobs() if j["state"] in states.QUEUE and j["issue"] not in self.work["issues"]}
-        open_jobs = [j for j in self.jobs() if j["state"] not in END + ("waiting",) and j["issue"] not in parked]
+        jobs = self.jobs()
+        parked = set() if self.work is None else {j["issue"] for j in jobs if j["state"] == "queued" and j["issue"] not in self.work["issues"]}
+        queued = {j["issue"]: j.get("worker", "coder") for j in jobs if self.work is not None and j["state"] == "queued"
+                  and not j.get("sending") and j["issue"] not in parked}
+        self.deferred_starts = set(queued)
+        open_jobs = [j for j in jobs if j["state"] not in END + ("waiting",) and j["issue"] not in parked and j["issue"] not in queued]
         pool = self.cfg.get("pool")
         rooms = {t: (v["max_jobs"] if v["max_jobs"] is not None and not pool else pools.seats(self.cfg, t)) - len([j for j in open_jobs if j.get("worker", "coder") == t])
                  for t, v in pools.types(self.cfg).items()}
-        waiters = {j["issue"]: j for j in self.jobs() if j["state"] == "waiting"}
+        waiters = {j["issue"]: j for j in jobs if j["state"] == "waiting"}
         if all(r <= 0 for r in rooms.values()) and not waiters:
             return
         found = json.loads(self.gh(["issue", "list", "-R", self.repo, "--label", self.label, "--state", "open",
@@ -1066,8 +1267,14 @@ class Dispatcher:
         if any(cutshape.parse(i)["deps"] for i in issues):
             open_numbers = {o["number"] for o in json.loads(self.gh(
                 ["issue", "list", "-R", self.repo, "--state", "open", "--json", "number", "--limit", "1000"]))}
-        for i in sorted(issues, key=lambda i: i["number"]):
+        for i in self.work_rank(issues, "number"):
             try:
+                worker = queued.get(i["number"])
+                if worker is not None:
+                    if rooms.get(worker, 0) > 0:
+                        rooms[worker] -= 1
+                        self.deferred_starts.discard(i["number"])
+                    continue
                 old = self.store.get_job(str(i["number"]))
                 waiting = bool(old) and old["state"] == "waiting"
                 if not waiting and all(r <= 0 for r in rooms.values()):
@@ -1123,12 +1330,17 @@ class Dispatcher:
                         ret = [d for d in unmet if got[d] == "returned"]
                         dead = [[d, got[d]] for d in unmet if got[d] not in ("live", "not a factory job") and not self.re_plannable(d, got[d])]
                         line = "waits on " + ", ".join(DEP_TEXT.get(got[d], "dead #%d (" + got[d] + ")") % d for d in unmet)
-                        if not old or old["state"] != "waiting" or old.get("wait_line") != line:
+                        work = self.work or {}
+                        promote = [d for d in unmet if got[d] in ("live", "not a factory job", "blocked", "failed", "returned", "rejected")
+                                   and d not in work.get("skipped", ())] if i["number"] in work.get("order", ()) else []
+                        if not old or old["state"] != "waiting" or old.get("wait_line") != line or old.get("order_blockers", []) != promote:
                             data = {"issue": i["number"], "title": i["title"], "body": i.get("body") or "", "state": "waiting",
                                     "round": 1, "waiting": unmet, "worker": parsed["worker"], "paths": parsed["paths"],
                                     "test": parsed["test"], "plan_dev": parsed["dev"], "wait_line": line}
                             if ret:
                                 data["waits_on_returned"] = ret
+                            if promote:
+                                data["order_blockers"] = promote
                             if dead:
                                 data["dead"] = dead
                             if take:
@@ -1140,8 +1352,11 @@ class Dispatcher:
                                 data["rechecks"] = old["rechecks"]
                             self.save(data, line)
                             log(i["number"], line)
+                            if promote and promote != (old or {}).get("order_blockers", []):
+                                self.work = dict(work, issues=[])
+                                return
                         digest =hashlib.sha256(json.dumps(dead).encode()).hexdigest()[:16] if dead else ""
-                        ended = [d for d in unmet if got[d] in states.PROBLEM and not self.re_plannable(d, got[d])
+                        ended = [d for d in unmet if d not in promote and got[d] in states.PROBLEM and not self.re_plannable(d, got[d])
                                  and (got[d] not in ("blocked", "failed") or d in (self.work or {}).get("skipped", ()))]
                         if ended:
                             said = self.store.get_all(str(i["number"])).get("dead_deps", "") == digest
@@ -1150,8 +1365,8 @@ class Dispatcher:
                                      commented=said, relabelled=False)
                             continue
                         if self.store.get_all(str(i["number"])).get("dead_deps", "") != digest:
-                            if dead:
-                                self.gh(["issue", "comment", str(i["number"]), "-R", self.repo, "--body", dead_comment(dead)])
+                            if unresolved := [pair for pair in dead if pair[0] not in promote and pair[1] not in states.PROBLEM]:
+                                self.gh(["issue", "comment", str(i["number"]), "-R", self.repo, "--body", dead_comment(unresolved)])
                             self.store.set(str(i["number"]), "dead_deps", digest)
                         continue
                 free = rooms.get(parsed["worker"], 0) > 0 and i["number"] not in refresh_only
@@ -1179,7 +1394,7 @@ class Dispatcher:
                     free = seen.get("state") == "OPEN" and PAUSED not in {x.get("name") if isinstance(x, dict) else x for x in seen.get("labels") or []}
                 if not free:
                     if old.get("waiting") or old.get("file_wait") or old.get("wait_line"):
-                        kept = {k: v for k, v in old.items() if k not in ("file_wait", "wait_line", "dead", "waits_on_returned")}
+                        kept = {k: v for k, v in old.items() if k not in ("file_wait", "wait_line", "dead", "waits_on_returned", "order_blockers")}
                         self.save(dict(kept, waiting=[]), "wait cleared")
                         log(i["number"], "wait cleared: nothing it waited on is left")
                     continue
@@ -1268,7 +1483,7 @@ class Dispatcher:
         return "issue closed or the %s label removed" % self.label
 
     def stop_lost(self):
-        live = [j for j in self.jobs() if j["state"] not in END]
+        live = [j for j in self.jobs() if j["state"] not in END and not j.get("sending")]
         if not live:
             return
         labelled = {i["number"] for i in json.loads(self.gh(["issue", "list", "-R", self.repo, "--label", self.label, "--state", "open",
@@ -1289,12 +1504,18 @@ class Dispatcher:
                     state, why = "returned", self.withdrawal_reason()
                 if state is None:
                     continue
-                if j["state"] in RUNNING and j.get("run") and not j.get("sending"):
+                if j["state"] in RUNNING and not j.get("sending"):
+                    if self.job_fire(j) is None:
+                        continue
                     try:
-                        self.account("cancel_run", {"agentId": j["agent"], "runId": j["run"]})
+                        c = self.account("cancel_run", {"agentId": j["agent"], "runId": j["run"]})
                     except Error as e:
                         log(j["issue"], "cancel failed: %s" % e)
-                    self.store.close_run(j["run"], "cancelled", error=why[:200])
+                        continue
+                    if not self.cancel_result(j, c):
+                        continue
+                    if not self.close_job_fire(j, c["status"], c, error=why[:200]):
+                        continue
                 j.update(relabelled=True, commented=True)
                 log(j["issue"], "stopped: %s" % why)
                 self.end(j, state, why)
@@ -1306,7 +1527,7 @@ class Dispatcher:
             return
         self.stop_lost()
         cands = [j for j in self.jobs() if j["state"] in ("blocked", "failed", "returned") and j.get("relabelled")
-                 and "closed_refs" not in self.store.get_all(str(j["issue"]))]
+                 and not j.get("sending") and "closed_refs" not in self.store.get_all(str(j["issue"]))]
         if not cands:
             return
         closed = {c["number"] for c in json.loads(self.gh(["issue", "list", "-R", self.repo, "--state", "closed",
@@ -1341,6 +1562,8 @@ class Dispatcher:
         return None
 
     def replan(self, j):
+        if j.get("sending"):
+            return self.recover_sending(j)
         if clocks.klass("BLOCKED", blocked=j.get("reason")) != "plan" or j.get("replans", 0) >= MAX_REPLANS or j.get("replan_run") or self.now() < (j.get("not_before") or 0):
             return
         if "closed_seen" in self.store.get_all(str(j["issue"])):
@@ -1354,11 +1577,11 @@ class Dispatcher:
             return
         n = j.get("replans", 0) + 1
         self.send(j, got[0], "replan", replan_brief(j, self.repo, n), "returned", copy=got[1])
-        if j.get("run"):
-            j["replans"] = n
-            j["replan_run"] = j["run"]
-            self.save(j, "re-plan %d of %d sent" % (n, MAX_REPLANS))
-            self.note_failures(j, ["re-plan"], "returned", "re-plan %d of %d: %s" % (n, MAX_REPLANS, j.get("reason") or "-"))
+
+    def record_replan(self, j, n):
+        j.update(replans=n, replan_run=j["run"])
+        self.save(j, "re-plan %d of %d sent" % (n, MAX_REPLANS))
+        self.note_failures(j, ["re-plan"], "returned", "re-plan %d of %d: %s" % (n, MAX_REPLANS, j.get("reason") or "-"))
 
     def tier_job(self, j, state):
         j.pop("tier", None)
@@ -1376,8 +1599,13 @@ class Dispatcher:
             j["run_model"] = run_model
 
     def send(self, j, agent, step, message, state, copy=1):
-        if agent in (self.cfg.get("off_agents") or ()):
-            log(j["issue"], "%s not sent: %s" % (step, self.off_why.get(agent, NO_PROVIDER)))
+        if self.run_state != "RUNNING" or holds.blocks_all(self.store, self.now()):
+            return
+        route = self.routes.get(agent)
+        if not route or j.get("sending") or agent in self.unresolved():
+            log(j["issue"], "%s not sent: %s" % (step, self.off_why.get(agent, "unresolved send or unknown route")))
+            return
+        if holds.blocks_subscription(self.store, self.now()) and route["provider"] == "claude":
             return
         note = j.get("handover")
         if state == "building" and self.store.get_all("-").get("room_probe") == "1":
@@ -1386,53 +1614,66 @@ class Dispatcher:
             log(j["issue"], "this build tests the room; other sends wait %d s" % ROOM_PROBE_S)
         j.update(agent=agent, copy=copy, run=None, sending=step, state=state, not_before=None, lost_beats=0)
         self.tier_job(j, state)
+        requested = j.get("run_model") or {}
+        tier_model = route["provider"] == "claude" and requested.get("model") in route["models"]
+        model = requested["model"] if tier_model else route["model"]
+        thinking = requested["thinkingLevel"] if tier_model else None
+        j.update(route_connection=route["id"], route_provider=route["provider"])
         j["brief_v"] = failures.version(state)
         if j["brief_v"] is not None:
             self.store.keep_brief(j["brief_v"], state, message)
         if note:
             message = "%s\n\n%s" % (handover.line(note), message)
+        j["intent_stage"] = step
         j["intent_at"] = iso(self.now())
-        failover = self.failover.get(agent)
-        on_claude = (failover["provider"] if failover else pools.provider_of(self.cfg, agent)) == "claude"
-        j["fire_id"] = self.store.intent(str(j["issue"]), "", step, coworker=self.names.get(agent, agent), at=j["intent_at"],
-                                         model=(j.get("run_model") or {}).get("model") if on_claude else None,
-                                         thinking=(j.get("run_model") or {}).get("thinkingLevel") if on_claude else None)
-        self.save(j, step)
-        self.store.set(str(j["issue"]), "seen", "")
-        args = {"agentId": agent, "message": message, "waitSeconds": WAIT_S}
+        coworker = self.names.get(agent, agent)
+        j["intent_owner"] = [agent, coworker]
+        with self.store._tx():
+            j["fire_id"] = self.store.intent(str(j["issue"]), "", step, coworker=coworker, at=j["intent_at"],
+                                             model=model, thinking=thinking, agent_id=agent)
+            self.save(j, step)
+            self.store.set(str(j["issue"]), "seen", "")
+        args = {"agentId": agent, "message": message, "waitSeconds": WAIT_S, "connectionId": route["id"], "model": model}
         if isinstance(copy, int) and not isinstance(copy, bool) and copy >= 1:
             args["copyIndex"] = copy
         if state in GOALS:
             args["goal"] = {"lastLineForms": GOALS[state], "turnLimit": 3}
-        if failover:
-            args["connectionId"] = failover["id"]
-        if j.get("run_model") and on_claude:
-            args["model"] = j["run_model"]["model"]
-            args["thinkingLevel"] = j["run_model"]["thinkingLevel"]
+        if thinking:
+            args["thinkingLevel"] = thinking
         try:
             r = self.account("send_message", args)
+        except RouteRefused as e:
+            refused = self.route_refusals.setdefault(agent, {"assignment": self.route_assignment(agent), "connections": []})
+            model_only = e.scope == "model" or (e.scope == "check_connection" and not self.connection_unusable(route))
+            if model_only:
+                refused.setdefault("models", {}).setdefault(route["id"], []).append(model)
+            else:
+                refused["connections"].append(route["id"])
+            self.keep_route_refusals()
+            self.route_coworkers()
+            self.store.abandon(j["fire_id"], NO_ROUTE)
+            j.update(sending=None)
+            if state in BACK:
+                j.update(state=BACK[state], retry_attempt=j.get("attempt", 1))
+            self.save(j, "send of '%s' held: %s" % (step, NO_ROUTE))
+            rejected = f"model {model} on connection {route['id']}" if model_only else f"connection {route['id']}"
+            log(j["issue"], f"{step} not sent: {rejected} rejected it before execution")
+            return
+        except InvalidGoal as e:
+            self.store.abandon(j["fire_id"], str(e)[:200])
+            return self.end(j, "failed", str(e)[:200])
         except Error as e:
-            if "invalid_goal" in str(e):
-                self.store.abandon(j["fire_id"], str(e)[:200])
-                return self.end(j, "failed", str(e)[:200])
-            if NO_ROUTE in str(e):
-                self.store.abandon(j["fire_id"], NO_ROUTE)
-                j.update(not_before=self.now() + 2 * self.cfg.get("poll_s", 30), sending=None)
-                if state in BACK:
-                    j.update(state=BACK[state], retry_attempt=j.get("attempt", 1))
-                self.save(j, "send of '%s' held: %s" % (step, NO_ROUTE))
-                log(j["issue"], "%s not sent: no connection can run it now, it waits for the default picked under Providers" % step)
-                return
             self.save(j, "send of '%s' raised" % step)
             log(j["issue"], "send of '%s' raised: %s" % (step, e))
             return
-        self.store.fired(j["fire_id"], r["runId"])
-        j.update(run=r["runId"], sending=None)
-        j.pop("handover", None)
-        self.save(j, "sent " + step)
-        log(j["issue"], "%s -> %s (run %s)%s" % (step, self.names.get(agent, agent[:8]), r["runId"],
-                                                  " " + args["model"] + "/" + args["thinkingLevel"] if "model" in args else "")
-            + (" on default %s, its own connection is off" % failover["id"] if failover else ""))
+        rid = stops.send_id(r, agent)
+        if not rid:
+            log(j["issue"], "%s returned no run id; awaiting confirmation" % step)
+            return
+        self.store.fired(j["fire_id"], rid)
+        self.ack_send(j, rid, "sent " + step)
+        log(j["issue"], "%s -> %s (run %s) %s%s on %s" % (step, self.names.get(agent, agent[:8]), rid, model,
+                                                          "/" + thinking if thinking else "", route["id"]))
 
     def message(self, j):
         if j["state"] == "building":
@@ -1443,67 +1684,123 @@ class Dispatcher:
             return proof_brief(j, j["pr"], j["head"], j["asks"])
         return (senior_brief if j.get("level") and not j.get("same_round") else fix_brief)(j, j["pr"], j["review"])
 
-    def recover_sending(self, j, immediate=True):
+    def ack_send(self, j, rid, why):
+        replanning = j["state"] == "returned" and j.get("sending") == "replan"
+        j.update(run=rid, intent_stage=j["sending"], sending=None)
+        j.pop("handover", None)
+        if replanning:
+            return self.record_replan(j, j.get("replans", 0) + 1)
+        self.save(j, why)
+
+    def recover_sending(self, j):
+        rid = intent_drain.receipt(self.store, j, self.cfg)
+        if self.settling_drain():
+            if rid and intent_drain.terminal(self.account, j["agent"], rid)[0] is not None:
+                return self.ack_send(j, rid, "recovered verified terminal run " + rid)
+            return
         if not j.get("fire_id") or not j.get("intent_at"):
-            return self.end(j, "blocked", "sending '%s' was cut off before its intent was recorded; whether it arrived is unknown, so it is not sent again" % j["sending"])
-        got = self.account("list_runs", {"agentId": j["agent"]})
-        runs = got.get("runs", []) if isinstance(got, dict) else got or []
-        known, since = self.store.known_run_ids(), j.get("intent_at")
-        mine = sorted((r for r in runs if isinstance(r, dict) and (r.get("runId") or r.get("id")) not in known
-                       and r.get("startedAt") and since and clocks.L.ts(r["startedAt"]) >= clocks.L.ts(since)),
-                      key=lambda r: clocks.L.ts(r["startedAt"]))
-        if mine:
-            rid = mine[0].get("runId") or mine[0].get("id")
-            self.store.fired(j["fire_id"], rid)
-            j.update(run=rid, sending=None)
-            self.save(j, "adopted run " + rid)
-            return log(j["issue"], "%s: run %s found in the run list" % (j["state"], rid))
-        if not immediate:
+            if j["state"] in RUNNING:
+                why = "sending '%s' was cut off before its intent was recorded; reserved without replay" % j["sending"]
+                return self.to(j, "blocked", "blocked: " + why, reason=why, ended_at=ledger_store.now())
+            return
+        if rid:
+            return self.ack_send(j, rid, "recovered run " + rid)
+        if j.get("lost_beats", 0) < LOST_BEATS:
             j["lost_beats"] = j.get("lost_beats", 0) + 1
-            if j["lost_beats"] < LOST_BEATS:
-                return self.save(j, "no run yet for '%s' (beat %d)" % (j["sending"], j["lost_beats"]))
-            self.store.abandon(j["fire_id"], "no run found after %d beats" % LOST_BEATS)
-            return self.transient(j, "'%s' went out without a run id and no run followed" % j["sending"])
-        self.store.abandon(j["fire_id"], "send interrupted before run id")
-        return self.transient(j, "send interrupted before run id")
+            if j["lost_beats"] == LOST_BEATS:
+                return self.save(j, "send outcome unknown; reserved without replay")
+            return self.save(j, "no owned receipt for '%s' (beat %d)" % (j["sending"], j["lost_beats"]))
 
     def finished_run(self, j):
         if j.get("run") is None and j.get("sending"):
             return self.recover_sending(j)
-        r = self.account("get_run", {"agentId": j["agent"], "runId": j["run"]})
+        fire = self.job_fire(j, running=False)
+        if fire is None:
+            return None
+        r = (self.account('get_run', {'agentId': j['agent'], 'runId': j['run']}) if fire['status'] == 'running'
+             else stops.saved_terminal(fire, j))
+        if not stops.matched(r, j):
+            return None
         if r.get("status") == "running":
             return self.clock_check(j, r)
+        if r.get("status") not in intent_drain.TERMINAL or self.finish_credential_failure(j, r):
+            return None
+        if fire['terminal_reply'] and fire['strike_applied'] not in (0, 1):
+            return None
         j.setdefault("warm", {})[j["agent"]] = [j["copy"], self.now()]
         j["handover"] = None if r.get("status") == "done" else r.get("handoverPath")
-        self.record_tokens(j, r)
         ended = r.get("finishedAt")
-        self.store.close_run(j["run"], {"done": "done", "cancelled": "cancelled"}.get(r.get("status"), "error"),
-                             at=ended if isinstance(ended, str) and ended else None, **self.kept_tokens(j["run"]))
+        if not self.close_job_fire(j, r["status"], r, remember=True, at=ended if isinstance(ended, str) and ended else None):
+            return None
         if r.get("status") == "done":
-            self.strike(j, True)
+            self.terminal_strike(j, True)
             j["attempt"] = 1
             g = r.get("goal")
             j["not_met"] = None
             if isinstance(g, dict) and g.get("state") == "not_met":
                 verdicts = [v for v in g.get("verdicts") or [] if isinstance(v, dict)]
                 why = str((verdicts[-1] if verdicts else {}).get("reason") or "no reason given")[:150]
+                limit = int(g.get("turnLimit") or 3)
+                if len(verdicts) < limit and "goal_resent" not in j:
+                    j["goal_resent"] = True
+                    reason = "run %s of %s ended with %d of %d answers: %s" % (
+                        j["run"], self.names.get(j["agent"], j["agent"][:8]), len(verdicts), limit, why)
+                    return self.failed_attempt(j, reason, "ended")
                 j["not_met"] = "goal not met after %s answers: %s" % (len(verdicts) or "its", why)
             return r.get("output") or ""
         why = "run %s of %s ended %s: %s" % (j["run"], self.names.get(j["agent"], j["agent"][:8]), r.get("status"), str(r.get("error") or "-")[:120])
-        self.strike(j, False)
+        self.terminal_strike(j, False)
+        if fire['status'] == 'cancelled' and fire['error']:
+            return self.failed_attempt(j, fire['error'], "cancel")
         row = dict(r, runId=r.get("runId") or j["run"], startedAt=r.get("startedAt") or "1970-01-01T00:00:00Z")
         kind, _ = clocks.outcome(row, None, self.now(), self.cfg.get("clocks"))
         if clocks.klass(kind, row) == "transient":
-            self.store.close_run(j["run"], "held", error=why[:200], **self.kept_tokens(j["run"]))
-            return self.transient(j, why)
+            with self.store._tx():
+                self.close_job_fire(j, "held", error=why[:200])
+                return self.transient(j, why)
         if clocks.klass(kind, row) == "plan_limit":
-            return self.plan_limit_or_fail(j, why, str(r.get("error") or "-"))
+            with self.store._tx():
+                return self.plan_limit_or_fail(j, why, str(r.get("error") or "-"))
         return self.failed_attempt(j, why, "ended")
 
+    def cancel_result(self, j, row):
+        if not stops.matched(row, j) or row.get('status') not in intent_drain.TERMINAL or self.job_fire(j) is None:
+            return False
+        if self.finish_credential_failure(j, row):
+            return False
+        return True
+
+    def finish_credential_failure(self, j, r):
+        code = r.get("errorCode")
+        legacy_rejection = code is None and r.get("error") == AUTH_REJECTED
+        if r.get("status") != "error" or not (code in ("provider_unauthorized", "provider_auth_renewed") or legacy_rejection):
+            return False
+        why = "Provider authentication failed after run %s was accepted; not resent" % j["run"]
+        ended = r.get("finishedAt")
+        if not self.close_job_fire(j, "error", r, remember=True, at=ended if isinstance(ended, str) and ended else None, error=why):
+            return True
+        j.pop("retry_attempt", None)
+        self.end(j, "failed", why, credential_failure=True, not_before=None, handover=None)
+        return True
+
+    def retry_result_allows_replay(self, j):
+        run = j.get("run")
+        if not j.get("retry_attempt") or not run:
+            return True
+        if self.job_fire(j, running=False) is None:
+            return False
+        try:
+            r = self.account("get_run", {"agentId": j["agent"], "runId": run})
+        except Error:
+            return False
+        if not stops.matched(r, j) or r.get("status") not in intent_drain.TERMINAL:
+            return False
+        return not self.finish_credential_failure(j, r)
+
     def plan_limit_or_fail(self, j, why, error):
-        if pools.provider_of(self.cfg, j.get("agent")) == "claude":
+        if (j.get("route_provider") or pools.provider_of(self.cfg, j.get("agent"))) == "claude":
             return self.plan_limit(j, why, error)
-        self.store.close_run(j["run"], "held", error=why[:200], **self.kept_tokens(j["run"]))
+        self.close_job_fire(j, "held", error=why[:200])
         now = self.now()
         hold_s = self.limit_until(j, error, now) - now
         strikes.fail(self.store, j["agent"], now, 1, hold_s)
@@ -1514,71 +1811,111 @@ class Dispatcher:
         return None
 
     def close_stale(self):
-        ids = {n: a for a, n in self.names.items()}
-        live = {j.get("run") for j in self.jobs() if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
-        rows = self.store.db.execute("SELECT run_id, coworker FROM fires WHERE status='running' AND run_id IS NOT NULL "
-                                     "AND (job GLOB '[0-9]*' OR job GLOB 'plan:*') AND intent_at < ? ORDER BY id",
+        jobs = self.jobs()
+        live = {j.get("run") for j in jobs if j["state"] in RUNNING} | {r.get("run") for r in self.station.live().values()}
+
+        live.update(row.get('run') for row in self.station.live_rechecks().values())
+        live.update(row.get('run') for row in self.resolver.records(self).values() if row.get('state') == 'resolving')
+        for j in jobs:
+            if j.get("sending"):
+                live.update(r[0] for r in self.store.db.execute(
+                    "SELECT run_id FROM fires WHERE job=? AND status='running' AND run_id IS NOT NULL", (str(j["issue"]),)))
+        if self.settling_drain():
+            pinned = {j.get("fire_id") for j in intent_drain.jobs(self.store) if type(j.get("fire_id")) is int}
+            live.update(r["run_id"] for r in self.store.running() if r["id"] in pinned)
+        rows = self.store.db.execute("SELECT id, run_id, agent_id FROM fires WHERE status='running' AND run_id<>'' AND stage<>'replan' "
+                                     "AND chunk='' AND slug='' AND (job GLOB '[0-9]*' OR job GLOB 'plan:*') AND intent_at < ? ORDER BY id",
                                      (iso(self.now() - STALE_RUN_S),)).fetchall()
-        skip = self.__dict__.setdefault("stale_skip", set())
-        for run, who in [r for r in rows if r[0] not in live and r[0] not in skip][:STALE_RUNS_A_BEAT]:
-            if who not in ids:
-                self.store.db.execute("UPDATE fires SET status='lost', ended_at=?, error=? WHERE run_id=?",
-                                      (iso(self.now()), "coworker %s is not in the pools: the run cannot be read" % who, run))
+        cursor = getattr(self, 'stale_cursor', 0)
+        candidates = sorted((r for r in rows if r['run_id'] not in live), key=lambda r: (r['id'] <= cursor, r['id']))
+        for fid, run, owner in candidates[:STALE_RUNS_A_BEAT]:
+            self.stale_cursor = fid
+            if not owner or not self.store.unique_claim(fid, run, owner):
                 continue
-            try:
-                r = self.account("get_run", {"agentId": ids[who], "runId": run}) or {}
-            except Error:
-                skip.add(run)
-                continue
-            if r.get("status") == "running":
-                skip.add(run)
+            r, _ = intent_drain.terminal(self.account, owner, run)
+            if r is None:
                 continue
             counts = planning.tokens(r) or {}
             ended = r.get("finishedAt")
-            self.store.close_run(run, {"done": "done", "cancelled": "cancelled"}.get(r.get("status"), "error"),
-                                 at=ended if isinstance(ended, str) and ended else None, **counts)
+            self.store.close_fire(fid, run, r['status'], at=ended if isinstance(ended, str) and ended else None, **counts)
+
+    def replan_agent(self, fire):
+        j = self.store.get_job(fire['job']) or {}
+        if j.get('sending') and j.get('fire_id') == fire['id']:
+            return None
+        if fire['agent_id']:
+            return fire['agent_id']
+        agent, run = j.get('agent'), fire['run_id']
+        if not agent or (j.get('fire_id'), j.get('run'), j.get('replan_run')) != (fire['id'], run, run):
+            return None
+        if str(j.get('issue')) != fire['job'] or not intent_drain.owns_fire(j, agent, fire['coworker'], self.cfg):
+            return None
+        self.store.db.execute('UPDATE fires SET agent_id=? WHERE id=?', (agent, fire['id']))
+        return agent
 
     def close_replans(self):
-        for j in self.jobs():
-            run = j.get("replan_run")
-            if not run:
+        for fire in self.store.running_replans():
+            agent, run = self.replan_agent(fire), fire['run_id']
+            if not agent or not self.store.unique_claim(fire['id'], run, agent):
                 continue
-            fire = self.store.db.execute("SELECT status FROM fires WHERE run_id=?", (run,)).fetchone()
-            if fire is None or fire[0] != "running":
-                continue
-            r = self.account("get_run", {"agentId": j["agent"], "runId": run}) or {}
-            status = r.get("status")
-            if status == "running":
+            r, _ = intent_drain.terminal(self.account, agent, run)
+            if r is None:
                 continue
             counts = planning.tokens(r)
             if counts is None:
-                log(j["issue"], "token counts of run %s unknown: left at 0" % run)
+                log(fire['job'], "token counts of run %s unknown: left at 0" % run)
                 counts = {}
             ended = r.get("finishedAt")
-            self.store.close_run(run, "done" if status == "done" else "error", at=ended if isinstance(ended, str) and ended else iso(self.now(), ms=True), **counts)
+            self.store.close_fire(fire['id'], run, r['status'], at=ended if isinstance(ended, str) and ended else None, replan_agent=agent, **counts)
 
-    def record_tokens(self, j, r):
-        ti, to = r.get("inputTokens"), r.get("outputTokens")
-        if all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (ti, to)):
-            cr = r.get("cachedInputTokens")
-            cr = cr if isinstance(cr, int) and not isinstance(cr, bool) and cr >= 0 else None
-            self.store.db.execute("UPDATE fires SET tokens_in=?, tokens_out=?, cache_read=? WHERE run_id=?", (ti, to, cr, j["run"]))
-        else:
-            log(j["issue"], "token counts of run %s unknown: left at 0" % j["run"])
+    def job_fire(self, j, *, running=True):
+        fid, run, agent, at = (j.get(k) for k in ('fire_id', 'run', 'agent', 'intent_at'))
+        stage = j.get('intent_stage', j.get('sending_step'))
+        if type(fid) is not int or not all(isinstance(s, str) and s and s == s.strip() for s in (run, agent, at, stage)):
+            return None
+        fire = self.store.db.execute("SELECT * FROM fires WHERE id=? AND job=? AND run_id=? AND chunk='' AND slug='' "
+                                     "AND intent_at=? AND stage<>'replan' AND NOT EXISTS (SELECT 1 FROM fires other "
+                                     "WHERE other.id<>fires.id AND other.run_id=fires.run_id "
+                                     "AND (other.agent_id IS NULL OR other.agent_id=?))",
+                                     (fid, str(j['issue']), run, at, agent)).fetchone()
+        if not fire or (running and fire['status'] != 'running') or not self.store.unique_claim(fid, run, agent):
+            return None
+        if fire['stage'] != stage and not ('intent_stage' not in j and j.get('attempt') == 2 and fire['stage'] == stage + ' again'):
+            return None
+        if fire['agent_id'] is not None and fire['agent_id'] != agent:
+            return None
+        if ('intent_owner' in j or not fire['agent_id']) and not intent_drain.owns_fire(j, agent, fire['coworker'], self.cfg):
+            return None
+        return fire
 
-    def kept_tokens(self, run_id):
-        row = self.store.db.execute("SELECT tokens_in, tokens_out, cache_read FROM fires WHERE run_id=?", (run_id,)).fetchone()
-        return {"tokens_in": row[0], "tokens_out": row[1], "cache_read": row[2]} if row else {}
+    def close_job_fire(self, j, status, result=None, *, remember=False, **details):
+        fire = self.job_fire(j, running=False)
+        if not fire or (result is not None and not stops.matched(result, j)):
+            return False
+        fid, run = fire['id'], fire['run_id']
+        if remember and result is not None and result.get('status') in intent_drain.TERMINAL:
+            if fire['terminal_reply']:
+                return result == stops.saved_terminal(fire, j)
+            reply = {k: result[k] for k in ('runId', 'agentId', 'status', 'output', 'error', 'errorCode',
+                                         'handoverPath', 'finishedAt', 'startedAt', 'goal', 'inputTokens', 'outputTokens',
+                                         'cachedInputTokens') if k in result}
+            details['terminal_reply'] = {'dispatcherFollowOnV2': reply}
+        counts = planning.tokens(result or {})
+        if counts is None:
+            if result is not None:
+                log(j['issue'], "token counts of run %s unknown: keeping previous counts" % run)
+            counts = {key: fire[key] for key in ('tokens_in', 'tokens_out', 'cache_read')}
+        return self.store.close_fire(fid, run, status, **details, **counts)
 
     def limit_until(self, j, error, now):
-        own = (self.failover.get(j.get("agent")) or {}).get("id") or self.runs_on.get(j.get("agent"))
+        own = j.get("route_connection")
         at = renewal.limited_until(self.connections, now, [own], with_default=False) if own else \
             renewal.limited_until(self.connections, now)
         at = at or renewal.resets_in_text(error, now)
         return at if at and at > now else now + holds.PLAN_LIMIT_HOLD_S
 
     def plan_limit(self, j, why, error):
-        self.store.close_run(j["run"], "held", error=why[:200], **self.kept_tokens(j["run"]))
+        self.close_job_fire(j, "held", error=why[:200])
         now = self.now()
         until = self.limit_until(j, error, now)
         holds.arm(self.store, "plan limit", until)
@@ -1608,7 +1945,7 @@ class Dispatcher:
         return None
 
     def clock_check(self, j, r):
-        if "steps" not in r or "startedAt" not in r:
+        if not stops.matched(r, j) or self.job_fire(j) is None or "steps" not in r or "startedAt" not in r:
             return None
         n, now = str(j["issue"]), self.now()
         try:
@@ -1616,20 +1953,21 @@ class Dispatcher:
         except ValueError:
             prev = None
         seen = clocks.seen_after(r, prev, iso(now, True))
-        if prev is None and not j.get("fire_id"):
-            seen = {"steps": seen["steps"], "at": iso(now, True)}
         if seen != prev:
             self.store.set(n, "seen", json.dumps(seen))
-            if j.get("fire_id"):
-                self.store.steps_seen(j["fire_id"], seen["steps"], seen["at"])
+            self.store.steps_seen(j["fire_id"], seen["steps"], seen["at"], run_id=j['run'])
         kind, why = clocks.outcome(r, seen, now, self.cfg.get("clocks"))
         if kind != "CANCEL":
             return None
         c = self.account("cancel_run", {"agentId": j["agent"], "runId": j["run"]})
+        if not self.cancel_result(j, c) or c["status"] != "cancelled":
+            return None
         log(j["issue"], "%s; cancelled (wasRunning %s)" % (why, c.get("wasRunning")))
-        self.store.close_run(j["run"], "cancelled", error=why[:200])
-        self.strike(j, False)
-        j["handover"] = r.get("handoverPath")
+        result = dict({k: r[k] for k in ('handoverPath', 'inputTokens', 'outputTokens', 'cachedInputTokens') if k in r}, **c)
+        if not self.close_job_fire(j, "cancelled", result, remember=True, error=why[:200]):
+            return None
+        self.terminal_strike(j, False)
+        j["handover"] = result.get("handoverPath")
         return self.failed_attempt(j, why, "cancel")
 
     def transient(self, j, reason, room=False):
@@ -1644,7 +1982,7 @@ class Dispatcher:
         return None
 
     def lost_run(self, j):
-        return self.recover_sending(j, immediate=False)
+        return self.recover_sending(j)
 
     def not_met_reason(self, j, out):
         if j.get("not_met") and not final_line(out, ("BLOCKED:",)):
@@ -1759,6 +2097,8 @@ class Dispatcher:
         row = self.store.get_all("recheck:%d" % j["issue"])
         since = (j.get("recheck") or {}).get("at") or 0
         current = row.get("attempt") == str(j.get("rechecks"))
+        if current and row.get("state") in ("sending", "running"):
+            return False
         if not self.recheck_tries() or (not current and self.now() - since > RECHECK_WAIT_S):
             log(j["issue"], "fact recheck not answered: the job builds on what it has")
             return True
@@ -1819,12 +2159,18 @@ class Dispatcher:
                 return
         if st in states.QUEUE and j.get("not_before") and self.now() < j["not_before"]:
             return
-        if st in states.QUEUE and self.work is not None and j["issue"] not in self.work["issues"]:
+        if st == "queued" and self.work is not None and j["issue"] not in self.work["issues"]:
             return
-        if st == "queued" and not self.taking:
+        if st == "queued" and (not self.taking or j["issue"] in self.deferred_starts):
             return
-        if st == "queued" and proven_line(j.get("body")):
+        if st in states.QUEUE and self.cfg.get("one_file_one_job") and self.file_holder(j["issue"], j.get("paths") or [], stage=st):
+            return
+        if st in states.QUEUE and not self.retry_result_allows_replay(j):
+            return
+        if st == "queued" and proven_line(j.get("body")) and not depends_on({"number": int(j["issue"]), "body": j.get("body") or ""}):
             if self.take(j):
+                if self.recheck_first(j):
+                    return
                 self.open_proven(j, proven_line(j.get("body")))
             return
         if st == "queued":
@@ -2173,6 +2519,19 @@ class Dispatcher:
         passed = {r.get("workflow_id") for r in runs if r.get("conclusion") == "success" and r.get("workflow_id") is not None}
         return head if checks_verdict(runs)[0] == "OK" and failed <= passed else None
 
+    def red_before(self, sha, failed):
+        if not failed:
+            return None
+        try:
+            parent = self.gh(["api", "repos/%s/commits/%s" % (self.repo, sha), "--jq", ".parents[0].sha"]).strip()
+            if not parent:
+                return None
+            runs = json.loads(self.gh(["api", "repos/%s/actions/runs?head_sha=%s&per_page=100" % (self.repo, parent)])).get("workflow_runs") or []
+        except (Error, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            return None
+        red = {r.get("workflow_id") for r in runs if r.get("conclusion") in ("failure", "timed_out")}
+        return parent if failed <= red else None
+
     def dev_results(self):
         for j in self.jobs():
             if j["state"] != "merged" or not j.get("own_merge") or j.get("dev_result") in ("green", "unproved"):
@@ -2188,11 +2547,14 @@ class Dispatcher:
             passed_on_merge = {r.get("workflow_id") for r in runs if r.get("conclusion") in OK_CONCLUSIONS}
             unproven = {r.get("workflow_id") for r in runs if r.get("workflow_id") not in passed_on_merge}
             healed = self.dev_healed(j["merge_sha"], unproven) if verdict == "FAIL" else None
+            failed = {r.get("workflow_id") for r in runs if r.get("conclusion") in ("failure", "timed_out")}
             if verdict == "OK":
                 result = "green"
             elif healed:
                 result, why = "green", "dev green again at %s, a later commit that contains this merge" % healed[:7]
                 j["dev_healed_by"] = healed
+            elif verdict == "FAIL" and (parent := self.red_before(j["merge_sha"], failed)):
+                result, why = "unproved", "dev was already red at %s before this merge: %s" % (parent[:7], why)
             elif verdict == "FAIL" and "dev_rerun" not in j:
                 for r in runs:
                     if r.get("conclusion") in ("failure", "timed_out") and r.get("id") is not None:
@@ -2263,6 +2625,11 @@ class Dispatcher:
                 text = "The factory dispatcher merged pull request %s at %s." % (pr, j["head"][:7])
             elif j["state"] == "returned":
                 text = "The factory dispatcher stopped this job: returned to the planner. Pull request: %s. Reason: %s" % (pr, j.get("reason") or "-")
+                kind = next((k for k in ("proof", "review") if (j.get("reason") or "").startswith("plan: %s: " % k)), None)
+                if kind:
+                    who = j.get({"proof": "prover", "review": "reviewer"}[kind])
+                    text += "\nFound by %s in the %s of pull request #%s at %s." % (
+                        self.names.get(who, who) if who else "-", kind, j.get("pr"), (j.get("head") or "-")[:7])
             elif j["state"] == "superseded":
                 text = "The factory dispatcher closed this issue: the Run lines pass on today's dev, so the work was already done by %s." % j.get("done_by")
             elif j["state"] == "unsolvable":
@@ -2278,7 +2645,7 @@ class Dispatcher:
             j["commented"] = True
             self.save(j, "commented")
         if not j.get("relabelled"):
-            done = "factory-done" if j["state"] in ("merged", "superseded") else "factory-unsolvable" if j["state"] == "unsolvable" else "factory-blocked"
+            done = "factory-plan" if j["state"] == "returned" and self.re_plannable(j["issue"], "returned") else "factory-done" if j["state"] in ("merged", "superseded") else "factory-unsolvable" if j["state"] == "unsolvable" else "factory-blocked"
             off = ["--remove-label", "factory-blocked"] if done == "factory-unsolvable" else []
             self.gh(["issue", "edit", n, "-R", self.repo, "--remove-label", self.label, *off, "--add-label", done])
             j["relabelled"] = True
@@ -2322,24 +2689,38 @@ class Dispatcher:
         now = self.now()
         if self.runs_on_at is not None and now - self.runs_on_at < RUNS_ON_TTL_S:
             return set(self.runs_on.values())
-        found, unknown = {}, set()
+        found, models, defaults, unknown = {}, {}, set(), set()
         for t in pools.types(self.cfg).values():
             for c in t.get("coworkers", []):
+                agent = c["id"]
                 try:
-                    runs_on = (self.account("get_agent", {"agentId": c["id"]}) or {}).get("runsOn")
+                    coworker = self.account("get_agent", {"agentId": agent})
+                    runs_on = coworker.get("runsOn") if isinstance(coworker, dict) else None
                 except (Error, KeyError, TypeError, ValueError):
-                    unknown.add(c["id"])
+                    unknown.add(agent)
                     continue
-                conn = runs_on.get("connectionId") if isinstance(runs_on, dict) else None
-                if isinstance(conn, str) and conn:
-                    found[c["id"]] = conn
+                if not isinstance(runs_on, dict) or "runsOn" in (coworker.get("unavailable") or ()):
+                    unknown.add(agent)
+                    continue
+                if conn := provider_routes.wire_id(runs_on.get("connectionId"), provider_routes.CONNECTION):
+                    found[agent] = conn
+                if isinstance(runs_on.get("model"), str):
+                    models[agent] = runs_on["model"]
+                if runs_on.get("followsWorkspaceDefault") is True:
+                    defaults.add(agent)
         self.runs_on, self.runs_on_unknown, self.runs_on_at = found, unknown, None if unknown else now
+        self.agent_models, self.route_defaults = models, defaults
         return set(found.values())
 
     def renewal_hold(self):
+        previous = self.route_inventory
+        self.route_inventory = None
         try:
             self.connections = None
             answer = self.connections = self.account("list_ai_connections", {})
+            self.route_inventory = provider_routes.inventory(answer, self.off_connections)
+            if self.route_inventory != previous:
+                self.runs_on_at = None
             used = self.used_connections()
             limit = int((self.cfg.get("clocks") or {}).get("run_limit_s", 2700)) // 60 + 5
             is_due = renewal.due(answer, limit, used)
@@ -2396,11 +2777,32 @@ class Dispatcher:
         if state is not True:
             return
         holds.arm(self.store, "update", self.now() + 2 * self.cfg.get("poll_s", 30))
-        sending = self.store.db.execute("SELECT COUNT(*) FROM fires WHERE status='intent' AND intent_at >= ?",
-                                        (iso(self.now() - DRAIN_SEND_S),)).fetchone()[0]
-        left = len(self.own()) + len(self.station.live()) + sending
+        if not self.aggregated_drain:
+            self.publish_drain_left(base, self.drain_left)
+
+    def drain_left(self):
+        sending = sum(j["state"] in RUNNING and bool(j.get("agent")) for j in intent_drain.jobs(self.store))
+        blockers = intent_drain.blockers(self.store)
+        reserved = {b['fire_id'] for b in blockers}
+        replans = sum(row['stage'] == 'replan' and row['id'] not in reserved for row in self.store.running())
+        represented = {(r['job'], str(r['id'])) for r in self.classifier.outstanding()}
+        represented.update((str(r['issue']), str(r.get('fire'))) for r in self.resolver.records(self).values() if r['state'] == 'resolving')
+        for prefix, rows in [('accept:', self.acceptance.live()), ('plan:', self.station.live()), ('', self.station.live_rechecks()),
+                             ('instr:', {n: r for n, r in self.instructions.records().items() if r.get('state') == 'review'})]:
+            represented.update((prefix + str(n), str(r.get('fire'))) for n, r in rows.items() if r.get('agent'))
+        if self.causes.running():
+            represented.add((causes.JOB, str(self.causes.row().get('fire'))))
+        extra = sum((b['job'], str(b['fire_id'])) not in represented for b in blockers)
+        return len(self.ghosts()) - sending + extra + replans
+
+    def publish_drain_left(self, base, count):
+        path = os.path.join(base, "drain-left")
         try:
-            refresh.write(os.path.join(base, "drain-left"), str(left))
+            refresh.write(path, "?")
+            mark = os.stat(os.path.join(base, "drain"))
+            left = count()
+            if left is not None and os.stat(os.path.join(base, "drain")) == mark:
+                refresh.write(path, str(left))
         except OSError as e:
             log("-", "drain count not written: %s" % type(e).__name__)
 
@@ -2420,11 +2822,16 @@ class Dispatcher:
     def once(self):
         self.heartbeat()
         self.renewal_hold()
+        clean = True
+        try:
+            self.close_replans()
+        except Exception as e:
+            clean = False
+            log("-", "replans: %s" % (e if isinstance(e, Error) else type(e).__name__))
         self.drain_hold()
         self.control_hold()
         self.cfg["held"] = holds.blocks_all(self.store, self.now())
         self.cfg["held_plan"] = holds.blocks_subscription(self.store, self.now())
-        clean = True
         try:
             if self.taking:
                 self.intake()
@@ -2443,7 +2850,7 @@ class Dispatcher:
             clean = False
             log("-", "planning: %s" % (e if isinstance(e, Error) else type(e).__name__))
         try:
-            self.classifier.once()
+            self.classifier.once(admit=self.taking)
         except Exception as e:
             clean = False
             log("-", "classify: %s" % (e if isinstance(e, Error) else type(e).__name__))
@@ -2479,14 +2886,9 @@ class Dispatcher:
         except Exception as e:
             clean = False
             log("-", "tier floor: %s" % (e if isinstance(e, Error) else type(e).__name__))
-        try:
-            self.close_replans()
-        except Exception as e:
-            clean = False
-            log("-", "replans: %s" % (e if isinstance(e, Error) else type(e).__name__))
         stepped = 0
         raised = []
-        for j in self.jobs():
+        for j in self.work_rank(self.jobs(), "issue"):
             did_step = j["state"] not in END
             prev = {k: j[k] for k in ("errors", "failing_since", "last_error") if k in j}
             try:
@@ -2523,7 +2925,7 @@ class Dispatcher:
             log("-", "pass outage: %d jobs failed, counters kept" % len(raised))
         else:
             for j, _ in raised:
-                if j["errors"] >= 20 and self.now() - j["failing_since"] >= FAIL_AFTER_S and j["state"] not in END:
+                if j["errors"] >= 20 and self.now() - j["failing_since"] >= FAIL_AFTER_S and j["state"] not in END and not j.get("sending"):
                     self.end(j, "failed", "20 passes in a row failed in state %s: %s" % (j["state"], j["last_error"]))
         try:
             p = machine.path()
@@ -2574,7 +2976,9 @@ class Dispatcher:
                 merged.append(j)
         if not merged:
             return
-        open_numbers = {int(i["number"]) for i in json.loads(self.gh(["issue", "list", "-R", self.repo, "--state", "open", "--json", "number", "--limit", "1000"]) or "[]")}
+        numbers = self.gh(["api", "repos/%s/issues?state=open&per_page=100" % self.repo, "--paginate",
+                           "--jq", ".[] | select(.pull_request == null) | .number"])
+        open_numbers = {int(n) for n in numbers.splitlines()}
         records = self.resolver.records(self)
         for n, by in escapes.find(merged, open_numbers, records, now):
             if escapes.record(self.store, n, by, now):
@@ -2586,6 +2990,9 @@ class Dispatcher:
             used = r.get("attempt", 1) >= resolver.ATTEMPTS or r.get("sends", 0) >= resolver.SEND_MAX
             j = self.store.get_job(m.group(1)) if m and r.get("state") == resolver.OWNER and used else None
             if j and j["state"] in problems.ENDED:
+                if j.get("requeued_take") == (j.get("take") or 1):
+                    log(j["issue"], "problem %s: attempts spent, but the job is requeued; left to intake" % key)
+                    continue
                 self.unsolvable(j, "the resolver's attempts on problem %s are spent: %s" % (key, r.get("line") or "-"))
 
     def note_problems(self, known):
@@ -2618,6 +3025,8 @@ class Dispatcher:
         if d is None:
             return None
         out = dict(d, holds=snap.get("holds", []))
+        if snap.get("intent_drain"):
+            out["intent_drain"] = snap["intent_drain"]
         try:
             records = self.station.records()
             live = self.station.live()
@@ -2671,6 +3080,18 @@ class Dispatcher:
                                            plan=renewal.plan(self.connections, now, set(self.runs_on.values())), machine=self.machine)
             digest.alarm(self.store, snap.get("digest"), now)
             snap.update(self.extra())
+            blocked = self.drain_report()
+            if blocked:
+                snap["intent_drain"] = blocked
+            if blocked and self.settling_drain():
+                kind = "drain blocked: " + blocked["reason"].replace("_", " ")
+                until = max([now] + [clocks.L.ts(h["until"]) for h in snap["holds"]])
+                snap["holds"] = [{"kind": kind, "until": iso(until + self.cfg.get("poll_s", 30))}, *snap["holds"][:9]]
+                if blocked != self.drain_reported:
+                    log("-", "%s (%d unresolved intents)" % (kind, blocked["count"]))
+                self.drain_reported = blocked
+            else:
+                self.drain_reported = None
             status = self.status(snap)
             snap = snapshot.fit(snap)
             if set(snap) <= set(snapshot.MINIMAL):
@@ -2718,11 +3139,67 @@ def settings():
         return json.load(f)
 
 
+def intent_operation(cfg, args):
+    import lines
+    try:
+        if not lines.REPO.fullmatch(args.repo):
+            raise ValueError("invalid repository")
+        with contextlib.ExitStack() as stack:
+            def opened(repo):
+                path = lines.ledger_path(cfg, repo)
+                if not os.path.isfile(path):
+                    raise ValueError("ledger unavailable")
+                store = ledger_store.Store(path)
+                stack.callback(store.close)
+                if store.get_all("-").get("project_of") != repo:
+                    raise ValueError("ledger/project mismatch")
+                return store
+
+            home = opened(cfg["repo"])
+            target = home if args.repo == cfg["repo"] else opened(args.repo)
+            if args.cmd == "intent-status":
+                blocked = intent_drain.status({args.repo: target})
+                if blocked:
+                    receipts = {(str(j["issue"]), j["fire_id"], j["sending"]): rid for j in intent_drain.jobs(target)
+                                if (rid := intent_drain.receipt(target, j, cfg))}
+                    blocked["intents"] = [dict(i, run_id=receipts.get((i["job"], i["fire_id"], i["stage"]))) for i in intent_drain.blockers(target)]
+                print(json.dumps(blocked or {"state": "no_unresolved_intent"}))
+                return 0
+            control = json.loads(home.get_all("-").get("control") or "{}")
+            if not isinstance(control, dict) or control.get("state") not in ("DRAINING", "STOPPED"):
+                raise ValueError("require persisted DRAINING or STOPPED control")
+            url = os.environ.get("DISPATCH_ACCOUNT_URL")
+            if not url:
+                raise ValueError("DISPATCH_ACCOUNT_URL is not set")
+            account = make_account(url, read_secret(cfg.get("account_key_file", "/run/secrets/account_key")))
+            decision = {k: getattr(args, k) for k in ("repo", "issue", "fire_id", "run_id", "by", "reference")}
+            result = intent_drain.reconcile(target, account, decision, cfg)
+            print(json.dumps(result))
+            return 0 if result["outcome"] == "settled" else 1
+    except (ValueError, RuntimeError) as e:
+        print("dispatch: %s" % e, file=sys.stderr)
+    except (OSError, sqlite3.Error) as e:
+        print("dispatch: intent operation unavailable: %s" % type(e).__name__, file=sys.stderr)
+    return 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="dispatch")
-    ap.add_argument("cmd", choices=("run", "once"))
+    commands = ap.add_subparsers(dest="cmd", required=True)
+    commands.add_parser("run")
+    commands.add_parser("once")
+    commands.add_parser("intent-status").add_argument("repo")
+    settle = commands.add_parser("reconcile-intent")
+    settle.add_argument("repo")
+    settle.add_argument("issue", type=int)
+    settle.add_argument("fire_id", type=int)
+    settle.add_argument("run_id")
+    settle.add_argument("reference")
+    settle.add_argument("--by", required=True)
     a = ap.parse_args(argv)
     cfg = settings()
+    if a.cmd in ("intent-status", "reconcile-intent"):
+        return intent_operation(cfg, a)
     if not cfg.get("proof"):
         print("dispatch: proof is off in dispatch.json; refusing to start", file=sys.stderr)
         return 1

@@ -19,15 +19,16 @@ class StoreRead(unittest.TestCase):
         st.put_job("5", "blocked", {"issue": 5, "title": "T", "body": ""}, "why", at=at)
         fid = st.intent("5", "", "build", coworker="CODE", at=storeread.iso(NOW - 4000))
         st.fired(fid, "run-1")
-        st.close_run("run-1", "error", at=at, error="interrupted: engine restarted")
+        st.close_fire(fid, "run-1", "error", at=at, error="interrupted: engine restarted")
         for n in (1, 2):
             rid = "rev-%d" % n
-            st.fired(st.intent("5", "", "review %d of #9 at abc1234" % n, coworker="LINUS", at=storeread.iso(NOW - 4000)), rid)
-            st.close_run(rid, "done", at=storeread.iso(NOW - 3900))
+            fid = st.intent("5", "", "review %d of #9 at abc1234" % n, coworker="LINUS", at=storeread.iso(NOW - 4000))
+            st.fired(fid, rid)
+            st.close_fire(fid, rid, "done", at=storeread.iso(NOW - 3900))
         st.fired(st.intent("5", "", "proof of #9 at abc1234", coworker="BARBARA", at=storeread.iso(NOW - 5000)), "open-1")
         st.intent("5", "", "proof of #9 at abc1234", coworker="BARBARA", at=storeread.iso(NOW - 4500))
         st.set("escaped", "5|reopened", '{"job": "5"}')
-        st.db.close()
+        st.close()
 
     def read(self):
         db = sqlite3.connect("file:%s?mode=ro" % self.path, uri=True)

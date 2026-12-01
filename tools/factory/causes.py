@@ -193,10 +193,6 @@ def iso(t):
     return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def count(x):
-    return x if isinstance(x, int) and not isinstance(x, bool) and x >= 0 else 0
-
-
 def ended_jobs(store):
     out = []
     for r in store.db.execute("SELECT job, state FROM jobs").fetchall():
@@ -243,18 +239,18 @@ class Station:
 
     def owner_stop(self, log):
         row = self.row()
-        if row.get("state") == "running" and row.get("run") and stops.cancel(self.account, self.store, row.get("agent"), row["run"], log):
+        if row.get("state") == "running" and row.get("run") and stops.cancel(self.account, self.store, JOB, row, log, JOB, self.cfg):
             self.put("state", stops.CANCELLED)
 
     def once(self, beat, running):
         start_beat = (beat - 1) % EVERY == 0
         if start_beat:
             self.measure()
+        if self.row().get("state") == "running":
+            return self.poll(self.row())
         boss, _ = self.boss()
         if boss is None:
             return
-        if self.row().get("state") == "running":
-            return self.poll(self.row())
         if start_beat:
             self.start(running)
 
@@ -353,46 +349,36 @@ class Station:
             model = None
         if model:
             args.update(model)
-        fire = self.store.intent(JOB, "", JOB, coworker=self.name)
+        with self.store._tx():
+            fire = self.store.intent(JOB, "", JOB, coworker=self.name, agent_id=agent)
+            self.store.set_many(JOB, (("state", "running"), ("agent", agent), ("copy", copy), ("run", ""),
+                                      ("started", now), ("fire", fire),
+                                      ("upto", max((e["id"] for e in events), default=int(cur.get("last_id") or 0))),
+                                      ("groups", json.dumps(sorted({group(e) for e in events} | {c["grp"] for c in pending})))))
         try:
-            res = self.account("send_message", args) or {}
-        except Exception as e:
-            self.store.abandon(fire, str(e)[:200])
-            return self.log("-", "causes: send to %s raised: %s" % (self.name, str(e)[:200]))
-        rid = res.get("runId")
+            rid = stops.send(self.account, args)
+        except stops.Refused as e:
+            with self.store._tx():
+                self.store.abandon(fire, str(e)[:200])
+                self.put('state', cur.get('state') or 'idle')
+            return
         if not rid:
-            self.store.abandon(fire, "no run id after send")
-            return self.log("-", "causes: no run id from %s" % self.name)
-        self.store.fired(fire, rid)
-        self.put("state", "running")
-        self.put("agent", agent)
-        self.put("copy", copy)
-        self.put("run", rid)
-        self.put("started", now)
-        self.put("fire", fire)
-        self.put("upto", max((e["id"] for e in events), default=int(cur.get("last_id") or 0)))
-        self.put("groups", json.dumps(sorted({group(e) for e in events} | {c["grp"] for c in pending})))
+            return
+        with self.store._tx():
+            self.store.fired(fire, rid)
+            self.put('run', rid)
         for c in pending:
             self.store.set_change(c["id"], told=1)
         self.put("asks", int(cur.get("asks") or 0) + 1)
         self.log("-", "causes: %d failure events sent to %s (run %s)" % (len(events), self.name, rid))
 
     def poll(self, row):
-        run, agent = row.get("run"), row.get("agent")
-        if not run:
-            self.store.abandon(int(row["fire"]), "the send was cut off before a run id was kept")
-            return self.put("state", "idle")
-        got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
-        status = got.get("status")
-        if status == "running":
-            limit = int((self.cfg.get("clocks") or {}).get("run_limit_s", RUN_LIMIT))
-            if self.now() - float(row["started"]) <= limit:
-                return
-            self.account("cancel_run", {"agentId": agent, "runId": run})
-            status = "cancelled"
-        self.store.close_run(run, status if status in ("done", "cancelled") else "error",
-                             tokens_in=count(got.get("inputTokens")), tokens_out=count(got.get("outputTokens")),
-                             cache_read=count(got.get("cachedInputTokens")))
+        limit = int((self.cfg.get('clocks') or {}).get('run_limit_s', RUN_LIMIT))
+        fid, got = stops.terminal(self.account, self.store, JOB, row, JOB, self.cfg,
+                                  lambda: self.now() - float(row['started']) > limit)
+        if got is None or not self.store.close_fire(fid, row['run'], got['status'], **stops.counts(got)):
+            return
+        status = got['status']
         if status != "done":
             return self.bad(row, "the run ended %s" % status)
         kind, rows, line = outcome(got.get("output"), json.loads(row.get("groups") or "[]"))

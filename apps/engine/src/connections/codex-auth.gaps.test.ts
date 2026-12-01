@@ -8,7 +8,7 @@ const { afterEach, beforeEach, describe, expect, it, vi } = await import('vitest
 const { ensureCodexAuth, jwtExpiresAt } = await import('./codex-auth.js')
 const { forgetCredentialRejected, isCredentialRejected, recordCredentialRejected } = await import('./credential-rejections.js')
 const { readEnvFile, writeEnvFile } = await import('../lib/env-file.js')
-const { connectionConfigSchema } = await import('./types.js')
+const { createConnection } = await import('./store.js')
 const { mkdir, readFile, rm, writeFile } = await import('node:fs/promises')
 const { codexAuthPath, codexHomeDir, connectionDir, connectionEnvPath } = await import('../config/paths.js')
 
@@ -18,10 +18,8 @@ function jwt(claims: Record<string, unknown>): string {
     return `header.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.signature`
 }
 
-type Connection = NonNullable<Parameters<typeof ensureCodexAuth>[0]>
-
-function connection(env: Record<string, string>): Connection {
-    return { id: CONNECTION_ID, config: connectionConfigSchema.parse({ name: 'codex', provider: 'codex', createdAt: new Date().toISOString() }), env }
+async function connection(env: Record<string, string>) {
+    return createConnection({ name: 'codex', provider: 'codex', models: [], keys: env }, CONNECTION_ID)
 }
 
 const STALE_ENV = {
@@ -59,7 +57,7 @@ describe('ensureCodexAuth refresh', () => {
     it('refreshes a token about to lapse and hands the CLI the new one', async () => {
         const next = jwt({ exp: 1_900_000_000 })
         answer(200, { access_token: next, refresh_token: 'refresh-new', id_token: 'id-new' })
-        const live = connection({ ...STALE_ENV })
+        const live = await connection({ ...STALE_ENV })
 
         await ensureCodexAuth(live)
 
@@ -76,7 +74,7 @@ describe('ensureCodexAuth refresh', () => {
 
     it('keeps the refresh token and id token it had when the endpoint does not rotate them', async () => {
         answer(200, { access_token: 'opaque-access-token' })
-        const live = connection({ ...STALE_ENV })
+        const live = await connection({ ...STALE_ENV })
         const before = Date.now()
 
         await ensureCodexAuth(live)
@@ -93,7 +91,7 @@ describe('ensureCodexAuth refresh', () => {
         answer(200, { access_token: 'fresh' })
         const { CODEX_OAUTH_EXPIRES_AT: _, ...noExpiry } = STALE_ENV
 
-        await ensureCodexAuth(connection(noExpiry))
+        await ensureCodexAuth(await connection(noExpiry))
 
         expect(fetchMock).toHaveBeenCalledTimes(1)
     })
@@ -104,7 +102,7 @@ describe('ensureCodexAuth refresh', () => {
         ['a body that is not JSON', 502, '<html>bad gateway</html>'],
     ])('leaves the credentials alone after %s, and still writes auth.json', async (_label, status, body) => {
         answer(status, body)
-        const live = connection({ ...STALE_ENV })
+        const live = await connection({ ...STALE_ENV })
 
         await ensureCodexAuth(live)
 
@@ -119,21 +117,21 @@ describe('ensureCodexAuth refresh', () => {
         ['a 502', 502, false],
     ])('flags the credential as rejected only when the refresh token is dead: %s', async (_label, status, rejected) => {
         answer(status, { error: 'invalid_grant' })
-        await ensureCodexAuth(connection({ ...STALE_ENV }))
+        await ensureCodexAuth(await connection({ ...STALE_ENV }))
         expect(isCredentialRejected(CONNECTION_ID)).toBe(rejected)
     })
 
     it('clears the rejection once a refresh goes through', async () => {
         recordCredentialRejected(CONNECTION_ID)
         answer(200, { access_token: 'opaque' })
-        await ensureCodexAuth(connection({ ...STALE_ENV }))
+        await ensureCodexAuth(await connection({ ...STALE_ENV }))
         expect(isCredentialRejected(CONNECTION_ID)).toBe(false)
     })
 
     it('does not reach the endpoint for a stale token that has no refresh token', async () => {
         const { CODEX_OAUTH_REFRESH_TOKEN: _, ...noRefresh } = STALE_ENV
 
-        await ensureCodexAuth(connection(noRefresh))
+        await ensureCodexAuth(await connection(noRefresh))
 
         expect(fetchMock).not.toHaveBeenCalled()
         expect((await authFile()).tokens.refresh_token).toBe('')
@@ -141,7 +139,7 @@ describe('ensureCodexAuth refresh', () => {
 
     it('shares one refresh between concurrent callers of the same connection', async () => {
         answer(200, { access_token: 'shared', refresh_token: 'refresh-new' })
-        const live = connection({ ...STALE_ENV })
+        const live = await connection({ ...STALE_ENV })
 
         await Promise.all([ensureCodexAuth(live), ensureCodexAuth(live), ensureCodexAuth(live)])
 
@@ -151,10 +149,10 @@ describe('ensureCodexAuth refresh', () => {
 
     it('refreshes again on a later call once the first one settled', async () => {
         answer(200, { access_token: 'opaque' })
-        const live = connection({ ...STALE_ENV })
+        const live = await connection({ ...STALE_ENV })
 
         await ensureCodexAuth(live)
-        await ensureCodexAuth(connection({ ...STALE_ENV }))
+        await ensureCodexAuth(await connection({ ...STALE_ENV }))
 
         expect(fetchMock).toHaveBeenCalledTimes(2)
     })
@@ -163,10 +161,10 @@ describe('ensureCodexAuth refresh', () => {
         await writeFile(codexHomeDir(CONNECTION_ID), 'not a directory', 'utf8')
         const { CODEX_OAUTH_REFRESH_TOKEN: _, ...noRefresh } = STALE_ENV
 
-        await expect(ensureCodexAuth(connection(noRefresh))).resolves.toBeUndefined()
+        await expect(ensureCodexAuth(await connection(noRefresh))).resolves.toBeUndefined()
 
         await rm(codexHomeDir(CONNECTION_ID), { force: true })
-        await ensureCodexAuth(connection(noRefresh))
+        await ensureCodexAuth(await connection(noRefresh))
         expect((await authFile()).tokens.access_token).toBe(STALE_ENV.CODEX_OAUTH_TOKEN)
     })
 

@@ -157,6 +157,16 @@ describe('send_message model and effort', () => {
         expect(body).not.toHaveProperty('connectionId')
     })
 
+    it('forwards a qualified model unchanged on the selected connection', async () => {
+        await expect(dispatchAccountTool(actor, 'send_message', { agentId: 'a', message: 'hi', model: 'vendor/model-v1', connectionId: 'router' })).rejects.toThrow(/could not be reached/)
+        expect(vi.mocked(engineChat).mock.calls[0][2]).toMatchObject({ model: 'vendor/model-v1', connectionId: 'router' })
+    })
+
+    it.each(['/a', 'a/', 'a//b', 'a/../b', 'a/b?x', 'a/b\n'])('refuses malformed qualified model %j before chat', async model => {
+        await expect(dispatchAccountTool(actor, 'send_message', { agentId: 'a', message: 'hi', model })).rejects.toThrow(/invalid_run_model: model/)
+        expect(engineChat).not.toHaveBeenCalled()
+    })
+
     it('sends neither when the caller names neither', async () => {
         await expect(dispatchAccountTool(actor, 'send_message', { agentId: 'a', message: 'hi' })).rejects.toThrow(/could not be reached/)
         const body = vi.mocked(engineChat).mock.calls[0][2]

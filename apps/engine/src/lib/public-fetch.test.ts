@@ -38,6 +38,14 @@ describe('resolvesToPublicAddresses', () => {
         expect(await resolvesToPublicAddresses(host)).toBe(false)
     })
 
+    it.each(['192.0.0.1', '198.18.0.1', '198.19.255.1', '::7f00:1', '::a00:1', '64:ff9b::a00:1', '64:ff9b:1::1', '2002:a00:1::1', '2001:0:1::1'])('refuses the special-purpose address %s', async host => {
+        expect(await resolvesToPublicAddresses(host)).toBe(false)
+    })
+
+    it.each(['8.8.8.8', '2606:4700:4700::1111'])('accepts the public address %s', async host => {
+        expect(await resolvesToPublicAddresses(host)).toBe(true)
+    })
+
     it('accepts a name that resolves to a public address', async () => {
         expect(await resolvesToPublicAddresses('public.test')).toBe(true)
     })
