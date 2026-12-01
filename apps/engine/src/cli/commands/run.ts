@@ -3,6 +3,7 @@ import { serve } from '@hono/node-server'
 import { createServer } from '../../http/server.js'
 import { attachDesktopBridge } from '../../desktop/bridge.js'
 import { prepareDataDir } from '../../datadir/ladder.js'
+import { computeSandboxStatus } from '../../sandbox/status.js'
 import { ensureForeman } from '../../agents/foreman.js'
 import { startScheduler } from '../../runtime/scheduler.js'
 import { reconcileInterruptedRuns } from '../../runtime/reconcile.js'
@@ -40,6 +41,10 @@ export async function runCommand(): Promise<void> {
     const { RERUN_HOST: bootHost, RERUN_API_KEY: bootKey } = env()
     assertBindAuthenticated(bootHost, bootKey)
     await prepareDataDir()
+    void computeSandboxStatus().then(status => {
+        if (status.available) logger.info({}, 'sandbox: available')
+        else logger.warn({ code: status.code, reason: status.reason }, 'sandbox: unavailable')
+    })
     const lastUpdate = settleLastUpdateOnBoot()
     if (lastUpdate?.status === 'error') logger.warn({ error: lastUpdate.error, commit: lastUpdate.commit }, 'last update did not land')
     await ensureForeman()
