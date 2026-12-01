@@ -5,6 +5,7 @@ import { attachServerManuallyAction, createPairingTokenAction, detachServerActio
 import type { WorkspaceServer } from '@/app/api/_services/servers.service'
 import { ConfirmDialog } from '@/components/dialogs/ConfirmDialog'
 import { CopyBlock } from '@/components/dialogs/CopyBlock'
+import { EngineSandboxStatus } from '@/components/dialogs/EngineSandboxStatus'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
@@ -186,7 +187,13 @@ export function ServersDialog({ open, onOpenChange }: { open: boolean; onOpenCha
 
     let body: ReactNode
     if (loading) body = <SkeletonList rows={2} />
-    else if (server) body = <ServerRow server={server} onRemove={() => setConfirmRemove(true)} />
+    else if (server)
+        body = (
+            <>
+                <ServerRow server={server} onRemove={() => setConfirmRemove(true)} />
+                <EngineSandboxStatus />
+            </>
+        )
     else body = <Pairing onConnected={() => void refresh()} />
 
     return (

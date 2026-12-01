@@ -429,6 +429,35 @@
             "confirm": "Retirer"
         }
     },
+    "engineSandbox": {
+        "title": "Bac à sable des coworkers",
+        "description": "Là où les coworkers lancent commandes et outils, à l’écart des secrets de la machine.",
+        "available": "Prêt",
+        "unavailable": "Indisponible",
+        "checking": "Vérification…",
+        "unknown": "Inconnu",
+        "availableDescription": "Les coworkers peuvent lancer des commandes et des outils sur cette machine.",
+        "checkedAt": "Vérifié le {time}",
+        "detail": "Détails : {reason}",
+        "errors": {
+            "network": "Impossible de joindre la machine pour vérifier le bac à sable. Elle redémarre peut-être, réessayez dans un instant.",
+            "auth": "Vous n’avez pas accès à l’état du bac à sable. Reconnectez-vous, ou demandez à un admin de ce workspace.",
+            "server": "La machine a envoyé une réponse que l’app ne comprend pas. Réessayez dans un instant, ou mettez à jour l’engine.",
+            "noMachine": "Ce workspace n’a pas encore de machine."
+        },
+        "hints": {
+            "selftest_pending": "La machine n’a pas encore testé le bac à sable. Cela prend un instant après son démarrage.",
+            "selftest_running": "La machine teste le bac à sable. Cela prend un instant après son démarrage.",
+            "launcher_missing": "Le programme du bac à sable manque sur la machine. Mettez à jour l’image de l’engine.",
+            "launcher_refused": "La machine n’a pas laissé démarrer le bac à sable. Lancez le conteneur de l’engine avec les réglages de son guide d’installation.",
+            "selftest_failed": "Le test du bac à sable a échoué. Redémarrez la machine pour le relancer, et mettez à jour l’engine s’il échoue encore.",
+            "coworker_absent": "L’utilisateur des coworkers manque dans l’image de l’engine. Mettez à jour l’image de l’engine.",
+            "permissions_not_prepared": "La machine n’a pas fini de préparer les droits de ses fichiers. Redémarrez-la pour terminer.",
+            "secrets_visible": "Le bac à sable pouvait encore lire les secrets de la machine, il reste donc éteint. Mettez à jour l’engine et redémarrez la machine.",
+            "data_dir_unsupported": "Le dossier de données de l’engine n’est pas dans /data. Montez le volume de données sur /data et redémarrez la machine.",
+            "fallback": "Les coworkers ne peuvent pas lancer de commandes ni d’outils sur cette machine pour l’instant. Redémarrez la machine, ou mettez à jour l’engine."
+        }
+    },
     "aiProviders": {
         "title": "Fournisseurs d'IA",
         "description": "Les abonnements et clés API sur lesquels tournent vos coworkers."

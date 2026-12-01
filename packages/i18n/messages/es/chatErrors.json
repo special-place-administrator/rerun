@@ -13,7 +13,8 @@
         "thinking_replay": "La ejecución no pudo continuar",
         "interrupted": "Ejecución interrumpida",
         "run_in_flight": "Esta conversación sigue ocupada",
-        "session_gone": "Conversación no disponible"
+        "session_gone": "Conversación no disponible",
+        "sandbox_unavailable": "Sandbox no disponible"
     },
     "messages": {
         "budget": "La cuenta detrás de los modelos de Moldwright se ha quedado sin saldo. Recárgala o cambia a otro modelo.",

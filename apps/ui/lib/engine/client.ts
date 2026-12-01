@@ -1,4 +1,4 @@
-import type { ContextSize, RunGoal } from '@moldwright/contracts'
+import { sandboxStatusSchema, type ContextSize, type RunGoal, type SandboxStatus } from '@moldwright/contracts'
 import { z } from 'zod'
 import {
     ENGINE_CAPABILITY_DESKTOP,
@@ -811,6 +811,10 @@ export async function getEngineDoctor(conn: EngineConnection): Promise<EngineDoc
     if (res.status === 404) return null
     if (!res.ok) throw new Error(`rerun-engine GET /doctor failed: ${res.status}`)
     return engineDoctorSchema.parse(await res.json())
+}
+
+export async function getSandboxStatus(conn: EngineConnection): Promise<SandboxStatus> {
+    return request(conn, '/sandbox', { method: 'GET', signal: AbortSignal.timeout(5000) }, d => sandboxStatusSchema.parse(d))
 }
 
 export type EngineUpdateArtifact = { url: string; sha256: string; commit: string; bytes?: number }

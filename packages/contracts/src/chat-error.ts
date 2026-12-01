@@ -1,4 +1,6 @@
-export type ChatErrorKind = 'budget' | 'usage_limit' | 'unauthorized' | 'overloaded' | 'context_window' | 'provider_error' | 'thinking_replay' | 'interrupted' | 'run_in_flight' | 'session_gone' | 'generic'
+import { SANDBOX_UNAVAILABLE } from './sandbox.js'
+
+export type ChatErrorKind = 'budget' | 'usage_limit' | 'unauthorized' | 'overloaded' | 'context_window' | 'provider_error' | 'thinking_replay' | 'interrupted' | 'run_in_flight' | 'session_gone' | 'sandbox_unavailable' | 'generic'
 
 export function unwrapChatError(raw: string | null | undefined): string {
     const message = (raw ?? '').trim()
@@ -60,6 +62,7 @@ export function classifyChatError(message: string): ChatErrorKind {
     if (isMoldwrightCreditRefusal(m)) return 'budget'
     if (m.includes('run_in_flight')) return 'run_in_flight'
     if (m.includes(SESSION_NOT_FOUND) || m.includes(ENGINE_SESSION_NOT_FOUND)) return 'session_gone'
+    if (m.includes(SANDBOX_UNAVAILABLE.toLowerCase())) return 'sandbox_unavailable'
     if (SUBSCRIPTION_LIMIT.test(m)) return 'usage_limit'
     if (m.includes('interrupted: engine restarted') || m.includes('interrupted: claude sign-in renewed') || m.includes('ended the turn without a result')) return 'interrupted'
     if (PROVIDER_UNAUTHORIZED.test(m)) return 'unauthorized'
