@@ -74,9 +74,11 @@ v10 closes the engine's secrets to other users and opens the shared folders to a
 - `0600`: `rerun.db` and its `-wal`/`-shm`, `shared.env`, `engine.key`, every `tools/<name>/token`, every file directly in `connections/`, and per connection `connection.json`, `.env`, `.codex/auth.json` and `.codex-homes/<generation>/auth.json`. Per agent: `.env`, `config.json`, `SOUL.md`, `data/agent.db`, `data/system.db` and `mcp/*.json`.
 - `0700`: `connections/`, each connection folder, its `.codex`, `.codex-homes` and each generation home; per agent `data/`, `triggers/`, `schedules/` and `mcp/`.
 - `0711`: the data-dir, `agents/` and each agent folder, so the coworker user can reach the shared folders inside without listing them.
-- Shared roots (each agent's `workspace/`, `shared/` and every path in `RERUN_FS_EXTRA_ROOTS`) get group `coworker`, mode `2770`, and access and default ACL entries `rwX` for the engine uid and uid 10002, applied recursively without following symlinks (`setfacl -R -P`).
+- Shared roots (each agent's `workspace/`, `shared/` and every path in `RERUN_FS_EXTRA_ROOTS`) get group `coworker`, mode `2770`, and ACL entries `rwX` for the engine uid and uid 10002 (default entries too on folders). The step walks each root with `lstat`: it never follows a symlink and skips any file with more than one hardlink, so a link to a secret planted in a shared folder never opens the secret. It warns with the count of skipped hardlinks.
+- These grants happen only when `getent passwd 10002` and `getent group 10002` both name the image's `coworker` account. On a host where uid 10002 is someone else, or absent, the shared roots are left as they are and the step logs a warning.
+- Every secret path listed above (files and folders) then has its extended ACL entries removed (`setfacl -b`) and its mode set again, so it ends at exactly `0600` or `0700`.
 
-Symlinks and missing paths are skipped. The step refuses to run as uid 10002. Without `setfacl`, or when the engine is not in the `coworker` group, it logs a warning for that path and carries on, so boot is never blocked by it; the image installs `acl` and adds both `rerun` and `node` to `coworker`.
+Symlinks and missing paths are skipped. The step refuses to run as uid 10002. Without `setfacl`, or when the engine is not in the `coworker` group, it logs a warning for that path and carries on, so boot is never blocked by it; the image installs `acl` and adds only `rerun` to `coworker`.
 
 ## CLI
 

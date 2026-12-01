@@ -17,9 +17,9 @@ RUN apt-get update \
 RUN useradd --create-home --shell /bin/bash rerun && mkdir -p /data && chown rerun:rerun /data
 RUN groupadd --gid 10002 coworker \
     && useradd --uid 10002 --gid coworker --no-create-home --shell /usr/sbin/nologin coworker \
-    && usermod -aG coworker rerun && usermod -aG coworker node \
+    && usermod -aG coworker rerun \
     && test "$(id -u coworker)" = 10002 && test "$(id -g coworker)" = 10002 \
-    && id -nG rerun | grep -qw coworker && id -nG node | grep -qw coworker \
+    && id -nG rerun | grep -qw coworker \
     && command -v setfacl
 COPY --from=build --chown=rerun:rerun /out /app
 COPY --chmod=755 apps/engine/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

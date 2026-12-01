@@ -15,7 +15,7 @@ import { logger } from '../lib/logger.js'
 import { EVEROS_MCP_SERVER, EVEROS_WRAPPER_COMMAND } from '../tools/mcp-everos.js'
 import { configuredExtraRoots } from '../tools/builtin/filesystem.js'
 import { parseEnvFile, serializeEnv } from '../lib/env-file.js'
-import { COWORKER_GID, COWORKER_UID, engineUid } from './coworker-user.js'
+import { COWORKER_GID, COWORKER_UID, engineUid, imageCoworkerPresent } from './coworker-user.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -141,52 +141,99 @@ async function moveEverosToDirect(id: string): Promise<void> {
     logger.info({ agent: id }, 'everos server moved to the direct definition')
 }
 
-async function closeEngineFiles(): Promise<void> {
-    for (const path of [dbPath(), `${dbPath()}-wal`, `${dbPath()}-shm`, sharedEnvPath(), engineKeyPath()]) await chmodRegular(path, 0o600, 'file')
+type DenyEntry = { path: string; mode: number; kind: 'file' | 'dir' }
+
+const secretFile = (path: string): DenyEntry => ({ path, mode: 0o600, kind: 'file' })
+const privateDir = (path: string): DenyEntry => ({ path, mode: 0o700, kind: 'dir' })
+
+async function engineDenyList(): Promise<DenyEntry[]> {
+    const tokens: string[] = []
     for (const name of await listDirOrEmpty(toolsDir())) {
         const tool = resolve(toolsDir(), name)
-        if (await isRealDir(tool)) await chmodRegular(resolve(tool, 'token'), 0o600, 'file')
+        if (await isRealDir(tool)) tokens.push(resolve(tool, 'token'))
     }
+    return [dbPath(), `${dbPath()}-wal`, `${dbPath()}-shm`, sharedEnvPath(), engineKeyPath(), ...tokens].map(secretFile)
 }
 
-async function closeConnectionFiles(): Promise<void> {
-    await chmodRegular(connectionsDir(), 0o700, 'dir')
-    for (const name of await listDirOrEmpty(connectionsDir())) await chmodRegular(resolve(connectionsDir(), name), 0o600, 'file')
+async function connectionDenyList(): Promise<DenyEntry[]> {
+    const entries = [privateDir(connectionsDir()), ...(await listDirOrEmpty(connectionsDir())).map(name => secretFile(resolve(connectionsDir(), name)))]
     for (const id of await listConnectionFolders()) {
-        await chmodRegular(connectionDir(id), 0o700, 'dir')
-        await chmodRegular(connectionConfigPath(id), 0o600, 'file')
-        await chmodRegular(connectionEnvPath(id), 0o600, 'file')
-        if (await isRealDir(codexHomeDir(id))) {
-            await chmodRegular(codexHomeDir(id), 0o700, 'dir')
-            await chmodRegular(codexAuthPath(id), 0o600, 'file')
-        }
+        entries.push(privateDir(connectionDir(id)), secretFile(connectionConfigPath(id)), secretFile(connectionEnvPath(id)))
+        if (await isRealDir(codexHomeDir(id))) entries.push(privateDir(codexHomeDir(id)), secretFile(codexAuthPath(id)))
         const homes = codexGenerationsDir(id)
         if (!(await isRealDir(homes))) continue
-        await chmodRegular(homes, 0o700, 'dir')
+        entries.push(privateDir(homes))
         for (const name of await listDirOrEmpty(homes)) {
             const home = resolve(homes, name)
-            if (!(await isRealDir(home))) continue
-            await chmodRegular(home, 0o700, 'dir')
-            await chmodRegular(resolve(home, 'auth.json'), 0o600, 'file')
+            if (await isRealDir(home)) entries.push(privateDir(home), secretFile(resolve(home, 'auth.json')))
         }
     }
+    return entries
 }
 
-async function closeAgentFiles(id: string): Promise<void> {
-    await chmodRegular(agentDir(id), 0o711, 'dir')
-    for (const path of [agentEnvPath(id), configPath(id), soulPath(id)]) await chmodRegular(path, 0o600, 'file')
-    for (const dir of [agentDataDir(id), triggersDir(id), schedulesDir(id), mcpDir(id)]) await chmodRegular(dir, 0o700, 'dir')
-    if (await isRealDir(agentDataDir(id))) {
-        for (const path of [agentDataDbPath(id), systemDbPath(id)]) await chmodRegular(path, 0o600, 'file')
-    }
+async function agentDenyList(id: string): Promise<DenyEntry[]> {
+    const entries = [...[agentEnvPath(id), configPath(id), soulPath(id)].map(secretFile), ...[agentDataDir(id), triggersDir(id), schedulesDir(id), mcpDir(id)].map(privateDir)]
+    if (await isRealDir(agentDataDir(id))) entries.push(secretFile(agentDataDbPath(id)), secretFile(systemDbPath(id)))
     if (await isRealDir(mcpDir(id))) {
         for (const name of await listDirOrEmpty(mcpDir(id))) {
-            if (name.endsWith('.json')) await chmodRegular(resolve(mcpDir(id), name), 0o600, 'file')
+            if (name.endsWith('.json')) entries.push(secretFile(resolve(mcpDir(id), name)))
         }
     }
+    return entries
 }
 
-async function openSharedRoot(root: string, aclSpec: string): Promise<void> {
+async function denyList(agents: string[]): Promise<DenyEntry[]> {
+    const entries = [...(await engineDenyList()), ...(await connectionDenyList())]
+    for (const id of agents) entries.push(...(await agentDenyList(id)))
+    return entries
+}
+
+async function closeDenyList(entries: DenyEntry[]): Promise<void> {
+    for (const { path, mode, kind } of entries) await chmodRegular(path, mode, kind)
+}
+
+const SETFACL_BATCH = 200
+
+async function setAcl(args: string[], paths: string[], scope: string): Promise<void> {
+    let failure: string | undefined
+    for (let start = 0; start < paths.length; start += SETFACL_BATCH) {
+        try {
+            await execFileAsync('setfacl', [...args, '--', ...paths.slice(start, start + SETFACL_BATCH)])
+        } catch (err) {
+            const { stderr, message } = err as { stderr?: string; message: string }
+            failure ??= stderr?.trim() || message
+        }
+    }
+    if (failure) logger.warn({ path: scope, err: failure }, 'data-dir migration: access list left as is')
+}
+
+async function stripAccessLists(entries: DenyEntry[]): Promise<void> {
+    const paths: string[] = []
+    for (const { path } of entries) {
+        const info = await lstat(path).catch(() => null)
+        if (info?.isFile() || info?.isDirectory()) paths.push(path)
+    }
+    await setAcl(['-b'], paths, dataDir())
+}
+
+async function listAclTargets(root: string): Promise<{ dirs: string[]; files: string[]; hardlinks: number }> {
+    const dirs = [root]
+    const files: string[] = []
+    let hardlinks = 0
+    for (let index = 0; index < dirs.length; index++) {
+        const dir = dirs[index]!
+        for (const name of await listDirOrEmpty(dir)) {
+            const path = resolve(dir, name)
+            const info = await lstat(path).catch(() => null)
+            if (info?.isDirectory()) dirs.push(path)
+            else if (info?.isFile() && info.nlink === 1) files.push(path)
+            else if (info?.isFile()) hardlinks++
+        }
+    }
+    return { dirs, files, hardlinks }
+}
+
+async function openSharedRoot(root: string, uid: number): Promise<void> {
     if (!(await isRealDir(root))) return
     try {
         await lchown(root, -1, COWORKER_GID)
@@ -194,12 +241,10 @@ async function openSharedRoot(root: string, aclSpec: string): Promise<void> {
         logger.warn({ path: root, err: (err as Error).message }, 'data-dir migration: group left as is')
     }
     await chmodRegular(root, 0o2770, 'dir')
-    try {
-        await execFileAsync('setfacl', ['-R', '-P', '-m', aclSpec, root])
-    } catch (err) {
-        const { stderr, message } = err as { stderr?: string; message: string }
-        logger.warn({ path: root, err: stderr?.trim() || message }, 'data-dir migration: access list left as is')
-    }
+    const { dirs, files, hardlinks } = await listAclTargets(root)
+    if (hardlinks > 0) logger.warn({ path: root, hardlinks }, 'data-dir migration: files with several links left without access entries')
+    await setAcl(['-m', `u:${uid}:rwX,u:${COWORKER_UID}:rwX,d:u:${uid}:rwX,d:u:${COWORKER_UID}:rwX`], dirs, root)
+    await setAcl(['-m', `u:${uid}:rwX,u:${COWORKER_UID}:rwX`], files, root)
 }
 
 export type DataDirMigration = { version: number; id: string; up: () => Promise<void> }
@@ -292,14 +337,18 @@ export const DATA_DIR_MIGRATIONS: DataDirMigration[] = [
         id: 'data-dir-permissions',
         up: async () => {
             const uid = engineUid()
-            const aclSpec = `u:${uid}:rwX,u:${COWORKER_UID}:rwX,d:u:${uid}:rwX,d:u:${COWORKER_UID}:rwX`
-            await closeEngineFiles()
-            await closeConnectionFiles()
-            await chmodRegular(dataDir(), 0o711, 'dir')
-            await chmodRegular(agentsDir(), 0o711, 'dir')
+            const coworker = await imageCoworkerPresent()
             const agents = await listAgentFolders()
-            for (const id of agents) await closeAgentFiles(id)
-            for (const root of [...agents.map(id => workspaceDir(id)), sharedDir(), ...configuredExtraRoots()]) await openSharedRoot(root, aclSpec)
+            const secrets = await denyList(agents)
+            await closeDenyList(secrets)
+            for (const dir of [dataDir(), agentsDir(), ...agents.map(id => agentDir(id))]) await chmodRegular(dir, 0o711, 'dir')
+            if (coworker) {
+                for (const root of [...agents.map(id => workspaceDir(id)), sharedDir(), ...configuredExtraRoots()]) await openSharedRoot(root, uid)
+            } else {
+                logger.warn('data-dir migration: sandbox user absent, shared roots left as they are')
+            }
+            await stripAccessLists(secrets)
+            await closeDenyList(secrets)
         },
     },
 ]
