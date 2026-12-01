@@ -63,6 +63,25 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: ACL tools (getfacl, setfacl) for the data-dir tests
+        run: |
+          set -eu
+          if ! command -v getfacl >/dev/null 2>&1 || ! command -v setfacl >/dev/null 2>&1; then
+            d="$RUNNER_TEMP/acl-tools"
+            mkdir -p "$d/lists/partial" "$d/cache/archives/partial" "$d/root"
+            apt_opts=(-qq -o "Dir::State::Lists=$d/lists" -o "Dir::Cache=$d/cache" -o Debug::NoLocking=1)
+            apt-get "${apt_opts[@]}" update
+            (cd "$d" && apt-get "${apt_opts[@]}" download acl)
+            dpkg-deb -x "$d"/acl_*.deb "$d/root"
+            export PATH="$d/root/usr/bin:$PATH"
+            echo "$d/root/usr/bin" >> "$GITHUB_PATH"
+          fi
+          getfacl --version
+          setfacl --version
+          f=$(mktemp)
+          setfacl -m u:root:r "$f"
+          getfacl -p "$f" | grep -q '^user:root:r--$'
+          rm -f "$f"
       - run: pnpm --filter @moldwright/contracts build
       - run: pnpm --filter ${{ matrix.part.filter }} run test --maxWorkers=4
 
