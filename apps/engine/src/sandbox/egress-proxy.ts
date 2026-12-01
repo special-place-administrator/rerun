@@ -3,7 +3,7 @@ import { chmod, rm } from 'node:fs/promises'
 import { STATUS_CODES, createServer as createHttpServer, request, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from 'node:http'
 import { connect, createServer, type Server, type Socket } from 'node:net'
 import { logger } from '../lib/logger.js'
-import { publicAddressesOf } from '../lib/public-fetch.js'
+import { addressesOf, publicAddressesOf } from '../lib/public-fetch.js'
 
 const DEFAULT_MAX_CONNECTIONS = 32
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
@@ -35,8 +35,6 @@ type Closable = { close: () => Promise<void> }
 type Upstream = { host: string; port: number }
 
 const effectivePort = (url: URL): number => Number(url.port) || (url.protocol === 'https:' ? HTTPS_PORT : HTTP_PORT)
-
-const unbracket = (hostname: string): string => hostname.replace(/^\[|\]$/g, '')
 
 function parseConnectAuthority(authority: string | undefined): URL | null {
     if (!authority || !/:\d+$/.test(authority)) return null
@@ -135,7 +133,10 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Clo
 
     async function upstreamOf(url: URL, port: number, tunnel: boolean): Promise<Upstream | null> {
         if (url.hostname === hubHost) return null
-        if (pin && pin.hostname === url.hostname && effectivePort(pin) === port && (tunnel || pin.protocol === 'http:')) return { host: unbracket(url.hostname), port }
+        if (pin && pin.hostname === url.hostname && effectivePort(pin) === port && (tunnel || pin.protocol === 'http:')) {
+            const [first] = await addressesOf(url.hostname, lookup).catch(() => [])
+            return first ? { host: first.address, port } : null
+        }
         if (tunnel ? port !== HTTPS_PORT && port !== HTTP_PORT : port !== HTTP_PORT) return null
         const addresses = await publicAddressesOf(url.hostname, lookup)
         return addresses ? { host: addresses[0]!.address, port } : null

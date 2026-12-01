@@ -59,10 +59,14 @@ function unmapIpv6(address: string): string {
     return address
 }
 
-export async function publicAddressesOf(hostname: string, resolve: (host: string) => Promise<LookupAddress[]> = host => lookup(host, { all: true })): Promise<LookupAddress[] | null> {
+export async function addressesOf(hostname: string, resolve: (host: string) => Promise<LookupAddress[]> = host => lookup(host, { all: true })): Promise<LookupAddress[]> {
     const host = hostname.replace(/^\[|\]$/g, '')
+    return isIP(host) ? [{ address: host, family: isIP(host) }] : resolve(host)
+}
+
+export async function publicAddressesOf(hostname: string, resolve?: (host: string) => Promise<LookupAddress[]>): Promise<LookupAddress[] | null> {
     try {
-        const addresses = isIP(host) ? [{ address: host, family: isIP(host) }] : await resolve(host)
+        const addresses = await addressesOf(hostname, resolve)
         const allPublic = addresses.length > 0 && addresses.every(({ address, family }) => {
             const unmapped = unmapIpv6(address)
             const fam = isIP(unmapped)
