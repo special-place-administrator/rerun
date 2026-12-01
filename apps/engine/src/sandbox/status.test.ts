@@ -78,6 +78,7 @@ describe('computeSandboxStatus', () => {
         const selftest = vi.fn(passing)
         const result = checked(await status.computeSandboxStatus({ dataRoot: resolve(dataRoot, 'other'), selftest }))
         expect(result).toMatchObject({ available: false, code: 'data_dir_unsupported' })
+        expect(result.available ? '' : result.reason).not.toContain(dataRoot)
         expect(selftest).not.toHaveBeenCalled()
         expect(status.sandboxStatus()).toEqual(result)
     })
@@ -85,12 +86,13 @@ describe('computeSandboxStatus', () => {
     it.each([
         ['is the data dir', dataRoot],
         ['holds the data dir', resolve(dataRoot, '..')],
-    ])('refuses an extra root that %s, naming the root', async (_name, root) => {
+    ])('refuses an extra root that %s, naming no host path', async (_name, root) => {
         await writeRecord(validRecord())
         status = await freshStatus(root)
         const result = checked(await status.computeSandboxStatus({ dataRoot, selftest: passing }))
         expect(result).toMatchObject({ available: false, code: 'data_dir_unsupported' })
-        expect(result.available ? '' : result.reason).toContain(root)
+        expect(result.available ? '' : result.reason).not.toContain(dataRoot)
+        expect(result.available ? '' : result.reason).not.toContain(root)
     })
 
     it('accepts an extra root beside the data dir', async () => {
