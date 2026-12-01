@@ -419,6 +419,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 3 && strcmp(argv[1], "--connect") == 0 && strncmp(argv[2], EGRESS_ROOT, strlen(EGRESS_ROOT)) == 0) {
         check_ids();
+        check_only_std_fds();
         check_unix_connect(argv[2]);
         check_ro_bind_not_writable(argv[2]);
         return finish("connect");
@@ -427,6 +428,7 @@ int main(int argc, char **argv) {
         struct git_wt_paths paths;
         if (build_git_wt_paths(argv[2], &paths)) {
             check_ids();
+            check_only_std_fds();
             check_git_wt(&paths);
             return finish("git-wt");
         }

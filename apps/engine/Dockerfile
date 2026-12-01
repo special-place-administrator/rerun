@@ -18,6 +18,7 @@ COPY apps/engine/sandbox/ /src/
 RUN mkdir -p /out \
     && gcc -O2 -Wall -Wextra -Werror -static -o /out/mw-sbx /src/mw-sbx.c \
     && gcc -O2 -Wall -Wextra -Werror -static -o /out/mw-sbx-probe /src/mw-sbx-probe.c \
+    && gcc -O2 -Wall -Wextra -Werror -static -o /out/mw-sbx-verify /src/mw-sbx-verify.c \
     && gcc -O2 -Wall -Wextra -Werror -o /tmp/mw-sbx-test /src/mw-sbx-test.c \
     && /tmp/mw-sbx-test
 
@@ -25,6 +26,10 @@ FROM base AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git jq tini xvfb openbox x11vnc xdotool thunar xfce4-terminal adwaita-icon-theme tint2 hsetroot maim bubblewrap libcap2-bin socat acl \
     && rm -rf /var/lib/apt/lists/*
+RUN bwrap --help > /tmp/bwrap-help \
+    && grep -q -e '--bind-fd FD DEST' /tmp/bwrap-help \
+    && grep -q -e '--ro-bind-fd FD DEST' /tmp/bwrap-help \
+    && rm /tmp/bwrap-help
 RUN useradd --create-home --shell /bin/bash rerun && mkdir -p /data && chown rerun:rerun /data
 RUN groupadd --gid 10002 coworker \
     && useradd --uid 10002 --gid coworker --no-create-home --shell /usr/sbin/nologin coworker \
@@ -32,8 +37,8 @@ RUN groupadd --gid 10002 coworker \
     && test "$(id -u coworker)" = 10002 && test "$(id -g coworker)" = 10002 \
     && id -nG rerun | grep -qw coworker \
     && command -v setfacl
-COPY --from=sandbox /out/mw-sbx /out/mw-sbx-probe /usr/local/libexec/
-RUN chown root:rerun /usr/local/libexec/mw-sbx && chmod 0750 /usr/local/libexec/mw-sbx && setcap cap_setuid,cap_setgid=ep /usr/local/libexec/mw-sbx && chown root:root /usr/local/libexec/mw-sbx-probe && chmod 0755 /usr/local/libexec/mw-sbx-probe
+COPY --from=sandbox /out/mw-sbx /out/mw-sbx-probe /out/mw-sbx-verify /usr/local/libexec/
+RUN chown root:rerun /usr/local/libexec/mw-sbx && chmod 0750 /usr/local/libexec/mw-sbx && setcap cap_setuid,cap_setgid=ep /usr/local/libexec/mw-sbx && chown root:root /usr/local/libexec/mw-sbx-probe && chmod 0755 /usr/local/libexec/mw-sbx-probe && chown root:root /usr/local/libexec/mw-sbx-verify && chmod 0755 /usr/local/libexec/mw-sbx-verify
 RUN install -d -o rerun -g rerun -m 0711 /run/mw-sbx
 RUN test "$(getent passwd 10002 | cut -d: -f1)" = coworker && test "$(getent group 10002 | cut -d: -f1)" = coworker
 COPY --from=build --chown=rerun:rerun /out /app
