@@ -429,6 +429,35 @@
             "confirm": "Remover"
         }
     },
+    "engineSandbox": {
+        "title": "Sandbox dos coworkers",
+        "description": "Onde os coworkers executam comandos e ferramentas, longe dos segredos da máquina.",
+        "available": "Pronto",
+        "unavailable": "Indisponível",
+        "checking": "Verificando…",
+        "unknown": "Desconhecido",
+        "availableDescription": "Os coworkers podem executar comandos e ferramentas nesta máquina.",
+        "checkedAt": "Verificado em {time}",
+        "detail": "Detalhes: {reason}",
+        "errors": {
+            "network": "Não foi possível contactar a máquina para verificar o sandbox. Ela pode estar reiniciando, tente de novo em um instante.",
+            "auth": "Você não tem acesso ao estado do sandbox. Entre de novo, ou peça a um admin deste workspace.",
+            "server": "A máquina enviou uma resposta que o app não entende. Tente de novo em um instante, ou atualize o engine.",
+            "noMachine": "Este workspace ainda não tem máquina."
+        },
+        "hints": {
+            "selftest_pending": "A máquina ainda não testou o sandbox. Isso leva um instante depois que ela inicia.",
+            "selftest_running": "A máquina está testando o sandbox. Isso leva um instante depois que ela inicia.",
+            "launcher_missing": "O programa do sandbox não está na máquina. Atualize a imagem do engine.",
+            "launcher_refused": "A máquina não deixou o sandbox iniciar. Execute o contêiner do engine com as configurações do guia de instalação.",
+            "selftest_failed": "O teste do sandbox falhou. Reinicie a máquina para testar de novo, e atualize o engine se continuar falhando.",
+            "coworker_absent": "O usuário dos coworkers não está na imagem do engine. Atualize a imagem do engine.",
+            "permissions_not_prepared": "A máquina não terminou de preparar as permissões dos arquivos. Reinicie-a para terminar.",
+            "secrets_visible": "O sandbox ainda conseguia ler os segredos da máquina, então continua desligado. Atualize o engine e reinicie a máquina.",
+            "data_dir_unsupported": "A pasta de dados do engine não está em /data. Monte o volume de dados em /data e reinicie a máquina.",
+            "fallback": "Os coworkers não podem executar comandos nem ferramentas nesta máquina agora. Reinicie a máquina, ou atualize o engine."
+        }
+    },
     "aiProviders": {
         "title": "Provedores de IA",
         "description": "Os planos e as chaves de API em que seus coworkers rodam."

@@ -429,6 +429,35 @@
             "confirm": "Quitar"
         }
     },
+    "engineSandbox": {
+        "title": "Sandbox de los coworkers",
+        "description": "Donde los coworkers ejecutan comandos y herramientas, lejos de los secretos de la máquina.",
+        "available": "Listo",
+        "unavailable": "No disponible",
+        "checking": "Comprobando…",
+        "unknown": "Desconocido",
+        "availableDescription": "Los coworkers pueden ejecutar comandos y herramientas en esta máquina.",
+        "checkedAt": "Comprobado el {time}",
+        "detail": "Detalles: {reason}",
+        "errors": {
+            "network": "No se pudo contactar con la máquina para comprobar el sandbox. Puede que se esté reiniciando, inténtalo de nuevo en un momento.",
+            "auth": "No tienes acceso al estado del sandbox. Vuelve a iniciar sesión, o pide ayuda a un admin de este workspace.",
+            "server": "La máquina envió una respuesta que la app no entiende. Inténtalo de nuevo en un momento, o actualiza el engine.",
+            "noMachine": "Este workspace aún no tiene máquina."
+        },
+        "hints": {
+            "selftest_pending": "La máquina aún no ha probado el sandbox. Tarda un momento después de arrancar.",
+            "selftest_running": "La máquina está probando el sandbox. Tarda un momento después de arrancar.",
+            "launcher_missing": "Falta el programa del sandbox en la máquina. Actualiza la imagen del engine.",
+            "launcher_refused": "La máquina no dejó arrancar el sandbox. Ejecuta el contenedor del engine con los ajustes de su guía de instalación.",
+            "selftest_failed": "La prueba del sandbox falló. Reinicia la máquina para probarlo de nuevo, y actualiza el engine si sigue fallando.",
+            "coworker_absent": "Falta el usuario de los coworkers en la imagen del engine. Actualiza la imagen del engine.",
+            "permissions_not_prepared": "La máquina no ha terminado de preparar los permisos de sus archivos. Reiníciala para terminar.",
+            "secrets_visible": "El sandbox aún podía leer los secretos de la máquina, así que sigue apagado. Actualiza el engine y reinicia la máquina.",
+            "data_dir_unsupported": "La carpeta de datos del engine no está en /data. Monta el volumen de datos en /data y reinicia la máquina.",
+            "fallback": "Los coworkers no pueden ejecutar comandos ni herramientas en esta máquina por ahora. Reinicia la máquina, o actualiza el engine."
+        }
+    },
     "aiProviders": {
         "title": "Proveedores de IA",
         "description": "Los planes y claves API con los que trabajan tus coworkers."

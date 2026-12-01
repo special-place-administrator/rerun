@@ -104,6 +104,7 @@
         "brainProposals": "{count, plural, one {# proposta para revisar} other {# propostas para revisar}}",
         "aiProviders": "Provedores de IA",
         "servers": "Servidores",
+        "coworkerSandbox": "Sandbox dos coworkers",
         "billing": "Cobrança",
         "newWorkspace": "Novo workspace",
         "templates": "Templates",

@@ -429,6 +429,35 @@
             "confirm": "Entfernen"
         }
     },
+    "engineSandbox": {
+        "title": "Coworker-Sandbox",
+        "description": "Hier führen Coworker Befehle und Tools aus, getrennt von den Geheimnissen der Maschine.",
+        "available": "Bereit",
+        "unavailable": "Nicht verfügbar",
+        "checking": "Wird geprüft…",
+        "unknown": "Unbekannt",
+        "availableDescription": "Coworker können auf dieser Maschine Befehle und Tools ausführen.",
+        "checkedAt": "Geprüft am {time}",
+        "detail": "Details: {reason}",
+        "errors": {
+            "network": "Die Maschine war für die Sandbox-Prüfung nicht erreichbar. Vielleicht startet sie neu, versuche es gleich noch einmal.",
+            "auth": "Du hast keinen Zugriff auf den Sandbox-Status. Melde dich erneut an oder frage einen Admin dieses Workspace.",
+            "server": "Die Maschine hat eine Antwort geschickt, die die App nicht versteht. Versuche es gleich noch einmal oder aktualisiere die Engine.",
+            "noMachine": "Dieser Workspace hat noch keine Maschine."
+        },
+        "hints": {
+            "selftest_pending": "Die Maschine hat die Sandbox noch nicht getestet. Das dauert nach dem Start einen Moment.",
+            "selftest_running": "Die Maschine testet gerade die Sandbox. Das dauert nach dem Start einen Moment.",
+            "launcher_missing": "Das Sandbox-Programm fehlt auf der Maschine. Aktualisiere das Engine-Image.",
+            "launcher_refused": "Die Maschine hat den Start der Sandbox nicht erlaubt. Starte den Engine-Container mit den Einstellungen aus der Installationsanleitung.",
+            "selftest_failed": "Der Sandbox-Test ist fehlgeschlagen. Starte die Maschine neu, um erneut zu testen, und aktualisiere die Engine, wenn er weiter fehlschlägt.",
+            "coworker_absent": "Der Coworker-Benutzer fehlt im Engine-Image. Aktualisiere das Engine-Image.",
+            "permissions_not_prepared": "Die Maschine hat die Dateiberechtigungen noch nicht fertig vorbereitet. Starte sie neu, um das abzuschließen.",
+            "secrets_visible": "Die Sandbox konnte noch die Geheimnisse der Maschine lesen, deshalb bleibt sie aus. Aktualisiere die Engine und starte die Maschine neu.",
+            "data_dir_unsupported": "Der Datenordner der Engine liegt nicht unter /data. Binde das Datenvolume unter /data ein und starte die Maschine neu.",
+            "fallback": "Coworker können auf dieser Maschine gerade keine Befehle oder Tools ausführen. Starte die Maschine neu oder aktualisiere die Engine."
+        }
+    },
     "aiProviders": {
         "title": "KI-Anbieter",
         "description": "Die Tarife und API-Schlüssel, mit denen deine Coworker laufen."

@@ -104,6 +104,7 @@
         "brainProposals": "{count, plural, one {# proposition à examiner} other {# propositions à examiner}}",
         "aiProviders": "Fournisseurs d'IA",
         "servers": "Serveurs",
+        "coworkerSandbox": "Bac à sable des coworkers",
         "billing": "Facturation",
         "newWorkspace": "Nouveau workspace",
         "templates": "Templates",
