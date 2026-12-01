@@ -5,7 +5,9 @@ import { createServer, type Server } from 'node:net'
 import { join } from 'node:path'
 import { COWORKER_GID, engineUid } from '../datadir/coworker-user.js'
 
-export type SandboxStatus = { available: true } | { available: false; reason: string }
+type SelftestFailureCode = 'launcher_missing' | 'launcher_refused' | 'selftest_failed'
+
+type SelftestResult = { passed: true; output: string[] } | { passed: false; code: SelftestFailureCode; reason: string; output: string[] }
 
 type StepResult = {
     stdout: string[]
@@ -25,8 +27,6 @@ type Step = {
     passLine: string
     env?: Record<string, string>
 }
-
-type SelftestResult = { status: SandboxStatus; output: string[] }
 
 const PROBE_PATH = '/usr/local/libexec/mw-sbx-probe'
 const LAUNCHER_PATH = '/usr/local/libexec/mw-sbx'
@@ -91,12 +91,6 @@ function gitWorktreeStep(wt: string): Step {
     }
 }
 
-let status: SandboxStatus = { available: false, reason: 'the sandbox selftest has not run' }
-
-export function sandboxStatus(): SandboxStatus {
-    return status
-}
-
 function splitLines(text: string): string[] {
     return text.split('\n').filter(line => line.length > 0)
 }
@@ -146,17 +140,22 @@ function outputOf(step: Step, result: StepResult): string[] {
     return [...result.stdout, ...result.stderr].map(line => `${step.prefix}: ${line}`)
 }
 
-function stepStatus(step: Step, result: StepResult): SandboxStatus {
-    return stepPassed(step, result) ? { available: true } : { available: false, reason: failureReason(step, result) }
+function failureCode(result: StepResult): SelftestFailureCode {
+    if (result.spawnError?.code === 'ENOENT') return 'launcher_missing'
+    if (result.code === LAUNCHER_REFUSED_EXIT_CODE) return 'launcher_refused'
+    return 'selftest_failed'
 }
 
-function settle(next: SandboxStatus, output: string[]): SelftestResult {
-    status = next
-    return { status: next, output }
+function stepResult(step: Step, result: StepResult, output: string[]): SelftestResult {
+    return stepPassed(step, result) ? { passed: true, output } : { passed: false, code: failureCode(result), reason: failureReason(step, result), output }
 }
 
-function errorMessage(err: unknown): string {
-    return err instanceof Error ? err.message : String(err)
+function errnoCode(err: unknown): string {
+    return err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : 'unknown error'
+}
+
+function setupFailed(reason: string, err: unknown): SelftestResult {
+    return { passed: false, code: 'selftest_failed', reason: `${reason} (${errnoCode(err)})`, output: [] }
 }
 
 function listen(socketPath: string): Promise<Server> {
@@ -184,11 +183,11 @@ async function runSocketStep(): Promise<SelftestResult> {
             await chmod(socketPath, EGRESS_SOCKET_MODE)
             await chown(socketPath, uid, COWORKER_GID)
         } catch (err) {
-            return { status: { available: false, reason: `the egress socket dir ${EGRESS_ROOT} is not usable: ${errorMessage(err)}` }, output: [] }
+            return setupFailed('the egress socket dir is not usable', err)
         }
         const step = socketStep(dir, socketPath)
         const result = await runStep(step)
-        return { status: stepStatus(step, result), output: outputOf(step, result) }
+        return stepResult(step, result, outputOf(step, result))
     } finally {
         server?.close()
         await rm(dir, { recursive: true, force: true })
@@ -230,33 +229,30 @@ async function runGitWorktreeStep(): Promise<SelftestResult> {
         try {
             await prepareGitWorktree(wt)
         } catch (err) {
-            return { status: { available: false, reason: `the git worktree selftest dir could not be prepared: ${errorMessage(err)}` }, output: [] }
+            return setupFailed('the git worktree selftest dir could not be prepared', err)
         }
         const step = gitWorktreeStep(wt)
         const result = await runStep(step)
-        return { status: stepStatus(step, result), output: outputOf(step, result) }
+        return stepResult(step, result, outputOf(step, result))
     } finally {
         await rm(wt, { recursive: true, force: true })
     }
 }
 
 export async function runSandboxSelftest(): Promise<SelftestResult> {
-    status = { available: false, reason: 'the sandbox selftest is running' }
     try {
         const outer = await runStep(OUTER_STEP)
         const outerOutput = outputOf(OUTER_STEP, outer)
-        const outerStatus = stepStatus(OUTER_STEP, outer)
-        if (!outerStatus.available) return settle(outerStatus, outerOutput)
+        if (!stepPassed(OUTER_STEP, outer)) return stepResult(OUTER_STEP, outer, outerOutput)
         const inner = await runStep(INNER_STEP)
         const innerOutput = [...outerOutput, ...outputOf(INNER_STEP, inner)]
-        const innerStatus = stepStatus(INNER_STEP, inner)
-        if (!innerStatus.available) return settle(innerStatus, innerOutput)
+        if (!stepPassed(INNER_STEP, inner)) return stepResult(INNER_STEP, inner, innerOutput)
         const socket = await runSocketStep()
         const socketOutput = [...innerOutput, ...socket.output]
-        if (!socket.status.available) return settle(socket.status, socketOutput)
+        if (!socket.passed) return { ...socket, output: socketOutput }
         const gitWorktree = await runGitWorktreeStep()
-        return settle(gitWorktree.status, [...socketOutput, ...gitWorktree.output])
+        return { ...gitWorktree, output: [...socketOutput, ...gitWorktree.output] }
     } catch (err) {
-        return settle({ available: false, reason: errorMessage(err) }, [])
+        return { passed: false, code: 'selftest_failed', reason: err instanceof Error ? err.message : String(err), output: [] }
     }
 }

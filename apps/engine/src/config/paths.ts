@@ -15,6 +15,8 @@ export const dbPath = () => resolve(dataDir(), 'rerun.db')
 
 export const dataVersionPath = () => resolve(dataDir(), 'data-version.json')
 
+export const sandboxPreparedPath = () => resolve(dataDir(), 'sandbox-prepared.json')
+
 export const lastUpdatePath = () => resolve(dataDir(), 'last-update.json')
 
 export const agentsDir = () => resolve(dataDir(), 'agents')
