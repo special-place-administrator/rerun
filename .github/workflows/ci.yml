@@ -63,6 +63,19 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: ACL tools (getfacl, setfacl) for the data-dir tests
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -eu
+          if ! command -v getfacl >/dev/null 2>&1 || ! command -v setfacl >/dev/null 2>&1; then
+            SUDO=sudo
+            if [ "$(id -u)" -eq 0 ]; then SUDO=; fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq --no-install-recommends acl
+          fi
+          getfacl --version
+          setfacl --version
       - run: pnpm --filter @moldwright/contracts build
       - run: pnpm --filter ${{ matrix.part.filter }} run test --maxWorkers=4
 
