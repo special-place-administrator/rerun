@@ -142,7 +142,6 @@ class Two(Pair):
         self.assertEqual(self.p.sends[0][0], "b1")
 
     def test_a_switch_lets_the_job_of_the_work_order_finish_and_sends_none_twice(self):
-        # Both projects use one account; these two physical sends have distinct receipts.
         self.p.run_prefix = 'second-project-run'
         self.w.issues += [issue(6, "Six"), issue(7, "Seven", deps="#6")]
         self.w.open_numbers.add(6)
