@@ -34,9 +34,13 @@ export async function extraRootsAllowed(agent: { id: string; hubAgentId?: string
     return agent.config.tools.shell && (await trustRefusal(agent)) === null
 }
 
+export function configuredExtraRoots(): string[] {
+    return (env().RERUN_FS_EXTRA_ROOTS ?? '').split(delimiter).filter(root => isAbsolute(root)).map(root => resolve(root))
+}
+
 function fsExtraRootBases(config: AgentConfig, allowed: boolean): string[] {
     if (!allowed || !config.tools.shell) return []
-    return (env().RERUN_FS_EXTRA_ROOTS ?? '').split(delimiter).filter(root => isAbsolute(root)).map(root => resolve(root))
+    return configuredExtraRoots()
 }
 
 export function fsExtraRoots(config: AgentConfig, allowed: boolean, lineage?: RunLineage): string[] {

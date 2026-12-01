@@ -67,6 +67,17 @@ An engine older than the data-dir it finds leaves it untouched and boots; `/heal
 
 A connection without a generation marker still uses `connections/<id>/.codex`. An operator key update writes the new keys and an engine-owned generation marker in one atomic `.env` replacement. The next CLI and plan probe use a fresh `.codex-homes/<generation>`; the old CLI cannot write to the new sign-in's `auth.json` through its assigned home. Sessions, threads and per-home CLI settings are not carried across sign-ins. The marker is not a public key and is not returned in the connection environment. The idle sweep removes retired generation homes and the retired legacy auth file; v9 migration itself neither moves nor removes credentials. Do not run two engine writers on one data directory.
 
+### Data-dir permissions (v10)
+
+v10 closes the engine's secrets to other users and opens the shared folders to a second user, `coworker` (uid and gid 10002, created in the image), that nothing runs as yet.
+
+- `0600`: `rerun.db` and its `-wal`/`-shm`, `shared.env`, `engine.key`, every `tools/<name>/token`, every file directly in `connections/`, and per connection `connection.json`, `.env`, `.codex/auth.json` and `.codex-homes/<generation>/auth.json`. Per agent: `.env`, `config.json`, `SOUL.md`, `data/agent.db`, `data/system.db` and `mcp/*.json`.
+- `0700`: `connections/`, each connection folder, its `.codex`, `.codex-homes` and each generation home; per agent `data/`, `triggers/`, `schedules/` and `mcp/`.
+- `0711`: the data-dir, `agents/` and each agent folder, so the coworker user can reach the shared folders inside without listing them.
+- Shared roots (each agent's `workspace/`, `shared/` and every path in `RERUN_FS_EXTRA_ROOTS`) get group `coworker`, mode `2770`, and access and default ACL entries `rwX` for the engine uid and uid 10002, applied recursively without following symlinks (`setfacl -R -P`).
+
+Symlinks and missing paths are skipped. The step refuses to run as uid 10002. Without `setfacl`, or when the engine is not in the `coworker` group, it logs a warning for that path and carries on, so boot is never blocked by it; the image installs `acl` and adds both `rerun` and `node` to `coworker`.
+
 ## CLI
 
 ```

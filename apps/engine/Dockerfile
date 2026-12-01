@@ -12,9 +12,15 @@ RUN pnpm --filter rerun-engine deploy --prod /out
 
 FROM base AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git jq tini xvfb openbox x11vnc xdotool thunar xfce4-terminal adwaita-icon-theme tint2 hsetroot maim \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq tini xvfb openbox x11vnc xdotool thunar xfce4-terminal adwaita-icon-theme tint2 hsetroot maim acl \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --shell /bin/bash rerun && mkdir -p /data && chown rerun:rerun /data
+RUN groupadd --gid 10002 coworker \
+    && useradd --uid 10002 --gid coworker --no-create-home --shell /usr/sbin/nologin coworker \
+    && usermod -aG coworker rerun && usermod -aG coworker node \
+    && test "$(id -u coworker)" = 10002 && test "$(id -g coworker)" = 10002 \
+    && id -nG rerun | grep -qw coworker && id -nG node | grep -qw coworker \
+    && command -v setfacl
 COPY --from=build --chown=rerun:rerun /out /app
 COPY --chmod=755 apps/engine/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=755 apps/engine/scripts/ /opt/entrypoint-selftest/

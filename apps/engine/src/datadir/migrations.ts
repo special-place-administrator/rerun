@@ -1,19 +1,27 @@
+import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, lstat, mkdir, open, readFile, readdir, rename, writeFile } from 'node:fs/promises'
+import { chmod, lchown, lstat, mkdir, open, readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { CUSTOM_BASE_URL_AUTH_KEY } from '@moldwright/contracts'
 import { migrate } from '../db/migrate.js'
 import { latestVersion } from '../db/ladder.js'
 import { foldAgentKeysIntoConnections } from '../connections/migrate.js'
 import { EVEROS_ALLOWLIST_DDL } from '../agents/everos-allowlist.js'
 import { ensureBusTables } from '../bus/ddl.js'
-import { agentsDir, boxPlanPath, codexAuthPath, codexGenerationsDir, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, connectionsDir, isPathSegment, mcpDir, mcpPackagesDir } from '../config/paths.js'
+import { agentDataDbPath, agentDataDir, agentDir, agentEnvPath, agentsDir, boxPlanPath, codexAuthPath, codexGenerationsDir, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, connectionsDir, dataDir, dbPath, engineKeyPath, isPathSegment, mcpDir, mcpPackagesDir, schedulesDir, sharedDir, sharedEnvPath, soulPath, systemDbPath, toolsDir, triggersDir, workspaceDir } from '../config/paths.js'
 import { raw } from '../db/client.js'
 import { logger } from '../lib/logger.js'
 import { EVEROS_MCP_SERVER, EVEROS_WRAPPER_COMMAND } from '../tools/mcp-everos.js'
+import { configuredExtraRoots } from '../tools/builtin/filesystem.js'
 import { parseEnvFile, serializeEnv } from '../lib/env-file.js'
+import { COWORKER_GID, COWORKER_UID, engineUid } from './coworker-user.js'
+
+const execFileAsync = promisify(execFile)
 
 const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === 'ENOENT'
+
+const isRealDir = async (path: string): Promise<boolean> => (await lstat(path).catch(() => null))?.isDirectory() ?? false
 
 async function listDirOrEmpty(dir: string): Promise<string[]> {
     try {
@@ -133,6 +141,67 @@ async function moveEverosToDirect(id: string): Promise<void> {
     logger.info({ agent: id }, 'everos server moved to the direct definition')
 }
 
+async function closeEngineFiles(): Promise<void> {
+    for (const path of [dbPath(), `${dbPath()}-wal`, `${dbPath()}-shm`, sharedEnvPath(), engineKeyPath()]) await chmodRegular(path, 0o600, 'file')
+    for (const name of await listDirOrEmpty(toolsDir())) {
+        const tool = resolve(toolsDir(), name)
+        if (await isRealDir(tool)) await chmodRegular(resolve(tool, 'token'), 0o600, 'file')
+    }
+}
+
+async function closeConnectionFiles(): Promise<void> {
+    await chmodRegular(connectionsDir(), 0o700, 'dir')
+    for (const name of await listDirOrEmpty(connectionsDir())) await chmodRegular(resolve(connectionsDir(), name), 0o600, 'file')
+    for (const id of await listConnectionFolders()) {
+        await chmodRegular(connectionDir(id), 0o700, 'dir')
+        await chmodRegular(connectionConfigPath(id), 0o600, 'file')
+        await chmodRegular(connectionEnvPath(id), 0o600, 'file')
+        if (await isRealDir(codexHomeDir(id))) {
+            await chmodRegular(codexHomeDir(id), 0o700, 'dir')
+            await chmodRegular(codexAuthPath(id), 0o600, 'file')
+        }
+        const homes = codexGenerationsDir(id)
+        if (!(await isRealDir(homes))) continue
+        await chmodRegular(homes, 0o700, 'dir')
+        for (const name of await listDirOrEmpty(homes)) {
+            const home = resolve(homes, name)
+            if (!(await isRealDir(home))) continue
+            await chmodRegular(home, 0o700, 'dir')
+            await chmodRegular(resolve(home, 'auth.json'), 0o600, 'file')
+        }
+    }
+}
+
+async function closeAgentFiles(id: string): Promise<void> {
+    await chmodRegular(agentDir(id), 0o711, 'dir')
+    for (const path of [agentEnvPath(id), configPath(id), soulPath(id)]) await chmodRegular(path, 0o600, 'file')
+    for (const dir of [agentDataDir(id), triggersDir(id), schedulesDir(id), mcpDir(id)]) await chmodRegular(dir, 0o700, 'dir')
+    if (await isRealDir(agentDataDir(id))) {
+        for (const path of [agentDataDbPath(id), systemDbPath(id)]) await chmodRegular(path, 0o600, 'file')
+    }
+    if (await isRealDir(mcpDir(id))) {
+        for (const name of await listDirOrEmpty(mcpDir(id))) {
+            if (name.endsWith('.json')) await chmodRegular(resolve(mcpDir(id), name), 0o600, 'file')
+        }
+    }
+}
+
+async function openSharedRoot(root: string, aclSpec: string): Promise<void> {
+    if (!(await isRealDir(root))) return
+    try {
+        await lchown(root, -1, COWORKER_GID)
+    } catch (err) {
+        logger.warn({ path: root, err: (err as Error).message }, 'data-dir migration: group left as is')
+    }
+    await chmodRegular(root, 0o2770, 'dir')
+    try {
+        await execFileAsync('setfacl', ['-R', '-P', '-m', aclSpec, root])
+    } catch (err) {
+        const { stderr, message } = err as { stderr?: string; message: string }
+        logger.warn({ path: root, err: stderr?.trim() || message }, 'data-dir migration: access list left as is')
+    }
+}
+
 export type DataDirMigration = { version: number; id: string; up: () => Promise<void> }
 
 export const DATA_DIR_MIGRATIONS: DataDirMigration[] = [
@@ -216,6 +285,21 @@ export const DATA_DIR_MIGRATIONS: DataDirMigration[] = [
             for (const id of await listConnectionFolders()) {
                 if ((await lstat(codexHomeDir(id)).catch(() => null))?.isDirectory()) await mkdir(codexGenerationsDir(id), { recursive: true, mode: 0o700 })
             }
+        },
+    },
+    {
+        version: 10,
+        id: 'data-dir-permissions',
+        up: async () => {
+            const uid = engineUid()
+            const aclSpec = `u:${uid}:rwX,u:${COWORKER_UID}:rwX,d:u:${uid}:rwX,d:u:${COWORKER_UID}:rwX`
+            await closeEngineFiles()
+            await closeConnectionFiles()
+            await chmodRegular(dataDir(), 0o711, 'dir')
+            await chmodRegular(agentsDir(), 0o711, 'dir')
+            const agents = await listAgentFolders()
+            for (const id of agents) await closeAgentFiles(id)
+            for (const root of [...agents.map(id => workspaceDir(id)), sharedDir(), ...configuredExtraRoots()]) await openSharedRoot(root, aclSpec)
         },
     },
 ]
