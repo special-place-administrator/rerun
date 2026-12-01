@@ -7,7 +7,6 @@ import { ProviderIcon } from '@/lib/engine/provider-icons'
 import { BorderBeam } from '@moldwright/ui'
 import { AlertTriangleIcon, GaugeIcon, MessagePlusIcon, MessageSquareIcon, PlugIcon, RotateCwIcon, ScrollTextIcon, ServerIcon, ShieldAlertIcon, SquareIcon, UnplugIcon } from '@/lib/icons'
 import { chatErrorTitle, describeSubscriptionLimit, friendlyError, type ChatErrorCopy, type ChatErrorKind } from '@/lib/chat-error'
-import { sandboxReasonSchema, type SandboxReason } from '@moldwright/contracts'
 import { useTranslations } from 'next-intl'
 import type { ComponentType } from 'react'
 
@@ -29,10 +28,6 @@ const ICONS: Record<NoticeKind, ComponentType<{ className?: string }>> = {
     session_gone: MessageSquareIcon,
     sandbox_unavailable: ShieldAlertIcon,
     generic: AlertTriangleIcon,
-}
-
-function sandboxCodeIn(message: string): SandboxReason | null {
-    return sandboxReasonSchema.options.find(code => message.includes(code)) ?? null
 }
 
 function header(kind: NoticeKind, message: string, fallbackTitle: string, tErrors: ChatErrorCopy): { title: string; icon: ComponentType<{ className?: string }> } {
@@ -119,7 +114,7 @@ export function ProviderErrorNotice({ kind, message, onSwitchModel, onOpenConnec
                 <Icon size="sm" tone="red" icon={icon} className="bg-red-500/10 text-foreground" />
                 <span className="font-medium">{title}</span>
             </div>
-            <p className="text-sm">{kind === 'run_in_flight' ? t('runInFlight') : kind === 'sandbox_unavailable' ? sandboxHint(sandboxCodeIn(message)) : friendlyError(message, tErrors)}</p>
+            <p className="text-sm">{kind === 'run_in_flight' ? t('runInFlight') : kind === 'sandbox_unavailable' ? sandboxHint(null) : friendlyError(message, tErrors)}</p>
             {kind === 'sandbox_unavailable' && <p className="text-xs break-words text-muted-foreground">{friendlyError(message, tErrors)}</p>}
             <NoticeActions actions={actions} />
         </div>
