@@ -1,14 +1,22 @@
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { resolve } from 'node:path'
+import { delimiter, resolve } from 'node:path'
 
 const dataDir = mkdtempSync(resolve(tmpdir(), 'rerun-datadir-ladder-'))
 process.env.RERUN_DATA_DIR = dataDir
 const extraRoot = mkdtempSync(resolve(tmpdir(), 'rerun-datadir-extra-root-'))
 process.env.RERUN_FS_EXTRA_ROOTS = extraRoot
+const fakeBin = mkdtempSync(resolve(tmpdir(), 'rerun-datadir-fake-bin-'))
+writeFileSync(resolve(fakeBin, 'getent'), `#!/bin/sh\nfile="${fakeBin}/$1"\nif [ -s "$file" ]; then cat "$file"; exit 0; fi\nexit 2\n`, { mode: 0o755 })
+process.env.PATH = `${fakeBin}${delimiter}${process.env.PATH ?? ''}`
+
+function setAccounts(passwd: string, group: string) {
+    writeFileSync(resolve(fakeBin, 'passwd'), passwd)
+    writeFileSync(resolve(fakeBin, 'group'), group)
+}
 
 const { beforeEach, describe, expect, it } = await import('vitest')
-const { chmod, mkdir, readFile, rm, stat, symlink, writeFile } = await import('node:fs/promises')
+const { chmod, link, mkdir, readFile, rm, stat, symlink, writeFile } = await import('node:fs/promises')
 const { existsSync, readFileSync, readdirSync } = await import('node:fs')
 const { execFileSync, spawnSync } = await import('node:child_process')
 const { RERUN_CONNECTION_ID } = await import('@moldwright/contracts')
@@ -337,6 +345,12 @@ describe('v9 to v10: data-dir-permissions', () => {
     const generation = '0b5c3f9e-1d2a-4c3b-8a7e-123456789abc'
     const engineKey = resolve(dataDir, 'engine.key')
     const toolToken = resolve(dataDir, 'tools', 'factory', 'token')
+    const hardlinks = () => [resolve(workspaceDir('alpha'), 'hl-shared.env'), resolve(sharedDir(), 'hl-engine.key'), resolve(extraRoot, 'hl-shared.env')]
+    const sandboxEntry = (entry: string) => entry.startsWith('user:10002') || entry.startsWith('default:user:10002')
+
+    beforeEach(() => {
+        setAccounts('coworker:x:10002:10002::/nonexistent:/usr/sbin/nologin\n', 'coworker:x:10002:\n')
+    })
 
     async function looseFile(path: string, content = '{}', fileMode = 0o644) {
         await mkdir(resolve(path, '..'), { recursive: true })
@@ -379,13 +393,17 @@ describe('v9 to v10: data-dir-permissions', () => {
         await rm(extraRoot, { recursive: true, force: true })
         await looseDir(extraRoot)
         await looseFile(resolve(extraRoot, 'extra.md'), 'extra')
+        const [workspaceLink, sharedLink, extraLink] = hardlinks()
+        await link(sharedEnvPath(), workspaceLink!)
+        await link(engineKey, sharedLink!)
+        await link(sharedEnvPath(), extraLink!)
     }
 
     function aclEntries(path: string): string[] {
         return execFileSync('getfacl', ['-p', '-n', path], { encoding: 'utf8' }).split('\n').map(line => line.split(/\s/)[0]!)
     }
 
-    async function expectLockedDown(withCodexHomes: boolean) {
+    async function expectSecretsClosed(withCodexHomes: boolean) {
         for (const path of [dbPath(), sharedEnvPath(), engineKey, toolToken, resolve(connectionsDir(), 'default.json'), connectionConfigPath('openai-1'), connectionEnvPath('openai-1'), codexAuthPath('openai-1')]) expect(await mode(path), path).toBe(0o600)
         for (const path of [`${dbPath()}-wal`, `${dbPath()}-shm`]) if (existsSync(path)) expect(await mode(path), path).toBe(0o600)
         for (const path of [connectionsDir(), connectionDir('openai-1'), codexHomeDir('openai-1')]) expect(await mode(path), path).toBe(0o700)
@@ -397,6 +415,17 @@ describe('v9 to v10: data-dir-permissions', () => {
         for (const path of [dataDir, agentsDir(), agentDir('alpha')]) expect(await mode(path), path).toBe(0o711)
         for (const path of [agentEnvPath('alpha'), configPath('alpha'), soulPath('alpha'), agentDataDbPath('alpha'), systemDbPath('alpha'), resolve(mcpDir('alpha'), 'srv.json')]) expect(await mode(path), path).toBe(0o600)
         for (const path of [agentDataDir('alpha'), triggersDir('alpha'), schedulesDir('alpha'), mcpDir('alpha')]) expect(await mode(path), path).toBe(0o700)
+        if (!aclTools) return
+        for (const path of [sharedEnvPath(), engineKey]) {
+            const entries = aclEntries(path)
+            expect(entries.filter(sandboxEntry), path).toEqual([])
+            expect(entries.filter(entry => entry.startsWith('mask::')), path).toEqual([])
+        }
+        for (const path of hardlinks()) expect(aclEntries(path).filter(sandboxEntry), path).toEqual([])
+    }
+
+    async function expectLockedDown(withCodexHomes: boolean) {
+        await expectSecretsClosed(withCodexHomes)
         const roots = [workspaceDir('alpha'), sharedDir(), extraRoot]
         for (const root of roots) expect(await mode(root), root).toBe(0o2770)
         if (groupSettable) for (const root of roots) expect((await stat(root)).gid, root).toBe(10002)
@@ -430,6 +459,20 @@ describe('v9 to v10: data-dir-permissions', () => {
         expect(readDataVersion()).toBe(DATA_DIR_VERSION)
         await expectLockedDown(true)
         await expectStepReplays(true)
+    })
+
+    it('grants nothing to a uid 10002 that is not the image coworker, and still reaches v10', async () => {
+        setAccounts('alice:x:10002:10002::/home/alice:/bin/bash\n', 'alice:x:10002:\n')
+        await looseDataDir(true)
+        await writeDataVersion(9)
+        await migrateDataDir()
+        expect(readDataVersion()).toBe(DATA_DIR_VERSION)
+        await expectSecretsClosed(true)
+        const roots = [workspaceDir('alpha'), sharedDir(), extraRoot]
+        for (const root of roots) expect(await mode(root), root).toBe(0o755)
+        if (process.env.CI) expect(aclTools).toBe(true)
+        if (!aclTools) return
+        for (const path of [...roots, resolve(workspaceDir('alpha'), 'notes.md'), resolve(workspaceDir('alpha'), 'sub'), resolve(extraRoot, 'extra.md')]) expect(aclEntries(path).filter(sandboxEntry), path).toEqual([])
     })
 })
 
