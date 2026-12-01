@@ -1,6 +1,6 @@
 import { spawn, type StdioOptions } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmod, chown, mkdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, chown, mkdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:net'
 import { join } from 'node:path'
 import { COWORKER_GID, engineUid } from '../datadir/coworker-user.js'
@@ -26,10 +26,17 @@ type Step = {
     stdio: StdioOptions
     passLine: string
     env?: Record<string, string>
+    refusal?: { stderrPrefix: string; forbiddenLine: string }
 }
 
 const PROBE_PATH = '/usr/local/libexec/mw-sbx-probe'
 const LAUNCHER_PATH = '/usr/local/libexec/mw-sbx'
+const VERIFY_PATH = '/usr/local/libexec/mw-sbx-verify'
+const ECHO_PATH = '/bin/echo'
+const VERIFY_REFUSAL_PREFIX = 'mw-sbx: refused: verify: '
+const SWAP_OK_MARKER = 'MW-SWAP-OK'
+const SWAP_RAN_MARKER = 'MW-SWAP-RAN'
+const BIND_FD_UNSUPPORTED = /^bwrap: Unknown option --(ro-)?bind-fd/
 const STEP_TIMEOUT_SECONDS = 15
 const MS_PER_SECOND = 1000
 const STEP_TIMEOUT_MS = STEP_TIMEOUT_SECONDS * MS_PER_SECOND
@@ -91,6 +98,22 @@ function gitWorktreeStep(wt: string): Step {
     }
 }
 
+type SwapCase = { name: string; flag: 'ro' | 'rw'; id: string; dest: string; refused: boolean }
+
+function swapStep(wt: string, swap: SwapCase): Step {
+    const marker = swap.refused ? SWAP_RAN_MARKER : SWAP_OK_MARKER
+    return {
+        name: `the swapped dest step (${swap.name})`,
+        prefix: 'swap',
+        command: LAUNCHER_PATH,
+        args: ['--', VERIFY_PATH, '1', swap.flag, swap.id, swap.dest, '--', ECHO_PATH, marker],
+        stdio: ['ignore', 'pipe', 'pipe'],
+        passLine: marker,
+        env: { MW_SBX_SPEC: `rw ${wt}` },
+        refusal: swap.refused ? { stderrPrefix: VERIFY_REFUSAL_PREFIX, forbiddenLine: marker } : undefined,
+    }
+}
+
 function splitLines(text: string): string[] {
     return text.split('\n').filter(line => line.length > 0)
 }
@@ -118,6 +141,11 @@ function runStep(step: Step): Promise<StepResult> {
 }
 
 function stepPassed(step: Step, result: StepResult): boolean {
+    if (step.refusal) {
+        const { stderrPrefix, forbiddenLine } = step.refusal
+        return !result.spawnError && !result.timedOut && result.code === LAUNCHER_REFUSED_EXIT_CODE
+            && result.stderr.some(line => line.startsWith(stderrPrefix)) && !result.stdout.includes(forbiddenLine)
+    }
     return !result.spawnError && !result.timedOut && result.code === 0 && result.stdout.includes(step.passLine)
 }
 
@@ -127,6 +155,9 @@ function failureReason(step: Step, result: StepResult): string {
         return `${step.name} could not start: ${result.spawnError.message}`
     }
     if (result.timedOut) return `${step.name} timed out after ${STEP_TIMEOUT_SECONDS} s`
+    const bindFd = result.stderr.find(line => BIND_FD_UNSUPPORTED.test(line))
+    if (bindFd) return `the image's bwrap does not support --bind-fd: ${bindFd}`
+    if (step.refusal) return `${step.name} was not refused by the verifier: exit ${result.code ?? result.signal}: ${result.stderr.at(-1) ?? 'no stderr output'}`
     if (result.code === LAUNCHER_REFUSED_EXIT_CODE) {
         const refusal = result.stderr.find(line => line.startsWith(REFUSAL_PREFIX))
         return `the launcher refused: ${refusal ?? result.stderr.at(-1) ?? 'no refusal line'}`
@@ -140,14 +171,14 @@ function outputOf(step: Step, result: StepResult): string[] {
     return [...result.stdout, ...result.stderr].map(line => `${step.prefix}: ${line}`)
 }
 
-function failureCode(result: StepResult): SelftestFailureCode {
+function failureCode(step: Step, result: StepResult): SelftestFailureCode {
     if (result.spawnError?.code === 'ENOENT') return 'launcher_missing'
-    if (result.code === LAUNCHER_REFUSED_EXIT_CODE) return 'launcher_refused'
+    if (result.code === LAUNCHER_REFUSED_EXIT_CODE && !step.refusal) return 'launcher_refused'
     return 'selftest_failed'
 }
 
 function stepResult(step: Step, result: StepResult, output: string[]): SelftestResult {
-    return stepPassed(step, result) ? { passed: true, output } : { passed: false, code: failureCode(result), reason: failureReason(step, result), output }
+    return stepPassed(step, result) ? { passed: true, output } : { passed: false, code: failureCode(step, result), reason: failureReason(step, result), output }
 }
 
 function errnoCode(err: unknown): string {
@@ -239,6 +270,54 @@ async function runGitWorktreeStep(): Promise<SelftestResult> {
     }
 }
 
+async function prepareSwapWorktree(wt: string): Promise<void> {
+    const uid = engineUid()
+    await ensureWorkParent(WORK_ROOT, uid)
+    await ensureWorkParent(WT_ROOT, uid)
+    await mkdir(wt, { mode: WT_DIR_MODE })
+    await setCoworkerGroup(wt, WT_DIR_MODE, uid)
+    await mkdir(join(wt, 'real'), { mode: WT_DIR_MODE })
+    await setCoworkerGroup(join(wt, 'real'), WT_DIR_MODE, uid)
+    await symlink('real', join(wt, 'link'))
+}
+
+async function swapCases(wt: string): Promise<SwapCase[]> {
+    const seg = await stat(wt, { bigint: true })
+    const real = await stat(join(wt, 'real'), { bigint: true })
+    const segId = `${seg.dev}:${seg.ino}`
+    const realId = `${real.dev}:${real.ino}`
+    return [
+        { name: 'control', flag: 'rw', id: segId, dest: wt, refused: false },
+        { name: 'swapped inode', flag: 'rw', id: `${seg.dev}:${seg.ino + 1n}`, dest: wt, refused: true },
+        { name: 'symlink dest', flag: 'rw', id: realId, dest: join(wt, 'link'), refused: true },
+        { name: 'not a mount root', flag: 'rw', id: realId, dest: join(wt, 'real'), refused: true },
+        { name: 'rw mount checked as ro', flag: 'ro', id: segId, dest: wt, refused: true },
+    ]
+}
+
+async function runSwapStep(): Promise<SelftestResult> {
+    const wt = join(WT_ROOT, `selftest-${process.pid}-${randomBytes(SELFTEST_SUFFIX_BYTES).toString('hex')}`)
+    try {
+        let cases: SwapCase[]
+        try {
+            await prepareSwapWorktree(wt)
+            cases = await swapCases(wt)
+        } catch (err) {
+            return setupFailed('the swapped dest selftest dir could not be prepared', err)
+        }
+        const output: string[] = []
+        for (const swap of cases) {
+            const step = swapStep(wt, swap)
+            const result = await runStep(step)
+            output.push(...outputOf(step, result))
+            if (!stepPassed(step, result)) return stepResult(step, result, output)
+        }
+        return { passed: true, output }
+    } finally {
+        await rm(wt, { recursive: true, force: true })
+    }
+}
+
 export async function runSandboxSelftest(): Promise<SelftestResult> {
     try {
         const outer = await runStep(OUTER_STEP)
@@ -251,7 +330,10 @@ export async function runSandboxSelftest(): Promise<SelftestResult> {
         const socketOutput = [...innerOutput, ...socket.output]
         if (!socket.passed) return { ...socket, output: socketOutput }
         const gitWorktree = await runGitWorktreeStep()
-        return { ...gitWorktree, output: [...socketOutput, ...gitWorktree.output] }
+        const gitWorktreeOutput = [...socketOutput, ...gitWorktree.output]
+        if (!gitWorktree.passed) return { ...gitWorktree, output: gitWorktreeOutput }
+        const swap = await runSwapStep()
+        return { ...swap, output: [...gitWorktreeOutput, ...swap.output] }
     } catch (err) {
         return { passed: false, code: 'selftest_failed', reason: err instanceof Error ? err.message : String(err), output: [] }
     }
