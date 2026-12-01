@@ -52,7 +52,11 @@ spawned with a fourth pipe so fd 3 is open in the launcher and the probe proves 
 
 It runs from a child of the engine, never as a `docker exec` command: runc still holds its own
 capabilities at that exec, which bypasses the file mode and lets a wrong setup pass.
-`sandboxStatus()` starts unavailable and only a passing selftest makes it available.
+`runSandboxSelftest()` returns `launcher_missing` (spawn ENOENT), `launcher_refused` (exit 125) or `selftest_failed`, with the reason line.
+
+## Status gate
+
+`src/sandbox/status.ts`, computed once at boot after the data-dir is prepared and served read-only at `GET /sandbox` (behind the API key; `/health` carries nothing about it). `sandboxStatus()` starts as `selftest_pending`, reads `selftest_running` while a check runs, and is available only when every check passes, in this order, the first failure winning: the data-dir is `/data`, no `RERUN_FS_EXTRA_ROOTS` entry is or holds it (`data_dir_unsupported`); the image coworker exists (`coworker_absent`); `sandbox-prepared.json` is a regular file owned by the engine, closed to group and others, strict to its schema, at data version 10 or later and naming this engine uid and uid 10002 (`permissions_not_prepared`); the launcher selftest passes. `checkedAt` is null only for the pending and running states. The shape is `sandboxStatusSchema` in `@moldwright/contracts`.
 
 ## AppArmor (`deploy/vps/apparmor/moldwright-engine`)
 

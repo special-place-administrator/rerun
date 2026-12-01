@@ -1,6 +1,8 @@
 import { spawn, type StdioOptions } from 'node:child_process'
 
-export type SandboxStatus = { available: true } | { available: false; reason: string }
+type SelftestFailureCode = 'launcher_missing' | 'launcher_refused' | 'selftest_failed'
+
+type SelftestResult = { passed: true; output: string[] } | { passed: false; code: SelftestFailureCode; reason: string; output: string[] }
 
 type StepResult = {
     stdout: string[]
@@ -45,12 +47,6 @@ const INNER_STEP: Step = {
     args: ['--selftest'],
     stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     passLine: 'mw-sbx-probe: PASS inner',
-}
-
-let status: SandboxStatus = { available: false, reason: 'the sandbox selftest has not run' }
-
-export function sandboxStatus(): SandboxStatus {
-    return status
 }
 
 function splitLines(text: string): string[] {
@@ -102,25 +98,24 @@ function outputOf(step: Step, result: StepResult): string[] {
     return [...result.stdout, ...result.stderr].map(line => `${step.prefix}: ${line}`)
 }
 
-function stepStatus(step: Step, result: StepResult): SandboxStatus {
-    return stepPassed(step, result) ? { available: true } : { available: false, reason: failureReason(step, result) }
+function failureCode(result: StepResult): SelftestFailureCode {
+    if (result.spawnError?.code === 'ENOENT') return 'launcher_missing'
+    if (result.code === LAUNCHER_REFUSED_EXIT_CODE) return 'launcher_refused'
+    return 'selftest_failed'
 }
 
-function settle(next: SandboxStatus, output: string[]): { status: SandboxStatus; output: string[] } {
-    status = next
-    return { status: next, output }
+function stepResult(step: Step, result: StepResult, output: string[]): SelftestResult {
+    return stepPassed(step, result) ? { passed: true, output } : { passed: false, code: failureCode(result), reason: failureReason(step, result), output }
 }
 
-export async function runSandboxSelftest(): Promise<{ status: SandboxStatus; output: string[] }> {
-    status = { available: false, reason: 'the sandbox selftest is running' }
+export async function runSandboxSelftest(): Promise<SelftestResult> {
     try {
         const outer = await runStep(OUTER_STEP)
         const outerOutput = outputOf(OUTER_STEP, outer)
-        const outerStatus = stepStatus(OUTER_STEP, outer)
-        if (!outerStatus.available) return settle(outerStatus, outerOutput)
+        if (!stepPassed(OUTER_STEP, outer)) return stepResult(OUTER_STEP, outer, outerOutput)
         const inner = await runStep(INNER_STEP)
-        return settle(stepStatus(INNER_STEP, inner), [...outerOutput, ...outputOf(INNER_STEP, inner)])
+        return stepResult(INNER_STEP, inner, [...outerOutput, ...outputOf(INNER_STEP, inner)])
     } catch (err) {
-        return settle({ available: false, reason: err instanceof Error ? err.message : String(err) }, [])
+        return { passed: false, code: 'selftest_failed', reason: err instanceof Error ? err.message : String(err), output: [] }
     }
 }

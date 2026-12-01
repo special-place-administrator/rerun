@@ -78,7 +78,11 @@ v10 closes the engine's secrets to other users and opens the shared folders to a
 - These grants happen only when `getent passwd 10002` and `getent group 10002` both name the image's `coworker` account. On a host where uid 10002 is someone else, or absent, the shared roots are left as they are and the step logs a warning.
 - Every secret path listed above (files and folders) then has its extended ACL entries removed (`setfacl -b`) and its mode set again, so it ends at exactly `0600` or `0700`.
 
-Symlinks and missing paths are skipped. The step refuses to run as uid 10002. Without `setfacl`, or when the engine is not in the `coworker` group, it logs a warning for that path and carries on, so boot is never blocked by it; the image installs `acl` and adds only `rerun` to `coworker`.
+Symlinks and missing paths are skipped. The step refuses to run as uid 10002. Without `setfacl`, or when the engine is not in the `coworker` group, it logs a warning for that path and carries on, so boot is never blocked by it; the image installs `acl` and adds only `rerun` to `coworker`. Every `setfacl` call passes `-P`, so a symlink argument is skipped.
+
+The step's body lives in `src/datadir/permissions.ts` (`prepareDataDirPermissions`). It first unlinks `sandbox-prepared.json`, then writes it again (mode `0600`, owned by the engine, written to a temporary file, synced, renamed, directory synced) only when the coworker account is present and every `lchown`, `chmod` and `setfacl` of the run succeeded; skipped hardlinks do not count against it. The record is `{ schema: 1, dataVersion, engineUid, coworkerUid, preparedAt, commit }`. A crash mid-run therefore leaves no record. A data-dir already at v10 without a valid record runs the same body again at every boot, without a version bump, until it earns one. `rerun restore-finalize` unlinks the record before preparing the data-dir, so a restored archive always earns it again on this host.
+
+`prepareSandboxRoot(root)` gives a single new root, such as the workspace `createAgent` just made, the same treatment as a shared root above, then strips and re-locks every secret path again. It refuses, changing nothing, a root that is the data-dir, holds it or holds a secret path, a root that is not a real directory (a symlink, or one whose real path differs), and any root when the coworker account is absent. It returns `true` only when the run had no failure.
 
 ## CLI
 
