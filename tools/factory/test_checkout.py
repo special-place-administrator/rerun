@@ -30,6 +30,17 @@ class Checkout(unittest.TestCase):
         self.co.ensure()
         self.assertEqual(self.co.reader().open("a.txt").read(), "one")
 
+    def test_check_immutable_patch_without_changing_worktree(self):
+        self.co.ensure()
+        head = git(self.src, 'rev-parse', 'HEAD')
+        data = subprocess.check_output(['git', 'diff', self.base, head], cwd=self.src, text=True)
+        self.assertTrue(self.co.proves_patch(head, data))
+        self.assertFalse(self.co.proves_patch(head, data.replace('+two', '+other')))
+        self.assertEqual(git(self.co.path, 'status', '--porcelain'), '')
+        git(self.co.path, 'remote', 'set-url', '--push', 'origin', self.tmp.name)
+        with self.assertRaises(checkout.UnverifiedCheckout):
+            self.co.proves_patch(head, data)
+
     def test_reader_refuses_write(self):
         self.co.ensure()
         for rel, mode in (("a.txt", "w"), ("a.txt", "r+"), ("../x", "r")):

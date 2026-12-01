@@ -104,10 +104,6 @@ def outcome(out):
     return ("gaps", nums, last)
 
 
-def count(x):
-    return x if isinstance(x, int) and not isinstance(x, bool) and x >= 0 else 0
-
-
 class Station:
     def __init__(self, cfg, store, account, gh, now, log):
         self.cfg = cfg
@@ -133,7 +129,7 @@ class Station:
         for n, row in self.records().items():
             if row.get("state") in ("accepted", "closed", stops.CANCELLED):
                 continue
-            if row.get("state") == "running" and row.get("run") and not stops.cancel(self.account, self.store, row["agent"], row["run"], log):
+            if row.get("state") == "running" and not stops.cancel(self.account, self.store, "accept:%d" % n, row, log, "accept", self.cfg):
                 continue
             self.store.set("accept:%d" % n, "state", stops.CANCELLED)
 
@@ -156,11 +152,9 @@ class Station:
         return self.store.get_all("accept:%d" % n).get("name", "?")
 
     def once(self, beat, jobs):
-        if not self.pool:
-            return
         for n, row in sorted(self.live().items()):
             self.poll(n, row)
-        if (beat - 1) % EVERY == 0:
+        if self.pool and (beat - 1) % EVERY == 0:
             self.start(jobs)
 
     def start(self, jobs):
@@ -199,40 +193,45 @@ class Station:
         job = "accept:%d" % n
         sends = int(row.get("sends", 0)) + 1
         message = brief(self.repo, parent, plan(parent.get("comments") or []), children, others, cut)
-        fire = self.store.intent(job, "", "accept", coworker=name)
-        self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", self.now()), ("run", ""),
-                                  ("fire", fire), ("sends", sends), ("name", name), ("state", "running")))
+        with self.store._tx():
+            fire = self.store.intent(job, "", "accept", coworker=name, agent_id=agent)
+            self.store.set_many(job, (("agent", agent), ("copy", copy), ("started", self.now()), ("run", ""),
+                                      ("fire", fire), ("sends", sends), ("name", name), ("state", "running")))
         args = {"agentId": agent, "message": message, "waitSeconds": 1,
                 "goal": {"lastLineForms": [dict(f) for f in FORMS], "turnLimit": 3}}
         try:
-            res = self.account("send_message", args) or {}
-        except Exception as e:
-            self.store.abandon(fire, str(e)[:200])
-            return self.ask_again(n, sends, "send to %s raised: %s" % (name, str(e)[:200]))
-        rid = res.get("runId")
+            rid = stops.send(self.account, args)
+        except stops.Refused as e:
+            with self.store._tx():
+                self.store.abandon(fire, str(e)[:200])
+                return self.ask_again(n, sends, "send refused before execution")
         if not rid:
-            self.store.abandon(fire, "no run id after send")
-            return self.ask_again(n, sends, "no run id from %s" % name)
-        self.store.fired(fire, rid)
-        self.store.set(job, "run", rid)
+            return
+        with self.store._tx():
+            self.store.fired(fire, rid)
+            self.store.set(job, 'run', rid)
         self.log(n, "acceptance -> %s (run %s)" % (name, rid))
 
     def poll(self, n, row):
         sends = int(row.get("sends", 0))
-        if not row.get("run"):
-            self.store.abandon(int(row["fire"]), "the send was cut off before a run id was kept")
-            return self.ask_again(n, sends, "the send was cut off before a run id was kept")
-        agent, run = row["agent"], row["run"]
-        got = self.account("get_run", {"agentId": agent, "runId": run}) or {}
-        status = got.get("status")
-        if status == "running":
-            limit = int((self.cfg.get("clocks") or {}).get("run_limit_s", RUN_LIMIT))
-            if self.now() - float(row["started"]) <= limit:
+        limit = int((self.cfg.get('clocks') or {}).get('run_limit_s', RUN_LIMIT))
+        job = 'accept:%d' % n
+        if self.store.get_all(job) != row or row.get('state') != 'running':
+            return
+        fire = self.store.station_fire(job, row, 'accept', resume=True)
+        if stops.owned_fire_id(fire, row, self.cfg) is None:
+            return
+        if fire['status'] == 'running':
+            fid, got = stops.terminal(self.account, self.store, job, row, 'accept', self.cfg,
+                                      lambda: self.now() - float(row['started']) > limit)
+            if got is None or not self.store.close_fire(fid, row['run'], got['status'], **stops.counts(got),
+                    terminal_reply={k: got[k] for k in ('runId', 'agentId', 'status', 'output') if k in got}):
                 return
-            self.account("cancel_run", {"agentId": agent, "runId": run})
-            status = "cancelled"
-        self.store.close_run(run, status if status in ("done", "cancelled") else "error", tokens_in=count(got.get("inputTokens")),
-                             tokens_out=count(got.get("outputTokens")), cache_read=count(got.get("cachedInputTokens")))
+        else:
+            got = stops.saved_terminal(fire, row)
+            if not got or got['status'] != fire['status']:
+                return
+        status = got['status']
         if status != "done":
             return self.ask_again(n, sends, "the run ended %s" % status)
         kind, nums, line = outcome(got.get("output"))
@@ -264,7 +263,8 @@ class Station:
             self.log(n, "acceptance deferred: open children or gap issues remain")
             return
         name = self.name(n)
-        self.gh(["issue", "close", str(n), "-R", self.repo, "--comment", "Accepted by %s.\n%s" % (name, line)])
+        if not self.issue_effect(n, 'close', 'Accepted by %s.\n%s' % (name, line)):
+            return
         self.store.set("accept:%d" % n, "state", "accepted")
         self.log(n, "accepted by %s: %s" % (name, line))
 
@@ -276,7 +276,49 @@ class Station:
             for j in escapes.repairs(body):
                 if self.store.get_job(str(j)):
                     escapes.record(self.store, j, "gap #%d" % g, now)
-        self.gh(["issue", "comment", str(n), "-R", self.repo, "--body",
-                 "Acceptance by %s found gaps; the parent stays open until they are closed.\n%s" % (name, line)])
+        if not self.issue_effect(n, 'comment', 'Acceptance by %s found gaps; the parent stays open until they are closed.\n%s' % (name, line)):
+            return
         self.store.set("accept:%d" % n, "state", "gaps")
         self.log(n, "acceptance found gaps: %s" % line)
+
+    def issue_effect(self, n, action, body):
+        job = 'accept:%d' % n
+        row = self.store.get_all(job)
+        marker = '<!-- factory-accept:%s:%s -->' % (row['fire'], action)
+        body = body + '\n\n' + marker
+        command = ['issue', action, str(n), '-R', self.repo]
+        include_body = True
+        if row.get('effect') == marker:
+            raw = self.gh(['issue', 'view', str(n), '-R', self.repo, '--json', 'number,state,comments'])
+            try:
+                issue = json.loads(raw)
+            except (ValueError, TypeError):
+                return False
+            if (not isinstance(issue, dict) or issue.get('number') != n or issue.get('state') not in ('OPEN', 'CLOSED')
+                    or not isinstance(issue.get('comments'), list)):
+                return False
+            for c in issue['comments']:
+                author = c.get('author') if isinstance(c, dict) else None
+                if (not isinstance(author, dict) or not isinstance(author.get('login'), str) or not author['login']
+                        or not isinstance(c.get('body'), str) or not c['body'].strip()
+                        or (marker in c['body'] and (c['body'] != body or not authors.trusted_author(c)))):
+                    return False
+            seen = any(authors.trusted_author(c) and c.get('body') == body for c in issue['comments'])
+            if seen and (action == 'comment' or issue['state'] == 'CLOSED'):
+                return True
+            if not seen:
+                return False
+            if action == 'close':
+                raw = self.gh(['api', '--paginate', '--slurp', 'repos/%s/issues/%d/events?per_page=100' % (self.repo, n)])
+                try:
+                    pages = json.loads(raw)
+                except (ValueError, TypeError):
+                    return False
+                if (not isinstance(pages, list) or not pages or not all(isinstance(p, list) for p in pages)
+                        or any(not isinstance(e, dict) or not isinstance(e.get('event'), str) or not e['event']
+                               or e['event'] in ('closed', 'reopened') for p in pages for e in p)):
+                    return False
+            include_body = False
+        self.store.set(job, 'effect', marker)
+        self.gh(command + (['--comment' if action == 'close' else '--body', body] if include_body else []))
+        return True

@@ -16,7 +16,7 @@ class Measures(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def put(self, n, state, when):
         at = when if "T" in when else "2026-11-15T%sZ" % when
@@ -25,7 +25,7 @@ class Measures(unittest.TestCase):
     def fire(self, n, run, tin, tout):
         fid = self.st.intent(str(n), "", "build")
         self.st.fired(fid, run)
-        self.st.close_run(run, "done", tokens_in=tin, tokens_out=tout)
+        self.st.close_fire(fid, run, "done", tokens_in=tin, tokens_out=tout)
 
     def test_an_empty_store_measures_nothing(self):
         self.assertEqual(digest.measures(self.st, NOW), EMPTY)

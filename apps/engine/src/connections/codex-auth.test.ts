@@ -7,7 +7,7 @@ process.env.RERUN_DATA_DIR = mkdtempSync(resolve(tmpdir(), 'rerun-cx-'))
 const { beforeEach, describe, expect, it } = await import('vitest')
 const { ensureCodexAuth, syncCodexAuth, jwtExpiresAt } = await import('./codex-auth.js')
 const { readEnvFile } = await import('../lib/env-file.js')
-const { connectionConfigSchema } = await import('./types.js')
+const { createConnection } = await import('./store.js')
 const { mkdir, readFile, rm, writeFile } = await import('node:fs/promises')
 const { codexAuthPath, codexHomeDir, connectionDir, connectionEnvPath } = await import('../config/paths.js')
 
@@ -20,11 +20,9 @@ function jwt(claims: Record<string, unknown>): string {
 
 const FRESH_TOKEN = jwt({ exp: Math.floor(Date.now() / 1000) + 3600 })
 
-type Connection = NonNullable<Parameters<typeof ensureCodexAuth>[0]>
-
-function connection(env: Record<string, string>): Connection {
+async function connection(env: Record<string, string>) {
     const withExpiry = env.CODEX_OAUTH_TOKEN ? { CODEX_OAUTH_EXPIRES_AT: String(Date.now() + 3_600_000), ...env } : env
-    return { id: CONNECTION_ID, config: connectionConfigSchema.parse({ name: 'codex', provider: 'codex', createdAt: new Date().toISOString() }), env: withExpiry }
+    return createConnection({ name: 'codex', provider: 'codex', models: [], keys: withExpiry }, CONNECTION_ID)
 }
 
 let fetchCalls = 0
@@ -55,7 +53,7 @@ describe('jwtExpiresAt', () => {
 describe('ensureCodexAuth', () => {
     it('materialises auth.json in the shape the Codex CLI reads', async () => {
         await ensureCodexAuth(
-            connection({
+            await connection({
                 CODEX_OAUTH_TOKEN: FRESH_TOKEN,
                 CODEX_OAUTH_REFRESH_TOKEN: 'refresh-1',
                 CODEX_OAUTH_ID_TOKEN: 'id-1',
@@ -71,7 +69,7 @@ describe('ensureCodexAuth', () => {
     })
 
     it('writes nothing when the connection has no codex token', async () => {
-        await ensureCodexAuth(connection({}))
+        await ensureCodexAuth(await connection({}))
         await expect(readFile(codexAuthPath(CONNECTION_ID), 'utf8')).rejects.toThrow()
     })
 })
@@ -79,7 +77,7 @@ describe('ensureCodexAuth', () => {
 describe('syncCodexAuth', () => {
     it('persists the token pair back when the CLI rotated it mid-run', async () => {
         const rotated = jwt({ exp: Math.floor(Date.now() / 1000) + 7200 })
-        const live = connection({ CODEX_OAUTH_TOKEN: FRESH_TOKEN, CODEX_OAUTH_REFRESH_TOKEN: 'refresh-1' })
+        const live = await connection({ CODEX_OAUTH_TOKEN: FRESH_TOKEN, CODEX_OAUTH_REFRESH_TOKEN: 'refresh-1' })
         await ensureCodexAuth(live)
 
         await writeFile(
@@ -99,17 +97,17 @@ describe('syncCodexAuth', () => {
     })
 
     it('is a no-op when the CLI left the token untouched', async () => {
-        const live = connection({ CODEX_OAUTH_TOKEN: FRESH_TOKEN, CODEX_OAUTH_REFRESH_TOKEN: 'refresh-1' })
+        const live = await connection({ CODEX_OAUTH_TOKEN: FRESH_TOKEN, CODEX_OAUTH_REFRESH_TOKEN: 'refresh-1' })
         await ensureCodexAuth(live)
         await syncCodexAuth(live)
 
         expect(live.env.CODEX_OAUTH_REFRESH_TOKEN).toBe('refresh-1')
-        expect(await readEnvFile(connectionEnvPath(CONNECTION_ID))).toEqual({})
+        expect(await readEnvFile(connectionEnvPath(CONNECTION_ID))).toEqual(live.env)
         expect(fetchCalls).toBe(0)
     })
 
     it('tolerates a missing or unparseable auth.json', async () => {
-        const live = connection({ CODEX_OAUTH_TOKEN: FRESH_TOKEN })
+        const live = await connection({ CODEX_OAUTH_TOKEN: FRESH_TOKEN })
         await expect(syncCodexAuth(live)).resolves.toBeUndefined()
         await ensureCodexAuth(live)
         await writeFile(codexAuthPath(CONNECTION_ID), 'not json', 'utf8')

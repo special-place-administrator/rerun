@@ -1,11 +1,10 @@
-import { existsSync } from 'node:fs'
-import { readdir, rm } from 'node:fs/promises'
+import { lstat, readdir, rm } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { forgetCodexThreadsOf } from '../agents/codex-threads.js'
-import { codexHomeDir } from '../config/paths.js'
+import { codexAuthPath, codexGenerationsDir, codexHomeDir } from '../config/paths.js'
 import { logger } from '../lib/logger.js'
 import { activeRunCount } from '../runtime/run-control.js'
-import { listConnectionIds } from './loader.js'
+import { listConnectionIds, loadConnectionFromDisk } from './loader.js'
 import { withConnectionLock } from './lock.js'
 
 const SWEEP_INTERVAL_MS = 86_400_000
@@ -17,9 +16,23 @@ const SQLITE_FILE = /\.sqlite(-wal|-shm)?$/
 let lastSweepAt = 0
 
 export async function sweepCodexHome(connectionId: string): Promise<void> {
-    const home = codexHomeDir(connectionId)
-    if (!existsSync(home)) return
+    const { codexGeneration } = await loadConnectionFromDisk(connectionId)
+    const current = codexHomeDir(connectionId, codexGeneration)
     forgetCodexThreadsOf(connectionId)
+    if (codexGeneration) {
+        const parent = codexGenerationsDir(connectionId)
+        if ((await lstat(parent).catch(() => null))?.isDirectory()) {
+            for (const entry of await readdir(parent, { withFileTypes: true })) {
+                if (entry.isDirectory() && entry.name !== codexGeneration) await rm(codexHomeDir(connectionId, entry.name), { recursive: true, force: true })
+            }
+        }
+        if ((await lstat(codexHomeDir(connectionId)).catch(() => null))?.isDirectory()) await rm(codexAuthPath(connectionId), { force: true })
+    }
+    await sweepSessions(current)
+}
+
+async function sweepSessions(home: string): Promise<void> {
+    if (!(await lstat(home).catch(() => null))?.isDirectory()) return
     for (const dir of SESSION_DIRS) await rm(resolve(home, dir), { recursive: true, force: true })
     const entries = await readdir(home, { withFileTypes: true })
     for (const entry of entries) {

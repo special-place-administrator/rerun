@@ -114,7 +114,7 @@ def home():
         return json.load(f)["repo"]
 
 
-def base_roster(full):
+def base_roster(full, revision=None):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import roster as R
 
@@ -131,8 +131,8 @@ def base_roster(full):
         raise RosterError("cannot read roster (%s): HTTP %s %s" % (path, status or "?", (r.stderr or "").strip()[-200:]))
 
     where = "repos/%s/contents/tools/factory/roster.json?ref=" % full
-    text = raw(where + "dev")
-    if text is None:
+    text = raw(where + (revision or "dev"))
+    if text is None and revision is None:
         r = subprocess.run([GH, "api", "repos/%s" % full, "--jq", ".default_branch"], capture_output=True, text=True, timeout=300)
         if r.returncode or not r.stdout.strip():
             raise RosterError("cannot read default branch of %s: %s" % (full, (r.stderr or r.stdout).strip()[-200:]))
@@ -980,12 +980,12 @@ def cmd_risk(a):
             others = G.open_claims(full, n, jobn)
         except (G.NoAnswer, subprocess.SubprocessError, OSError, ValueError) as e:
             die("risk: cannot list open work: " + str(e)[:200], 1)
-        s8 = ((pr or {}).get("head") or {}).get("sha", "")[:8]
+        review_head = ((pr or {}).get("head") or {}).get("sha", "")
         verdict = {}
         for cm in sorted(api("repos/%s/issues/%s/comments?per_page=100" % (full, n), paginate=True) or [], key=lambda c: c["created_at"]):
             body = cm.get("body") or ""
-            mm = G.REVIEW_RE.match(body)
-            if mm and mm.group(2) == s8:
+            mm = G.authenticated_review(cm, review_head)
+            if mm:
                 verdict[mm.group(3).upper()] = (mm.group(4), "", body[mm.end():])
         names = [f["filename"] for f in files]
         claims_ok, claim_lines = R.claims_check([(x, r, R.owner(ro, x)) for x, refs in R.overlaps(ro, names, others).items() for r in refs], verdict)

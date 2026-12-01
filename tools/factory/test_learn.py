@@ -16,7 +16,7 @@ class TestLearn(unittest.TestCase):
     def fire(self, job, stage, run, status, tin, tout, cr=None, cw=None, error=None, coworker="B1"):
         fid = self.s.intent(job, "", stage, coworker)
         self.s.fired(fid, run)
-        self.s.close_run(run, status, tokens_in=tin, tokens_out=tout, cache_read=cr, cache_write=cw, error=error)
+        self.s.close_fire(fid, run, status, tokens_in=tin, tokens_out=tout, cache_read=cr, cache_write=cw, error=error)
 
     def test_the_record_of_a_job_with_one_fix_round(self):
         data = {"issue": 5, "pr": 42, "round": 1, "review": "R" * 2000}

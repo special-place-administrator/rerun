@@ -12,7 +12,7 @@ class RunStats(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def run_of(self, seconds, status, ended_ago=3600, end_form="%sZ"):
         n = len(self.st.db.execute("SELECT id FROM fires").fetchall())
@@ -20,7 +20,7 @@ class RunStats(unittest.TestCase):
         fid = self.st.intent("5", "c%d" % n, "build", coworker="CODE", at=snapshot.iso(end - seconds))
         self.st.fired(fid, "run-%d" % n)
         if status:
-            self.st.close_run("run-%d" % n, status, at=end_form % snapshot.iso(end)[:-1])
+            self.st.close_fire(fid, "run-%d" % n, status, at=end_form % snapshot.iso(end)[:-1])
 
     def stats(self):
         return snapshot.build_snapshot(self.st, CFG, NOW, None)["runStats"]

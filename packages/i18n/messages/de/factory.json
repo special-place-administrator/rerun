@@ -44,6 +44,14 @@
         "confirmRemoveBody": "Nur der Eintrag verschwindet: Das Repository und die Job-Historie der Factory bleiben.",
         "confirmRemove": "Entfernen"
     },
+    "providerRecovery": {
+        "enabledTitle": "Für Factory ist kein KI-Anbieter aktiviert",
+        "enabledDescription": "Factory-Aufträge warten. Aktiviere in den KI-Anbieter-Einstellungen einen Anbieter für Factory.",
+        "workingTitle": "Für Factory funktioniert kein KI-Anbieter",
+        "workingDescription": "Factory-Aufträge warten. Prüfe die aktivierten Anbieter oder aktiviere einen anderen in den KI-Anbieter-Einstellungen.",
+        "dismiss": "Schließen",
+        "openProviders": "KI-Anbieter öffnen"
+    },
     "controls": {
         "groupLabel": "Fabrik starten und stoppen",
         "start": "Starten",

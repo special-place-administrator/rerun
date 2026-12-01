@@ -22,7 +22,7 @@ class MergedState(unittest.TestCase):
     def state(self, c):
         return self.r.st.get_ready("j", c)["state"]
 
-    def test_merged_job_pr_marks_both_chunks_merged(self):
+    def test_branch_and_legacy_markers_cannot_mark_any_chunk_merged(self):
         seen = []
         self.r.pr_by_head = lambda b: seen.append(b) or {"number": 1, "state": "closed", "merged": True, "merge_sha": "m"}
         for c in "AB":
@@ -32,8 +32,19 @@ class MergedState(unittest.TestCase):
         self.r.st.add_ready("j", "C")
         self.r.st.set_ready_state("j", "C", "running")
         self.r.see_merges()
-        self.assertEqual([self.state(c) for c in "ABC"], ["merged", "merged", "running"])
-        self.assertEqual(seen, ["factory/job-j"])
+        self.assertEqual([self.state(c) for c in "ABC"], ["running"] * 3)
+        self.assertEqual(seen, [])
+
+    def test_old_published_marker_cannot_release_a_chunk_held_for_proof(self):
+        st = self.r.st
+        st.add_ready('j', 'A')
+        st.set_ready_state('j', 'A', 'running')
+        st.set('j', 'published:A', '1')
+        fid = st.intent('j', 'A', 'build', agent_id='a')
+        st.fired(fid, 'current')
+        self.r.pr_by_head = lambda _: {'merged': True}
+        self.r.see_merges()
+        self.assertEqual(self.state('A'), 'running')
 
     def test_open_pr_leaves_state(self):
         self.r.pr_by_head = lambda b: {"number": 1, "state": "open", "merged": False, "merge_sha": None}

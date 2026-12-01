@@ -49,6 +49,11 @@ class BuildAsks(unittest.TestCase):
             b,
         )
 
+    def test_a_lost_runner_is_run_again_once(self):
+        b = self.brief()
+        self.assertIn("gh run rerun <run id> --failed", b)
+        self.assertIn("When the run started again is red too, end with", b)
+
 
 if __name__ == "__main__":
     unittest.main()

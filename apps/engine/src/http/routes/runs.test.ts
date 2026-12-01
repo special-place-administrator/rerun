@@ -24,7 +24,7 @@ const { agentConfigSchema } = await import('../../agents/types.js')
 const { writeAgentConfig } = await import('../../agents/config-write.js')
 const { agentDir } = await import('../../config/paths.js')
 const { createSession } = await import('../../db/repos/sessions.js')
-const { getRun, startRun, setRunGoal, recordGoalVerdict } = await import('../../db/repos/runs.js')
+const { getRun, startRun, finishRun, setRunGoal, recordGoalVerdict } = await import('../../db/repos/runs.js')
 const { appendMessage } = await import('../../db/repos/messages.js')
 const { insertRunStep, insertToolCall } = await import('../../db/repos/telemetry.js')
 const { getSystemDb } = await import('../../db/systemDb.js')
@@ -267,6 +267,19 @@ describe('GET /agents/:id/runs/:rid', () => {
         const res = await api(`/runs/${rid}`)
         expect(res.status).toBe(200)
         expect(await res.json()).toMatchObject({ id: rid, sessionId: session.id, output: 'the answer' })
+    })
+
+    it('returns only the original terminal text as finalOutput', async () => {
+        const session = await createSession(id, 'shared session')
+        const first = await startRun(id, session.id)
+        const second = await startRun(id, session.id)
+        await appendMessage(id, session.id, { role: 'assistant', content: 'intermediate' })
+        await finishRun(id, second.id, null, 1, null, undefined, undefined, 'second')
+        expect(await (await api(`/runs/${first.id}`)).json()).toMatchObject({ finalOutput: null })
+        await finishRun(id, first.id, null, 1, null, undefined, undefined, 'first')
+        await finishRun(id, first.id, null, 1, null, undefined, undefined, 'later')
+        expect(await (await api(`/runs/${first.id}`)).json()).toMatchObject({ finalOutput: 'first' })
+        expect(await (await api(`/runs/${second.id}`)).json()).toMatchObject({ finalOutput: 'second' })
     })
 
     it('lists the steps and tool calls of a run', async () => {

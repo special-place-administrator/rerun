@@ -55,7 +55,7 @@ class DigestPlanners(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         st = ledger_store.Store(os.path.join(tmp.name, "l.db"))
-        self.addCleanup(st.db.close)
+        self.addCleanup(st.close)
         now = limits.ts("2026-11-15T12:00:00Z")
         st.intent("plan:9", "", "plan", coworker="IKE", at="2026-11-15T08:00:00Z")
         data = {"issue": 61, "title": "T", "body": "**Part of**: #9\n**Depends on**: none\n"}
@@ -69,7 +69,7 @@ class DigestPlanners(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         st = ledger_store.Store(os.path.join(tmp.name, "l.db"))
-        self.addCleanup(st.db.close)
+        self.addCleanup(st.close)
         now = limits.ts("2026-11-15T12:00:00Z")
         st.intent("plan:9", "", "plan", coworker="IKE", at="2026-11-15T08:00:00Z")
         body = "**Part of**: #9\n**Depends on**: none\n"

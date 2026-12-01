@@ -22,7 +22,7 @@ import type { BoxConnection, UpdateBoxConnectionInput } from '@/lib/engine/types
 import { AlertTriangle, CoinsIcon } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import { useBillingStore } from '@/stores/billing.store'
-import { CONNECTION_SATELLITE_KEYS, CONNECTION_TOKEN_KEY, RERUN_CONNECTION_ID } from '@moldwright/contracts'
+import { CONNECTION_TOKEN_KEY, RERUN_CONNECTION_ID, replacementConnectionKeys } from '@moldwright/contracts'
 import { shortDate } from '@moldwright/i18n/format'
 import { useLocale, useTranslations } from 'next-intl'
 import { useCallback, useState, type ReactNode } from 'react'
@@ -62,8 +62,7 @@ export function ConnectionDetail({ connection, credit, defaultModel, reconnectRe
 
     const applyKeys = useCallback(
         async (keys: Record<string, string>) => {
-            const remove = CONNECTION_SATELLITE_KEYS[connection.provider].filter(name => !(name in keys))
-            const result = await onUpdateKeys(connection.id, { set: keys, remove })
+            const result = await onUpdateKeys(connection.id, replacementConnectionKeys(connection.provider, keys))
             if (result.success && rejected) {
                 onReconnected?.()
                 toast.success(connectMethod(connection.provider) === 'key' ? t('detail.keyReplaced') : t('detail.signedInAgain'))

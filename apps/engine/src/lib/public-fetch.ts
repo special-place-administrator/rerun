@@ -14,12 +14,18 @@ for (const [network, prefix] of [
     ['127.0.0.0', 8],
     ['169.254.0.0', 16],
     ['172.16.0.0', 12],
+    ['192.0.0.0', 24],
     ['192.168.0.0', 16],
+    ['198.18.0.0', 15],
     ['224.0.0.0', 3],
 ] as const)
     NON_PUBLIC.addSubnet(network, prefix, 'ipv4')
 for (const [network, prefix] of [
-    ['::', 127],
+    ['::', 96],
+    ['64:ff9b::', 96],
+    ['64:ff9b:1::', 48],
+    ['2001::', 32],
+    ['2002::', 16],
     ['fc00::', 7],
     ['fe80::', 10],
     ['ff00::', 8],
@@ -53,10 +59,14 @@ function unmapIpv6(address: string): string {
     return address
 }
 
-async function publicAddressesOf(hostname: string): Promise<LookupAddress[] | null> {
+export async function addressesOf(hostname: string, resolve: (host: string) => Promise<LookupAddress[]> = host => lookup(host, { all: true })): Promise<LookupAddress[]> {
     const host = hostname.replace(/^\[|\]$/g, '')
+    return isIP(host) ? [{ address: host, family: isIP(host) }] : resolve(host)
+}
+
+export async function publicAddressesOf(hostname: string, resolve?: (host: string) => Promise<LookupAddress[]>): Promise<LookupAddress[] | null> {
     try {
-        const addresses = isIP(host) ? [{ address: host, family: isIP(host) }] : await lookup(host, { all: true })
+        const addresses = await addressesOf(hostname, resolve)
         const allPublic = addresses.length > 0 && addresses.every(({ address, family }) => {
             const unmapped = unmapIpv6(address)
             const fam = isIP(unmapped)

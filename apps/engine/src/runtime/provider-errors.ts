@@ -7,6 +7,7 @@ export const RUN_ERROR_CODES = {
     unauthorized: 'provider_unauthorized',
     authRenewed: 'provider_auth_renewed',
     overloaded: 'provider_overloaded',
+    unavailable: 'provider_unavailable',
     contextWindow: 'provider_context_window',
     turnFailed: 'provider_turn_failed',
     streamIncomplete: 'provider_stream_incomplete',
@@ -159,20 +160,27 @@ export function openAiCreditsError(provider: Provider, error: unknown): OpenAiCr
 
 function apiCallErrorCode(error: unknown): RunErrorCode | null {
     if (!APICallError.isInstance(error)) return null
-    const data = error.data as { exitCode?: unknown; code?: unknown } | undefined
-    if (error.statusCode === 401 || data?.exitCode === 401) return RUN_ERROR_CODES.unauthorized
-    if (typeof data?.code === 'string' && /^(401|unauthorized|auth)$/i.test(data.code)) return RUN_ERROR_CODES.unauthorized
     if (error.statusCode === 429) return RUN_ERROR_CODES.overloaded
     if (error.isRetryable && PROVIDER_OVERLOADED.test(errorText(error))) return RUN_ERROR_CODES.overloaded
+    if (error.statusCode !== undefined && error.statusCode >= 500) return RUN_ERROR_CODES.unavailable
     return null
 }
 
+export function isProviderCredentialRejection(error: unknown): boolean {
+    const cause = RetryError.isInstance(error) ? error.lastError : error
+    if (LoadAPIKeyError.isInstance(cause)) return true
+    if (!APICallError.isInstance(cause)) return false
+    const data = cause.data as { exitCode?: unknown; code?: unknown } | undefined
+    return cause.statusCode === 401 || (cause.statusCode === undefined && (data?.exitCode === 401 || (typeof data?.code === 'string' && /^(401|unauthorized|auth)$/i.test(data.code))))
+}
+
 export function classifyProviderError(provider: Provider, error: unknown): RunErrorCode | null {
+    if (isProviderCredentialRejection(error)) return RUN_ERROR_CODES.unauthorized
     const text = `${errorText(error)} ${upstreamReason(error) ?? ''} ${providerErrorCodeOf(error) ?? ''}`
+    const fromApiCall = apiCallErrorCode(RetryError.isInstance(error) ? error.lastError : error)
+    if (fromApiCall === RUN_ERROR_CODES.unavailable) return fromApiCall
     if (MODEL_NOT_IN_PLAN.test(text)) return RUN_ERROR_CODES.modelNotInPlan
     if (SUBSCRIPTION_LIMIT.test(text)) return RUN_ERROR_CODES.usageLimit
-    if (LoadAPIKeyError.isInstance(error)) return RUN_ERROR_CODES.unauthorized
-    const fromApiCall = apiCallErrorCode(RetryError.isInstance(error) ? error.lastError : error)
     if (fromApiCall) return fromApiCall
     if (/not logged in|please login|invalid api key|invalid x-api-key|unauthorized|authentication failed|failed to authenticate|authentication_error|invalid bearer token|oauth token has expired|been revoked|no auth credentials|\b401\b/i.test(text)) return RUN_ERROR_CODES.unauthorized
     if (PROVIDER_OVERLOADED.test(text)) return RUN_ERROR_CODES.overloaded

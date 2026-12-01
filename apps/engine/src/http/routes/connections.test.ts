@@ -16,7 +16,7 @@ vi.mock('../../connections/codex-plan-limits.js', async () => {
             if (connection) recordCliModels(connection.id, codexCli.models, '0.166.0', false)
         },
         refreshStaleCodexPlanLimits: () => {},
-        pendingCodexPlanLimits: (id: string) => pendingReads.get(id),
+        pendingCodexPlanLimits: ({ id }: { id: string }) => pendingReads.get(id),
     }
 })
 const opencodeLive = vi.hoisted(() => ({ models: null as string[] | null, refreshed: 0 }))
@@ -41,7 +41,7 @@ vi.mock('../../connections/provider-catalog.js', () => ({
     providerContextWindow: () => undefined,
     forgetProviderCatalog: (id: string) => providerLive.byId.delete(id),
 }))
-vi.mock('../../connections/opencode-plan-limits.js', () => ({ refreshOpencodePlanLimits: async () => {}, refreshStaleOpencodePlanLimits: () => {}, forgetOpencodePlanLimitsAttempt: () => {}, pendingOpencodePlanLimits: () => undefined }))
+vi.mock('../../connections/opencode-plan-limits.js', () => ({ refreshOpencodePlanLimits: async () => {}, refreshStaleOpencodePlanLimits: () => {}, pendingOpencodePlanLimits: () => undefined }))
 const { mkdir, readFile, rm, writeFile } = await import('node:fs/promises')
 const { DEFAULT_CONNECTION_MODELS, RERUN_CONNECTION_ID } = await import('@moldwright/contracts')
 const { connectionRoutes } = await import('./connections.js')
@@ -382,7 +382,8 @@ describe('plan limits on the list', () => {
             String(input) === 'https://api.anthropic.com/api/oauth/usage' ? new Response(JSON.stringify({ five_hour: { utilization: 66, resets_at: null } })) : realFetch(input, init)) as typeof fetch
         try {
             expect(await planLimitsOf(claude.id)).toMatchObject({ windows: [{ kind: 'session', usedPercent: 40 }] })
-            await pendingClaudePlanLimits(claude.id)
+            const { getConnection } = await import('../../connections/registry.js')
+            await pendingClaudePlanLimits(await getConnection(claude.id))
             expect(await planLimitsOf(claude.id)).toMatchObject({ windows: [{ kind: 'session', usedPercent: 66 }] })
         } finally {
             globalThis.fetch = realFetch

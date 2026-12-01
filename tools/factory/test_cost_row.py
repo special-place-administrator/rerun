@@ -13,7 +13,7 @@ class CostRow(unittest.TestCase):
     def test_row_has_tokens_and_seconds(self):
         f = self.s.intent("j", "A", "build", at="2026-01-01T00:00:00Z")
         self.s.fired(f, "r1")
-        self.s.close_run("r1", "done", at="2026-01-01T00:01:30Z", tokens_in=100, tokens_out=20,
+        self.s.close_fire(f, "r1", "done", at="2026-01-01T00:01:30Z", tokens_in=100, tokens_out=20,
                          cache_read=500, cache_write=40)
         c = self.s.stage_cost("r1")
         self.assertEqual((c["tokens_in"], c["tokens_out"], c["cache_read"], c["cache_write"], c["seconds"]),
@@ -22,7 +22,7 @@ class CostRow(unittest.TestCase):
     def test_absent_cache_is_none(self):
         f = self.s.intent("j", "A", "build", at="2026-01-01T00:00:00Z")
         self.s.fired(f, "r2")
-        self.s.close_run("r2", "done", at="2026-01-01T00:00:05Z", tokens_in=1, tokens_out=2)
+        self.s.close_fire(f, "r2", "done", at="2026-01-01T00:00:05Z", tokens_in=1, tokens_out=2)
         c = self.s.stage_cost("r2")
         self.assertIsNone(c["cache_read"])
         self.assertEqual(c["seconds"], 5)
@@ -37,7 +37,7 @@ class CostRow(unittest.TestCase):
         self.s = store.Store(self.p)
         f = self.s.intent("j", "A", "build", at="2026-01-01T00:00:00Z")
         self.s.fired(f, "r3")
-        self.s.close_run("r3", "done", at="2026-01-01T00:00:02Z", cache_read=7)
+        self.s.close_fire(f, "r3", "done", at="2026-01-01T00:00:02Z", cache_read=7)
         self.assertEqual(self.s.stage_cost("r3")["cache_read"], 7)
 
 

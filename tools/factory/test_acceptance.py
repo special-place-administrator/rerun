@@ -133,8 +133,8 @@ class CrashTests(unittest.TestCase):
             for k, v in (("state", "running"), ("agent", "a1"), ("copy", 1), ("fire", 1)):
                 self.store.set("accept:11", k, v)
         self.assertEqual(self.store.get_all("accept:11"), {"state": "running"})
-        with self.assertRaises(KeyError):
-            st.once(1, [])
+        st.once(1, [])
+        self.assertEqual(self.store.get_all("accept:11"), {"state": "running"})
         self.store.forget("accept:11")
 
         with self.assertRaises(Exception):
@@ -160,7 +160,7 @@ class CrashTests(unittest.TestCase):
 
     def test_does_not_restart_or_accept_parent_while_gaps_of_title_issue_is_open_or_child_reopens_mid_run(self):
         open_issues, closed, logs = [{"number": 99, "title": "Gaps of #10: missing validation", "body": "Needs validation."}], [], []
-        runs = {"r1": {"status": "done", "output": "checked\nACCEPTED: every ask met"}}
+        runs = {}
 
         def gh(args):
             if args[:2] == ["issue", "list"] and "--state" in args and args[args.index("--state") + 1] == "open":
@@ -175,9 +175,11 @@ class CrashTests(unittest.TestCase):
 
         def account(cmd, args):
             if cmd == "send_message":
-                return {"runId": "r1"}
+                rid = 'r%d' % (len(runs) + 1)
+                runs[rid] = dict(runId=rid, status='done', output='checked\nACCEPTED: every ask met')
+                return {"runId": rid}
             if cmd == "get_run":
-                return runs[args["runId"]]
+                return runs[args['runId']]
             return {}
 
         st = acceptance.Station(self.cfg, self.store, account, gh, lambda: self.now, lambda n, m: logs.append((n, m)))
@@ -229,7 +231,7 @@ class CrashTests(unittest.TestCase):
             if cmd == "send_message":
                 return {"runId": "r1"}
             if cmd == "get_run":
-                return {"status": "done", "output": "checked\nACCEPTED: every ask met"}
+                return {"runId": "r1", "status": "done", "output": "checked\nACCEPTED: every ask met"}
             return {}
 
         st = acceptance.Station(self.cfg, self.store, account, gh, lambda: self.now, lambda *a: None)

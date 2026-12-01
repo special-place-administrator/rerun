@@ -3,6 +3,13 @@ import type { Query } from 'ai-sdk-provider-claude-code'
 import { claudeContextCapture, handoverNote } from './claude-context.js'
 import { forgetPlanLimits, readPlanLimits } from '../connections/plan-limits.js'
 
+const { mkdtempSync } = await import('node:fs')
+const { tmpdir } = await import('node:os')
+const { resolve } = await import('node:path')
+process.env.RERUN_DATA_DIR = mkdtempSync(resolve(tmpdir(), 'claude-context-'))
+const { createConnection } = await import('../connections/store.js')
+const fixture = () => createConnection({ provider: 'claude', name: 'Fixture', models: [], keys: {} }, 'conn')
+
 function fakeQuery(getContextUsage: () => Promise<unknown>): Query {
     return { getContextUsage } as unknown as Query
 }
@@ -73,7 +80,7 @@ describe('claudeContextCapture', () => {
         })
 
         it('records the plan windows of the connection on Stop', async () => {
-            const capture = claudeContextCapture('conn')
+            const capture = claudeContextCapture(await fixture())
             const query = { getContextUsage: occupancy, [PLAN_USAGE]: async () => ({ rate_limits: { five_hour: { utilization: 42, resets_at: null } } }) }
             capture.settings.onQueryCreated?.(query as unknown as Query)
             await stopHookOf(capture)()
@@ -82,11 +89,11 @@ describe('claudeContextCapture', () => {
         })
 
         it('keeps the occupancy when the plan read is gone from the SDK or throws', async () => {
-            const renamed = claudeContextCapture('conn')
+            const renamed = claudeContextCapture(await fixture())
             renamed.settings.onQueryCreated?.(fakeQuery(occupancy))
             await expect(stopHookOf(renamed)()).resolves.toEqual({ continue: true })
 
-            const throwing = claudeContextCapture('conn')
+            const throwing = claudeContextCapture(await fixture())
             const query = {
                 getContextUsage: occupancy,
                 [PLAN_USAGE]: () => {

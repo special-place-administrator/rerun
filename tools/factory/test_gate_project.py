@@ -2,6 +2,7 @@ import contextlib, io, os, sys, tempfile, unittest
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gate as G
+import review_fixture as RF
 import factory as F
 
 H = "abcdef0123456789abcdef0123456789abcdef01"
@@ -25,11 +26,11 @@ def _run_gate(repo, files, comments, roster, builder="code"):
         if p.endswith("/issues/78"):
             return {"body": "- [ ] O2. x | builder: %s | done-test: t | max-lines: 300" % builder}
         if p.endswith("/issues/5/comments"):
-            return [{"created_at": "2026-11-12T10:0%d" % i, "html_url": "u/%d" % i, "body": "Review ACCEPT @%s: %s ACCEPT ok" % (S8, who)} for i, who in enumerate(comments)]
+            return [RF.comment(who, H, i) for i, who in enumerate(comments)]
         return {"sha": H}
 
     out = io.StringIO()
-    with tempfile.TemporaryDirectory() as td, mock.patch.object(G, "gh_json", fake), \
+    with RF.assignments(), tempfile.TemporaryDirectory() as td, mock.patch.object(G, "gh_json", fake), \
             mock.patch.object(G.F, "STATE", td), mock.patch.object(G.F, "base_roster", roster), contextlib.redirect_stdout(out):
         G.gate(repo, "5")
     return next(l for l in out.getvalue().splitlines() if l.startswith("REVIEWS ")), calls

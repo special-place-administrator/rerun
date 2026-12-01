@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { chmod, lstat, mkdir, open, readFile, readdir, rename, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { CUSTOM_BASE_URL_AUTH_KEY } from '@moldwright/contracts'
 import { migrate } from '../db/migrate.js'
@@ -7,52 +7,12 @@ import { latestVersion } from '../db/ladder.js'
 import { foldAgentKeysIntoConnections } from '../connections/migrate.js'
 import { EVEROS_ALLOWLIST_DDL } from '../agents/everos-allowlist.js'
 import { ensureBusTables } from '../bus/ddl.js'
-import { agentsDir, boxPlanPath, codexAuthPath, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, connectionsDir, isPathSegment, mcpDir, mcpPackagesDir } from '../config/paths.js'
+import { boxPlanPath, codexAuthPath, codexGenerationsDir, codexHomeDir, configPath, connectionConfigPath, connectionDir, connectionEnvPath, mcpDir, mcpPackagesDir } from '../config/paths.js'
 import { raw } from '../db/client.js'
 import { logger } from '../lib/logger.js'
 import { EVEROS_MCP_SERVER, EVEROS_WRAPPER_COMMAND } from '../tools/mcp-everos.js'
 import { parseEnvFile, serializeEnv } from '../lib/env-file.js'
-
-const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === 'ENOENT'
-
-async function listDirOrEmpty(dir: string): Promise<string[]> {
-    try {
-        return await readdir(dir)
-    } catch (err) {
-        if (!isMissing(err)) logger.warn({ dir, err: (err as Error).message }, 'data-dir migration: folder left unread')
-        return []
-    }
-}
-
-async function chmodRegular(path: string, mode: number, kind: 'file' | 'dir'): Promise<void> {
-    try {
-        const info = await lstat(path)
-        if (kind === 'file' ? !info.isFile() : !info.isDirectory()) return
-        await chmod(path, mode)
-    } catch (err) {
-        if (!isMissing(err)) logger.warn({ path, err: (err as Error).message }, 'data-dir migration: mode left as is')
-    }
-}
-
-async function listAgentFolders(): Promise<string[]> {
-    const folders: string[] = []
-    for (const name of await listDirOrEmpty(agentsDir())) {
-        if (!isPathSegment(name)) continue
-        const info = await lstat(resolve(agentsDir(), name)).catch(() => null)
-        if (info?.isDirectory()) folders.push(name)
-    }
-    return folders
-}
-
-async function listConnectionFolders(): Promise<string[]> {
-    const folders: string[] = []
-    for (const name of await listDirOrEmpty(connectionsDir())) {
-        if (!isPathSegment(name)) continue
-        const info = await lstat(resolve(connectionsDir(), name)).catch(() => null)
-        if (info?.isDirectory()) folders.push(name)
-    }
-    return folders
-}
+import { chmodRegular, isMissing, listAgentFolders, listConnectionFolders, listDirOrEmpty, prepareDataDirPermissions } from './permissions.js'
 
 async function writeDurably(path: string, content: string): Promise<void> {
     const tmp = `${path}.migrate.tmp`
@@ -208,6 +168,22 @@ export const DATA_DIR_MIGRATIONS: DataDirMigration[] = [
         version: 8,
         id: 'bus-tables',
         up: ensureBusTables,
+    },
+    {
+        version: 9,
+        id: 'codex-credential-homes',
+        up: async () => {
+            for (const id of await listConnectionFolders()) {
+                if ((await lstat(codexHomeDir(id)).catch(() => null))?.isDirectory()) await mkdir(codexGenerationsDir(id), { recursive: true, mode: 0o700 })
+            }
+        },
+    },
+    {
+        version: 10,
+        id: 'data-dir-permissions',
+        up: async () => {
+            await prepareDataDirPermissions(10)
+        },
     },
 ]
 

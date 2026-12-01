@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS changes(
 """
 JOB_STATES = states.NAMES
 FIRE_COLUMNS = (("cache_read", "INTEGER"), ("cache_write", "INTEGER"), ("seconds", "INTEGER"),
-                ("steps", "INTEGER"), ("steps_at", "TEXT"), ("model", "TEXT"), ("thinking", "TEXT"))
+                ("steps", "INTEGER"), ("steps_at", "TEXT"), ("model", "TEXT"), ("thinking", "TEXT"), ("agent_id", "TEXT"),
+                ("dispatch_key", "TEXT"), ("packet_hash", "TEXT"), ("terminal_reply", "TEXT"), ("strike_applied", "INTEGER"))
 FAILURE_COLUMNS = (("runs", "INTEGER"), ("cost", "REAL"))
 OPEN = ("intent", "running")
 CHANGE_COLUMNS = {"live_at", "after", "verdict", "revert", "told"}
@@ -67,15 +68,22 @@ class Refused(RuntimeError):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, *, lock_path=None, prepare=None):
         self.path = path
-        self._lock = open(path + ".lock", "a")
+        self.account_ledgers = lambda: (self,)
+        self._lock = open(lock_path or path + ".lock", "a")
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self._lock.close()
             raise RuntimeError("store is locked by another writer")
-        self.db = sqlite3.connect(path, isolation_level=None)
+        try:
+            if prepare:
+                prepare()
+            self.db = sqlite3.connect(path, isolation_level=None)
+        except BaseException:
+            self._lock.close()
+            raise
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -118,13 +126,13 @@ class Store:
                 raise Refused("the ledger %s holds rows and names no project" % os.path.basename(self.path))
             self.set("-", "project_of", project)
 
-    def intent(self, job, chunk, stage, coworker="", slug="", at=None, model=None, thinking=None):
+    def intent(self, job, chunk, stage, coworker="", slug="", at=None, model=None, thinking=None, agent_id=None):
         with self._tx():
             n = self.db.execute("SELECT COUNT(*) FROM fires WHERE job=? AND chunk=? AND stage=?",
                                 (job, chunk, stage)).fetchone()[0]
             cur = self.db.execute(
-                "INSERT INTO fires(job,chunk,stage,coworker,slug,intent_at,refire,model,thinking) VALUES(?,?,?,?,?,?,?,?,?)",
-                (job, chunk, stage, coworker, slug, at or now(), n, model, thinking))
+                "INSERT INTO fires(job,chunk,stage,coworker,slug,intent_at,refire,model,thinking,agent_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (job, chunk, stage, coworker, slug, at or now(), n, model, thinking, agent_id))
             self._seen(job, chunk)
             self.db.execute("UPDATE ready_chunks SET attempts=MAX(attempts,?) WHERE job=? AND chunk=?", (n, job, chunk))
             return cur.lastrowid
@@ -133,12 +141,43 @@ class Store:
         self.db.execute("UPDATE fires SET run_id=?, status='running' WHERE id=? AND status='intent'",
                         (run_id, fire_id))
 
-    def close_run(self, run_id, status, at=None, tokens_in=0, tokens_out=0, error=None,
-                  cache_read=None, cache_write=None):
+    def close_fire(self, fire_id, run_id, status, at=None, tokens_in=0, tokens_out=0, error=None,
+                   cache_read=None, cache_write=None, *, replan_agent=None, terminal_reply=None):
         at = at or now()
-        self.db.execute("UPDATE fires SET status=?, ended_at=?, tokens_in=?, tokens_out=?, error=?, cache_read=?, "
-                        "cache_write=?, seconds=MAX(0, CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', intent_at) AS INTEGER)) "
-                        "WHERE run_id=?", (status, at, tokens_in, tokens_out, error, cache_read, cache_write, at, run_id))
+        return self.db.execute("UPDATE fires SET status=?, ended_at=?, tokens_in=?, tokens_out=?, error=?, cache_read=?, "
+                        "cache_write=?, strike_applied=CASE WHEN terminal_reply IS NULL AND ? THEN 0 ELSE strike_applied END, "
+                        "terminal_reply=COALESCE(terminal_reply,?), seconds=MAX(0, CAST(strftime('%s', ?) AS INTEGER) - CAST(strftime('%s', intent_at) AS INTEGER)) "
+                        "WHERE id=? AND run_id=? AND (stage<>'replan' OR (agent_id=? AND status='running' AND chunk='' "
+                        "AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=fires.run_id AND other.id<>fires.id)))",
+                        (status, at, tokens_in, tokens_out, error, cache_read, cache_write, terminal_reply is not None,
+                                                 json.dumps(terminal_reply) if terminal_reply is not None else None, at, fire_id, run_id, replan_agent)).rowcount == 1
+
+    def unique_claim(self, fid, run, agent):
+        ledgers = self.account_ledgers()
+        if ledgers is None:
+            return False
+        for ledger in ledgers:
+            for other in ledger.db.execute('SELECT id,agent_id FROM fires WHERE run_id=?', (run,)):
+                if ledger is self and other['id'] == fid:
+                    continue
+                if not agent or not other['agent_id'] or other['agent_id'] == agent:
+                    return False
+        return True
+
+    def station_fire(self, job, row, stage, resume=False):
+        fid, run = row.get('fire'), row.get('run')
+        if fid is not None and not ((type(fid) is int and fid > 0) or
+                                    (isinstance(fid, str) and fid.isascii() and fid.isdecimal() and not fid.startswith('0'))):
+            return None
+        if not stage or stage == 'replan' or not isinstance(run, str) or not run or run != run.strip():
+            return None
+        fire = self.db.execute("""
+            SELECT f.* FROM fires f
+            WHERE f.job=? AND f.run_id=? AND f.stage=? AND f.chunk='' AND f.slug=''
+              AND (f.status='running' OR (? AND f.terminal_reply IS NOT NULL))
+              AND (? IS NULL OR f.id=?)
+            """, (job, run, stage, resume, fid, fid)).fetchone()
+        return fire if fire and self.unique_claim(fire['id'], run, row.get('agent') if fid is not None else None) else None
 
     def stage_cost(self, run_id):
         r = self.db.execute("SELECT job,chunk,stage,status,tokens_in,tokens_out,cache_read,cache_write,seconds "
@@ -154,6 +193,10 @@ class Store:
 
     def running(self, job=None):
         return self._rows("status='running'", job)
+
+    def running_replans(self):
+        return self.db.execute("SELECT f.* FROM fires f WHERE f.status='running' AND f.stage='replan' AND f.chunk='' "
+                               "AND f.run_id<>'' AND NOT EXISTS (SELECT 1 FROM fires other WHERE other.run_id=f.run_id AND other.id<>f.id)").fetchall()
 
     def refires(self, job, chunk, stage):
         if chunk:
@@ -224,9 +267,9 @@ class Store:
     def known_run_ids(self):
         return {r[0] for r in self.db.execute("SELECT run_id FROM fires WHERE run_id IS NOT NULL")}
 
-    def dequeue_to_intent(self, queue_id, job, chunk, stage, coworker="", slug="", lease_paths=None, lease_expires=None):
+    def dequeue_to_intent(self, queue_id, job, chunk, stage, coworker="", slug="", lease_paths=None, lease_expires=None, *, agent_id=None):
         with self._tx():
-            fid = self.intent(job, chunk, stage, coworker, slug)
+            fid = self.intent(job, chunk, stage, coworker, slug, agent_id=agent_id)
             self.dequeue(queue_id)
             if lease_paths is not None:
                 self.grant_lease(job, chunk, lease_paths, lease_expires, attempt=self.attempts(job, chunk))
@@ -318,15 +361,10 @@ class Store:
                         (job, at, old[0] if old else None, state, reason, data.get("round"), run_id))
 
     def put_job(self, job, state, data, reason=None, run_id=None, at=None, reset_retries=False):
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
+        with self._tx():
             self._write_job(job, state, data, reason, run_id, at)
             if reset_retries:
                 self.db.execute("DELETE FROM kv WHERE job=? AND k LIKE 'retry:%'", (job,))
-            self.db.execute("COMMIT")
-        except BaseException:
-            self.db.execute("ROLLBACK")
-            raise
 
     @staticmethod
     def _job(r):
@@ -394,9 +432,9 @@ class Store:
     def changes(self):
         return [dict(r) for r in self.db.execute("SELECT * FROM changes ORDER BY id")]
 
-    def steps_seen(self, fire_id, steps, at=None):
-        self.db.execute("UPDATE fires SET steps=?, steps_at=? WHERE id=? AND steps IS NOT ?",
-                        (steps, at or now(), fire_id, steps))
+    def steps_seen(self, fire_id, steps, at=None, *, run_id=None):
+        self.db.execute("UPDATE fires SET steps=?, steps_at=? WHERE id=? AND run_id IS ? AND stage<>'replan' AND status IN ('intent','running') AND steps IS NOT ?",
+                        (steps, at or now(), fire_id, run_id, steps))
         r = self.db.execute("SELECT steps_at FROM fires WHERE id=?", (fire_id,)).fetchone()
         return r[0] if r else None
 

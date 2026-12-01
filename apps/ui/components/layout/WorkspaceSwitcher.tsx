@@ -7,6 +7,7 @@ import { AccountDialog } from '@/components/dialogs/AccountDialog'
 import { AiProvidersDialog } from '@/components/dialogs/AiProvidersDialog'
 import { ApiKeysDialog } from '@/components/dialogs/ApiKeysDialog'
 import { ServersDialog } from '@/components/dialogs/ServersDialog'
+import { EngineSandboxDialog } from '@/components/dialogs/EngineSandboxDialog'
 import { ADMIN_URL } from '@moldwright/cloud/admin'
 import { RERUN_CLOUD } from '@moldwright/cloud/edition'
 import { SERVERS_ENABLED } from '@moldwright/cloud/servers'
@@ -95,6 +96,7 @@ export function WorkspaceSwitcher({ inline = false, pillClassName }: { inline?: 
     const openWorkspacePanel = useWorkspaceSettingsStore(s => s.openWorkspacePanel)
     const setPanel = useWorkspaceSettingsStore(s => s.setPanel)
     const [serversOpen, setServersOpen] = useState(false)
+    const [engineSandboxOpen, setEngineSandboxOpen] = useState(false)
     const [busy, setBusy] = useState(false)
     const [entering, setEntering] = useState(false)
     const [createOpen, setCreateOpen] = useState(false)
@@ -234,6 +236,10 @@ export function WorkspaceSwitcher({ inline = false, pillClassName }: { inline?: 
                     </DropdownMenuItem>
                 </AdminOnly>
             )}
+            <DropdownMenuItem onSelect={() => setEngineSandboxOpen(true)} className="gap-2 text-muted-foreground">
+                <ShieldCheckIcon className="size-4" />
+                {t('coworkerSandbox')}
+            </DropdownMenuItem>
             {BILLING_ENABLED && !workspace.is_sandbox && (
                 <AdminOnly allowed={workspaceAdmin} reason={t('adminOnly.billing')}>
                     <DropdownMenuItem disabled={!workspaceAdmin} onSelect={() => openBilling()} className="gap-2 text-muted-foreground">
@@ -425,7 +431,8 @@ export function WorkspaceSwitcher({ inline = false, pillClassName }: { inline?: 
             />
             <ApiKeysDialog open={panel === 'api_keys'} onOpenChange={open => setPanel(open ? 'api_keys' : null)} />
             {SERVERS_ENABLED && <ServersDialog open={serversOpen} onOpenChange={setServersOpen} />}
-            <AiProvidersDialog open={panel === 'ai_providers'} onOpenChange={open => setPanel(open ? 'ai_providers' : null)} />
+            <EngineSandboxDialog open={engineSandboxOpen} onOpenChange={setEngineSandboxOpen} />
+            <AiProvidersDialog />
             <KnowledgeBaseDialog open={panel === 'knowledge_base'} onOpenChange={open => setPanel(open ? 'knowledge_base' : null)} />
             <PaidAppDialogs apps={paidApps} />
             <WorkspacePowerDialog action={powerAction} onOpenChange={open => setPowerAction(open ? powerAction : null)} />

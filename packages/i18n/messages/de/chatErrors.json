@@ -13,7 +13,8 @@
         "thinking_replay": "Die Ausführung konnte nicht fortgesetzt werden",
         "interrupted": "Ausführung unterbrochen",
         "run_in_flight": "Diese Unterhaltung ist noch beschäftigt",
-        "session_gone": "Unterhaltung nicht verfügbar"
+        "session_gone": "Unterhaltung nicht verfügbar",
+        "sandbox_unavailable": "Sandbox nicht verfügbar"
     },
     "messages": {
         "budget": "Moldwright-Guthaben für diesen Zeitraum aufgebraucht. Lade Guthaben auf oder warte auf die monatliche Erneuerung.",

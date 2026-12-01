@@ -1,4 +1,4 @@
-import fcntl, json, os, re, subprocess, sys, textwrap, time
+import fcntl, json, os, re, select, signal, socket, subprocess, sys, tempfile, textwrap, time
 from unittest import mock
 
 import test_factory as T
@@ -16,6 +16,7 @@ DRIVER = textwrap.dedent("""
     F.api = lambda *a, **k: {"default_branch": "main", "login": "factory-bot"}
     F.MIN_FREE_MEM_GB = 0
     F.MIN_FREE_GB = 0
+    F.LOAD_PER_CPU = None
     clones.BACKOFF_S = 0
     kill = os.environ.get("T_KILL")
     clones.step = lambda n: os._exit(137) if n == kill else n
@@ -24,13 +25,138 @@ DRIVER = textwrap.dedent("""
         pass
     F.cmd_wt(["new", "rerun", os.environ["T_ISSUE"], os.environ["T_CHUNK"], "--clone"])
 """)
+SUPERVISOR = textwrap.dedent("""
+    import ctypes, os, select, signal, socket, subprocess, sys, time
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0):
+        raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER")
+    children = f"/proc/self/task/{os.getpid()}/children"
+    control = socket.socket(fileno=int(sys.argv[1]))
+    driver = subprocess.Popen([sys.executable, "-I", "-c", sys.argv[2]], stderr=subprocess.STDOUT)
+    reported = False
+
+    def report():
+        try:
+            control.sendall(str(driver.returncode).encode())
+        except ConnectionError:
+            pass
+
+    try:
+        while True:
+            if not reported and driver.poll() is not None:
+                report()
+                reported = True
+            if select.select([control], [], [], None if reported else 0.02)[0]:
+                try:
+                    cmd = control.recv(32)
+                except ConnectionResetError:
+                    break
+                if not cmd:
+                    break
+                driver.send_signal(int(cmd))
+    finally:
+        if driver.poll() is None:
+            driver.kill()
+        driver.wait(timeout=3)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                while os.waitpid(-1, os.WNOHANG)[0]:
+                    pass
+            except ChildProcessError:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("clone fixture descendants did not exit after SIGKILL")
+            with open(children) as f:
+                for pid in f.read().split():
+
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            time.sleep(0.01)
+        if not reported:
+            report()
+""")
+
+
+class FixtureDriver:
+    def __init__(self, env, tmp):
+        self.control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        try:
+            with child:
+                self.stdout = tempfile.TemporaryFile(mode="w+t", dir=tmp)
+                try:
+                    self.supervisor = subprocess.Popen(
+                        [sys.executable, "-I", "-c", SUPERVISOR, str(child.fileno()), DRIVER],
+                        env=env, stdout=self.stdout, pass_fds=(child.fileno(),))
+                except BaseException:
+                    self.stdout.close()
+                    raise
+        except BaseException:
+            self.control.close()
+            raise
+        self.returncode = self.output = None
+
+    def poll(self):
+        try:
+            return self.wait(timeout=0)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            if not select.select([self.control], [], [], timeout)[0] and timeout is not None:
+                raise subprocess.TimeoutExpired("clone fixture driver", timeout)
+            status = self.control.recv(32)
+            if not status:
+                raise RuntimeError("clone fixture supervisor exited without reporting driver status")
+            self.returncode = int(status)
+        return self.returncode
+
+    def communicate(self, input=None, timeout=None):
+        if input is not None:
+            raise ValueError("clone fixture driver has no stdin pipe")
+        self.wait(timeout=timeout)
+        if self.output is None:
+            self.stdout.seek(0)
+            self.output = self.stdout.read()
+            self.stdout.close()
+        return self.output, None
+
+    def kill(self):
+        self.control.sendall(str(int(signal.SIGKILL)).encode())
+
+    def terminate(self):
+        self.control.sendall(str(int(signal.SIGTERM)).encode())
+
+    def close(self):
+        if self.control.fileno() < 0:
+            return
+        try:
+            self.control.shutdown(socket.SHUT_WR)
+            if self.supervisor.wait(timeout=10) != 0:
+                raise RuntimeError("clone fixture supervisor failed to reap its children")
+            self.wait(timeout=0)
+        finally:
+            self.control.close()
+            self.stdout.close()
+
+
 PNPM = ("#!/bin/sh\n[ -n \"$T_KILL_PNPM\" ] && kill -9 $PPID\n"
         "if [ -n \"$T_SLOW_PNPM\" ]; then\n"
         "  mkdir \"$T_SLOW_PNPM/in\" 2>/dev/null || touch \"$T_SLOW_PNPM/overlap\"\n"
-        "  trap 'touch \"$T_SLOW_PNPM/term\"; kill $s; rmdir \"$T_SLOW_PNPM/in\"; exit 143' TERM\n"
-        "  touch \"$T_SLOW_PNPM/started\"\n"
-        "  sleep 2 & s=$!\n"
-        "  wait $s\n"
+        "  if [ -n \"$T_PNPM_TERM_GATE\" ]; then\n"
+        "    exec 3<> \"$T_PNPM_TERM_GATE\"\n"
+        "    trap 'rmdir \"$T_SLOW_PNPM/in\"; touch \"$T_SLOW_PNPM/term\"; exit 143' TERM\n"
+        "    touch \"$T_SLOW_PNPM/started\"\n"
+        "    read -r unused <&3\n"
+        "  else\n"
+        "    sleep 2 & s=$!\n"
+        "    touch \"$T_SLOW_PNPM/started\"\n"
+        "    wait $s\n"
+        "  fi\n"
         "  rmdir \"$T_SLOW_PNPM/in\" 2>/dev/null\n"
         "fi\n"
         "mkdir -p node_modules && echo ok > node_modules/.ok\n")
@@ -65,11 +191,17 @@ class CloneCase(T.FactoryCase):
 
     def spawn(self, chunk="1", issue="7", **extra):
         env = dict(self.env, T_ISSUE=issue, T_CHUNK=chunk, **extra)
-        return subprocess.Popen([sys.executable, "-I", "-c", DRIVER], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        p = FixtureDriver(env, self.tmp)
+        self.addCleanup(self.reap_driver, p)
+        return p
+
+    @staticmethod
+    def reap_driver(p):
+        p.close()
 
     def new(self, chunk="1", issue="7", **extra):
         p = self.spawn(chunk, issue, **extra)
-        out = p.communicate(120)[0]
+        out = p.communicate(timeout=120)[0]
         return p.returncode, out
 
     def folder(self, chunk="1", issue="7"):
@@ -215,7 +347,7 @@ class CloneNew(CloneCase):
         ps = [self.spawn(str(i), T_GO=go) for i in range(1, 9)]
         time.sleep(1)
         open(go, "w").close()
-        outs = [(p.communicate(180)[0], p.returncode) for p in ps]
+        outs = [(p.communicate(timeout=180)[0], p.returncode) for p in ps]
         for out, code in outs:
             self.assertEqual(code, 0, out)
         dirs = [self.folder(str(i)) for i in range(1, 9)]
@@ -226,10 +358,12 @@ class CloneNew(CloneCase):
 
 
 class KillAtEveryStep(CloneCase):
-    def wait_for(self, f):
+    def wait_for(self, f, p=None):
         for _ in range(200):
             if os.path.exists(f):
                 return
+            if p is not None and p.poll() is not None:
+                self.fail(p.communicate(timeout=10)[0])
             time.sleep(0.05)
         self.fail("never appeared: " + f)
 
@@ -285,7 +419,7 @@ class KillAtEveryStep(CloneCase):
         p = self.spawn(T_SLOW_PNPM=d)
         self.wait_for(os.path.join(d, "started"))
         p.kill()
-        p.communicate(30)
+        p.communicate(timeout=30)
         for _ in range(40):
             code, out = self.new(T_SLOW_PNPM=d)
             if code != 3:
@@ -299,10 +433,13 @@ class KillAtEveryStep(CloneCase):
     def test_sigterm_while_pnpm_runs_reaches_pnpm_and_is_waited_for(self):
         d = os.path.join(self.tmp, "pnpm")
         os.makedirs(d)
-        p = self.spawn(T_SLOW_PNPM=d)
-        self.wait_for(os.path.join(d, "started"))
+        gate = os.path.join(d, "gate")
+        os.mkfifo(gate)
+        p = self.spawn(T_SLOW_PNPM=d, T_PNPM_TERM_GATE=gate)
+
+        self.wait_for(os.path.join(d, "started"), p)
         p.terminate()
-        out = p.communicate(30)[0]
+        out = p.communicate(timeout=30)[0]
         self.assertEqual(p.returncode, 143, out)
         self.assertTrue(os.path.exists(os.path.join(d, "term")))
         self.assertFalse(os.path.exists(os.path.join(d, "in")))

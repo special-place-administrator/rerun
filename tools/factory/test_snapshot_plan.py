@@ -50,7 +50,7 @@ class Plan(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         st = ledger_store.Store(os.path.join(tmp.name, "l.db"))
-        self.addCleanup(st.db.close)
+        self.addCleanup(st.close)
         plan = {"weekUsedPercent": 56, "weekResetsAt": "2026-12-01T10:00:00Z", "signInMinutes": 412}
         self.assertEqual(snapshot.build_snapshot(st, CFG, NOW, None, plan=plan)["plan"], plan)
         self.assertNotIn("plan", snapshot.build_snapshot(st, CFG, NOW, None))

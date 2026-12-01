@@ -1,4 +1,5 @@
-import type { ContextSize, RunGoal } from '@moldwright/contracts'
+import { sandboxStatusSchema, type ContextSize, type RunGoal, type SandboxStatus } from '@moldwright/contracts'
+import { z } from 'zod'
 import {
     ENGINE_CAPABILITY_DESKTOP,
     ENGINE_CAPABILITY_OPENCODE,
@@ -196,6 +197,14 @@ export async function request<T>(conn: EngineConnection, path: string, init: Req
 
 export async function listConnections(conn: EngineConnection, init: RequestInit = {}): Promise<BoxConnectionsList> {
     return request(conn, '/connections', { ...init, method: 'GET' }, d => boxConnectionsListSchema.parse(d))
+}
+
+const accountConnectionsListSchema = boxConnectionsListSchema.extend({
+    connections: z.array(boxConnectionSchema.extend({ credentialRejected: z.boolean().nullable().catch(null) })),
+})
+
+export async function listAccountConnections(conn: EngineConnection): Promise<z.infer<typeof accountConnectionsListSchema>> {
+    return request(conn, '/connections', { method: 'GET' }, d => accountConnectionsListSchema.parse(d))
 }
 
 export async function setBoxDefault(conn: EngineConnection, pick: BoxDefault | null): Promise<void> {
@@ -802,6 +811,10 @@ export async function getEngineDoctor(conn: EngineConnection): Promise<EngineDoc
     if (res.status === 404) return null
     if (!res.ok) throw new Error(`rerun-engine GET /doctor failed: ${res.status}`)
     return engineDoctorSchema.parse(await res.json())
+}
+
+export async function getSandboxStatus(conn: EngineConnection): Promise<SandboxStatus> {
+    return request(conn, '/sandbox', { method: 'GET', signal: AbortSignal.timeout(5000) }, d => sandboxStatusSchema.parse(d))
 }
 
 export type EngineUpdateArtifact = { url: string; sha256: string; commit: string; bytes?: number }

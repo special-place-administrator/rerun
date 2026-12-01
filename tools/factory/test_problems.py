@@ -9,8 +9,8 @@ def job(n, state, **kw):
 
 
 class Find(unittest.TestCase):
-    def find(self, w, jobs=(), refused=None, open_issues=None, line="L", now=0.0, texts=(), since="", held=False):
-        return w.find(list(jobs), refused or {}, open_issues, line, now, list(texts), since, held)
+    def find(self, w, jobs=(), refused=None, open_issues=None, line="L", now=0.0, texts=(), since="", held=False, **kw):
+        return w.find(list(jobs), refused or {}, open_issues, line, now, list(texts), since, held, **kw)
 
     def test_only_a_job_that_ended_since_the_watch_began_is_a_problem(self):
         jobs = [job(1, "blocked", reason="old", ended_at="2026-11-15T10:00:00Z"),
@@ -24,6 +24,12 @@ class Find(unittest.TestCase):
             got = self.find(w, [job(5, "queued")], held=True)
         self.assertEqual(got, {})
 
+    def test_no_idle_line_when_every_waiting_job_is_parked_by_the_work_order(self):
+        w = problems.Watch()
+        for _ in range(12):
+            got = self.find(w, [job(5, "queued")], parked={5})
+        self.assertEqual(got, {})
+
     def test_a_refused_issue_is_a_problem_with_its_cutshape_errors(self):
         got = self.find(problems.Watch(), refused={5: ["plan line: bad", "files: no **Files** heading"]})
         self.assertEqual(got, {"unreadable #5": "plan line: bad\nfiles: no **Files** heading"})
@@ -35,9 +41,10 @@ class Find(unittest.TestCase):
     def test_a_job_that_waits_on_a_job_the_factory_ended_is_no_problem_of_its_own(self):
         for state in ("rejected", "blocked", "returned", "failed", "unsolvable"):
             jobs = [job(6, "waiting", dead=[[532, state]], wait_line="waits on dead #532 (%s)" % state)]
-            self.assertEqual(self.find(problems.Watch(), jobs), {}, state)
+            self.assertEqual(self.find(problems.Watch(), jobs), {"dead chain #532": "job #532 ended %s\nwaits on it: #6" % state}, state)
         mixed = [job(6, "waiting", dead=[[532, "blocked"], [533, "not found"]], wait_line="waits on two")]
-        self.assertEqual(self.find(problems.Watch(), mixed), {"dead #6": "waits on two"})
+        self.assertEqual(self.find(problems.Watch(), mixed),
+                         {"dead chain #532": "job #532 ended blocked\nwaits on it: #6", "dead #6": "waits on two"})
 
     def test_a_job_that_ended_blocked_failed_or_rejected_on_an_open_issue_is_a_problem(self):
         jobs = [job(1, "blocked", reason="BLOCKED: plan: x", pr=40), job(2, "failed", reason="merge refused"),
@@ -48,6 +55,17 @@ class Find(unittest.TestCase):
                                "ended #2": "job #2 ended failed: merge refused; pull request none",
                                "ended #3": "job #3 ended rejected: VERDICT: REJECT @abc: y; pull request #41"})
         self.assertEqual(self.find(problems.Watch(), jobs, open_issues=None), {})
+
+    def test_a_dead_chain_is_one_problem_that_names_the_waiters(self):
+        jobs = [job(7, "failed", reason="20 passes in a row failed in state building", ended_at="2026-11-15T12:00:00Z"),
+                job(5, "waiting", dead=[[7, "failed"]], waiting=[7], wait_line="waits on dead #7 (failed)"),
+                job(6, "waiting", waiting=[5]),
+                job(8, "returned", reason="r"),
+                job(10, "blocked", reason="dependency #8 ended returned", dead=[[8, "returned"]], ended_at="2026-11-15T12:00:00Z")]
+        got = self.find(problems.Watch(), jobs, open_issues={5, 6, 7, 8, 10}, since="2026-11-15T11:00:00Z")
+        self.assertEqual(got, {
+            "dead chain #7": "job #7 ended failed: 20 passes in a row failed in state building; pull request none\nwaits on it: #5, #6",
+            "dead chain #8": "job #8 ended returned: r; pull request none\nwaits on it: #10"})
 
     def test_a_job_that_ended_and_was_cut_into_children_is_no_problem(self):
         ended = job(1, "failed", reason="20 passes in a row failed in state building")

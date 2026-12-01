@@ -106,6 +106,7 @@ class Stages(Base):
         self.two_stage()
         self.w.issues.append({"number": 601, "title": "c", "body": BODY, "comments": []})
         self.seed(5, "running", "ss", "old")
+        self.store.fired(self.store.intent("plan:5", "", "plan", coworker="Scope Shaper"), "old")
         self.w.runs["old"] = {"status": "done", "output": "CUT: #601"}
         self.station.once(2)
         rec = self.store.get_all("plan:5")

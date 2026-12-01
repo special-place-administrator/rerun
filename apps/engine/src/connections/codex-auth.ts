@@ -4,7 +4,7 @@ import { codexAuthPath, codexHomeDir, connectionEnvPath } from '../config/paths.
 import { readEnvFile, writeEnvFile } from '../lib/env-file.js'
 import { logger } from '../lib/logger.js'
 import { forgetCredentialRejected, recordCredentialRejected } from './credential-rejections.js'
-import { withConnectionLock } from './lock.js'
+import { forInvokedCredential, withCurrentConnection } from './current-connection.js'
 import type { LoadedConnection } from './types.js'
 
 const CODEX_OAUTH_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
@@ -23,7 +23,7 @@ type CodexAuthFile = {
     last_refresh: string
 }
 
-const inFlight = new Map<string, Promise<void>>()
+const inFlight = new WeakMap<LoadedConnection, Promise<void>>()
 
 async function writeAuthFile(connection: LoadedConnection): Promise<void> {
     const auth: CodexAuthFile = {
@@ -36,28 +36,26 @@ async function writeAuthFile(connection: LoadedConnection): Promise<void> {
         },
         last_refresh: new Date().toISOString(),
     }
-    await mkdir(codexHomeDir(connection.id), { recursive: true, mode: 0o700 })
-    const target = codexAuthPath(connection.id)
+    await mkdir(codexHomeDir(connection.id, connection.codexGeneration), { recursive: true, mode: 0o700 })
+    const target = codexAuthPath(connection.id, connection.codexGeneration)
     const tmp = `${target}.tmp`
-    await writeFile(tmp, JSON.stringify(auth, null, 2), 'utf8')
+    await writeFile(tmp, JSON.stringify(auth, null, 2), { encoding: 'utf8', mode: 0o600 })
     await chmod(tmp, 0o600)
     await rename(tmp, target)
 }
 
 async function persistTokens(connection: LoadedConnection, next: Partial<Record<string, string>>): Promise<void> {
-    await withConnectionLock(connection.id, async () => {
-        const path = connectionEnvPath(connection.id)
-        const env = await readEnvFile(path)
-        for (const [key, value] of Object.entries(next)) {
-            if (value === undefined) continue
-            env[key] = value
-            connection.env[key] = value
-        }
-        await writeEnvFile(path, env)
-    })
+    const path = connectionEnvPath(connection.id)
+    const env = await readEnvFile(path)
+    for (const [key, value] of Object.entries(next)) {
+        if (value !== undefined) env[key] = value
+    }
+    await writeEnvFile(path, env)
+    Object.assign(connection.env, next)
 }
 
 async function refresh(connection: LoadedConnection, refreshToken: string): Promise<void> {
+    const updateInvoked = forInvokedCredential(connection)
     const res = await fetch(CODEX_OAUTH_TOKEN_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -67,19 +65,24 @@ async function refresh(connection: LoadedConnection, refreshToken: string): Prom
     if (!res.ok || !data.access_token) {
         const dead = res.status === 400 || res.status === 401
         logger[dead ? 'error' : 'warn']({ connection: connection.id, status: res.status, hasAccessToken: !!data.access_token }, 'codex token refresh failed')
-        if (dead) recordCredentialRejected(connection.id)
+        if (dead) await updateInvoked(() => {
+            if (connection.env[REFRESH_KEY] === refreshToken) recordCredentialRejected(connection.id)
+        })
         return
     }
 
-    await persistTokens(connection, {
-        [TOKEN_KEY]: data.access_token,
-        [REFRESH_KEY]: data.refresh_token ?? refreshToken,
-        ...(data.id_token ? { [ID_TOKEN_KEY]: data.id_token } : {}),
-        [EXPIRES_KEY]: String(jwtExpiresAt(data.access_token) ?? Date.now() + 3_600_000),
+    const access = data.access_token
+    await updateInvoked(async () => {
+        if (connection.env[REFRESH_KEY] !== refreshToken) return
+        await persistTokens(connection, {
+            [TOKEN_KEY]: access,
+            [REFRESH_KEY]: data.refresh_token ?? refreshToken,
+            ...(data.id_token ? { [ID_TOKEN_KEY]: data.id_token } : {}),
+            [EXPIRES_KEY]: String(jwtExpiresAt(access) ?? Date.now() + 3_600_000),
+        })
+        forgetCredentialRejected(connection.id)
+        logger.info({ connection: connection.id, rotatedRefreshToken: !!data.refresh_token }, 'codex token refreshed')
     })
-
-    forgetCredentialRejected(connection.id)
-    logger.info({ connection: connection.id, rotatedRefreshToken: !!data.refresh_token }, 'codex token refreshed')
 }
 
 export function jwtExpiresAt(jwt: string): number | undefined {
@@ -100,7 +103,7 @@ export async function ensureCodexAuth(connection: LoadedConnection | null): Prom
         return
     }
 
-    const pending = inFlight.get(connection.id)
+    const pending = inFlight.get(connection)
     if (pending) return pending
 
     const task = (async () => {
@@ -108,18 +111,21 @@ export async function ensureCodexAuth(connection: LoadedConnection | null): Prom
         const expiresAt = Number(connection.env[EXPIRES_KEY])
         const stale = !Number.isFinite(expiresAt) || expiresAt - Date.now() <= REFRESH_SKEW_MS
         if (refreshToken && stale) await refresh(connection, refreshToken)
-        await writeAuthFile(connection)
+        await withCurrentConnection(connection, writeAuthFile)
     })()
         .catch(err => logger.warn({ connection: connection.id, err: (err as Error).message }, 'codex auth prep failed'))
-        .finally(() => inFlight.delete(connection.id))
+        .finally(() => inFlight.delete(connection))
 
-    inFlight.set(connection.id, task)
+    inFlight.set(connection, task)
     return task
 }
 
 export async function syncCodexAuth(connection: LoadedConnection | null): Promise<void> {
-    if (!connection) return
-    const raw = await readFile(codexAuthPath(connection.id), 'utf8').catch(() => null)
+    if (connection) await withCurrentConnection(connection, syncAuthFile)
+}
+
+async function syncAuthFile(connection: LoadedConnection): Promise<void> {
+    const raw = await readFile(codexAuthPath(connection.id, connection.codexGeneration), 'utf8').catch(() => null)
     if (!raw) return
     let tokens: CodexAuthFile['tokens'] | undefined
     try {

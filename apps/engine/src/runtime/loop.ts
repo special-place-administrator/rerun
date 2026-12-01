@@ -11,11 +11,12 @@ import { saveHandover, wantsHandover } from '../agents/handover.js'
 import { CLI_PROVIDERS, resolveModel, type GoalOption, type ModelOverride } from '../agents/providers.js'
 import { offersQuickReplies, quickRepliesCall, type QuickRepliesCapture } from '../agents/quick-replies-stream.js'
 import { codexThreadToResume, forgetCodexThread, rememberCodexThread } from '../agents/codex-threads.js'
-import { isUsable, repairBoxDefault, resolveRunModel } from '../agents/availability.js'
+import { isCurrentApiRoute, isUsable, repairBoxDefault, resolveRunModel, type RunModel } from '../agents/availability.js'
 import { claudeTokenOf, claudeTokenOutlived } from '../connections/claude-token.js'
 import { ensureCliAuth } from '../connections/cli-auth.js'
 import { syncCodexAuth } from '../connections/codex-auth.js'
 import { forgetCredentialRejected, recordCredentialRejected } from '../connections/credential-rejections.js'
+import { forInvokedCredential } from '../connections/current-connection.js'
 import { recordRefusedModel } from '../connections/cli-models.js'
 import { refreshCodexPlanLimits } from '../connections/codex-plan-limits.js'
 import { armPlanLimitLatch, clearPlanLimitLatch } from '../connections/plan-limits.js'
@@ -59,7 +60,7 @@ import { sessionLabels } from '../agents/session-labels.js'
 import { stepWithScreenshots } from './screenshots.js'
 import { authorMetadata, sendNotification, type NotificationKind } from './notify.js'
 import { emitRunTerminal } from './run-events.js'
-import { ClaudeSignInRenewedError, classifyFinishReason, classifyProviderError, errorMessageOf, isFailedFinish, openAiCreditsError, ProviderRefusedError, ProviderStreamCutError, RUN_ERROR_CODES, refusalReason, unreachableEndpointError, type RunErrorCode } from './provider-errors.js'
+import { ClaudeSignInRenewedError, classifyFinishReason, classifyProviderError, errorMessageOf, isFailedFinish, isProviderCredentialRejection, openAiCreditsError, ProviderRefusedError, ProviderStreamCutError, RUN_ERROR_CODES, refusalReason, unreachableEndpointError, type RunErrorCode } from './provider-errors.js'
 import { createLiveCounter, type LiveCounter } from './live-counter.js'
 import { agentSecretValues } from '../agents/shared-env.js'
 import { redactSecrets, redactSecretsDeep } from '../lib/redact-secrets.js'
@@ -252,16 +253,16 @@ async function recordLiveToolCall(agentId: string, sessionId: string, runId: str
     liveCalls.set(chunk.toolCallId, id)
 }
 
-export async function runAgent(agent: LoadedAgent, sessionId: string, userText: string, override?: ModelOverride, writer?: UIMessageStreamWriter, runId?: string, trigger: RunTrigger = { source: 'chat' }): Promise<AgentRun> {
-    return runTurn(agent, sessionId, userText, override, writer, runId, trigger)
+export async function runAgent(agent: LoadedAgent, sessionId: string, userText: string, override?: ModelOverride, writer?: UIMessageStreamWriter, runId?: string, trigger: RunTrigger = { source: 'chat' }, pinnedApiRoute?: RunModel): Promise<AgentRun> {
+    return runTurn(agent, sessionId, userText, override, writer, runId, trigger, pinnedApiRoute)
 }
 
 type Settlement =
-    | { kind: 'done'; text: string; usage: LanguageModelUsage | undefined; costMicros: number | null; messages: ModelMessage[] }
-    | { kind: 'error'; error: unknown; errorCode?: RunErrorCode | null; messages?: ModelMessage[] }
+    | { kind: 'done'; text: string; finalAnswer: boolean; usage: LanguageModelUsage | undefined; costMicros: number | null; messages: ModelMessage[] }
+    | { kind: 'error'; error: unknown; errorCode?: RunErrorCode | null; messages?: ModelMessage[]; fromProvider?: boolean }
     | { kind: 'cancelled' }
 
-async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: string, override: ModelOverride | undefined, writer: UIMessageStreamWriter | undefined, runId: string | undefined, trigger: RunTrigger): Promise<AgentRun> {
+async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: string, override: ModelOverride | undefined, writer: UIMessageStreamWriter | undefined, runId: string | undefined, trigger: RunTrigger, pinnedApiRoute: RunModel | undefined): Promise<AgentRun> {
     const startedAt = Date.now()
     const run = runId ? { id: runId } : await startRun(baseAgent.id, sessionId)
     const controller = registerRunAbort(run.id, baseAgent.id, writer)
@@ -277,6 +278,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
     let contextUsage: (() => ContextOccupancy | undefined) | undefined
     let quickReplies: (() => QuickRepliesCapture | undefined) | undefined
     let cliAuthP: Promise<() => void> | undefined
+    let updateInvoked: ReturnType<typeof forInvokedCredential> | undefined
     let spawnToken: string | undefined
     let codexThreadId: string | undefined
     let steps = 0
@@ -354,15 +356,15 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
                     goalChecked = verdict.met ? 'met' : 'not_met'
                 }
             }
-            await finishRun(agent.id, run.id, plusDelegated(settlement.usage, delegated), stepsToWrite(), settlement.costMicros, contextUsage?.(), goalChecked).catch(() => {})
-            await touchSession(agent.id, sessionId).catch(() => {})
             text = redactSecrets(settlement.text, runSecrets(agent))
+            await finishRun(agent.id, run.id, plusDelegated(settlement.usage, delegated), stepsToWrite(), settlement.costMicros, contextUsage?.(), goalChecked, trigger.source === 'trigger' && settlement.finalAnswer && !pending ? text : null).catch(() => {})
+            await touchSession(agent.id, sessionId).catch(() => {})
             usage = settlement.usage
             costMicros = settlement.costMicros
-            if (connection) {
-                forgetCredentialRejected(connection.id)
-                clearPlanLimitLatch(connection.id)
-            }
+            if (updateInvoked) await updateInvoked(current => {
+                forgetCredentialRejected(current.id)
+                clearPlanLimitLatch(current.id)
+            }).catch(err => logger.warn({ err: String(err) }, 'connection health update failed'))
             outcome = { kind: 'done' }
         } else if (settlement.kind === 'cancelled') {
             forgetCodexThread(agent.id, sessionId)
@@ -378,18 +380,22 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
             const outOfCredits = settlement.errorCode === RUN_ERROR_CODES.usageLimit ? openAiCreditsError(provider, settlement.error) : null
             if (outOfCredits) settlement = { ...settlement, error: outOfCredits }
             const errorCode = settlement.errorCode ?? null
-            const errorMessage = redactSecrets(errorMessageOf(settlement.error), runSecrets(agent))
+            const credentialRejected = settlement.fromProvider && errorCode === RUN_ERROR_CODES.unauthorized && isProviderCredentialRejection(settlement.error)
+            const errorMessage = credentialRejected ? 'Provider credentials were rejected for the selected connection.'
+                : errorCode === RUN_ERROR_CODES.unavailable ? 'The selected provider is temporarily unavailable.'
+                : redactSecrets(errorMessageOf(settlement.error), runSecrets(agent))
             forgetCodexThread(agent.id, sessionId)
             logger.error({ err: errorMessage, errorCode, agent: agent.id, run: run.id }, 'run error')
-            if (errorCode === RUN_ERROR_CODES.usageLimit && connection && connection.id !== RERUN_CONNECTION_ID) armPlanLimitLatch(connection.id)
-            if (errorCode === RUN_ERROR_CODES.unauthorized && connection && connection.id !== RERUN_CONNECTION_ID) recordCredentialRejected(connection.id)
-            if (errorCode === RUN_ERROR_CODES.modelNotInPlan && provider === 'codex' && connection) {
-                const refusedOn = connection
-                recordRefusedModel(refusedOn.id, model)
-                await repairBoxDefault(refusedOn).catch(err => logger.warn({ err: String(err), connection: refusedOn.id }, 'box default repair failed'))
-            }
+            if (updateInvoked && connection?.id !== RERUN_CONNECTION_ID) await updateInvoked(async current => {
+                if (errorCode === RUN_ERROR_CODES.usageLimit) armPlanLimitLatch(current.id)
+                if (credentialRejected) recordCredentialRejected(current.id)
+                if (errorCode === RUN_ERROR_CODES.modelNotInPlan && provider === 'codex') {
+                    recordRefusedModel(current.id, model)
+                    await repairBoxDefault(current)
+                }
+            }).catch(err => logger.warn({ err: String(err) }, 'connection health update failed'))
             if (settlement.messages) for (const message of redactSecretsDeep(canonicalizeHitlNames(settlement.messages), runSecrets(agent))) await appendMessage(agent.id, sessionId, message).catch(() => {})
-            await failRun(agent.id, run.id, errorMessage).catch(() => {})
+            await failRun(agent.id, run.id, errorMessage, errorCode).catch(() => {})
             outcome = { kind: 'error', error: errorMessage, errorCode }
         }
 
@@ -423,7 +429,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
         }
 
         if (outcome.kind === 'done' && !pending && agent.config.selfImprovement.enabled && userText) {
-            void runCurator(agent, sessionId, userText, text ?? '', override).catch(e => logger.warn({ err: String(e) }, 'curator failed'))
+            void runCurator(agent, sessionId, userText, text ?? '').catch(e => logger.warn({ err: String(e) }, 'curator failed'))
         }
 
         return outcome
@@ -432,7 +438,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
     const keepCodexThread = async (): Promise<void> => {
         const throughMessageId = codexThreadId ? await lastMessageId(agent.id, sessionId) : undefined
         if (!codexThreadId || !throughMessageId) return forgetCodexThread(agent.id, sessionId)
-        rememberCodexThread(agent.id, sessionId, { threadId: codexThreadId, connectionId: connection?.id ?? RERUN_CONNECTION_ID, throughMessageId })
+        rememberCodexThread(agent.id, sessionId, { threadId: codexThreadId, connectionId: connection?.id ?? RERUN_CONNECTION_ID, generation: connection?.codexGeneration, throughMessageId })
     }
 
     setRunCancel(run.id, () => {
@@ -440,9 +446,9 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
     })
 
     try {
+        const resolved = pinnedApiRoute ?? await resolveRunModel(baseAgent, override)
+        if (!(pinnedApiRoute ? await isCurrentApiRoute(pinnedApiRoute) : isUsable(resolved.connection, resolved.model))) throw noUsableConnection(resolved.connection?.id, resolved.model)
         const memoriesP = recallMemories(baseAgent, userText)
-        const resolved = await resolveRunModel(baseAgent, override)
-        if (!isUsable(resolved.connection, resolved.model)) throw noUsableConnection(resolved.connection?.id, resolved.model)
         agent = resolved === baseAgent.resolved ? baseAgent : { ...baseAgent, resolved }
         ;({ connection, provider, model } = resolved)
         const t0 = Date.now()
@@ -497,12 +503,13 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
         const tools = wrapToolsWithResultHandle(built.tools, { agentId: agent.id, runId: run.id })
         const sentNames = heldBackMcp ? sentToolNames(tools, heldBackMcp) : undefined
         const sentTools = sentNames ? Object.fromEntries(sentNames.map(name => [name, tools[name]])) : tools
-        const history = repairToolPairs(await prepareRunHistory(ctx, systemText, override, shared, toolPayloadChars(sentTools)))
+        if (pinnedApiRoute && !await isCurrentApiRoute(pinnedApiRoute)) throw noUsableConnection(connection?.id, model)
+        const history = repairToolPairs(await prepareRunHistory(ctx, systemText, undefined, shared, toolPayloadChars(sentTools)))
 
         const [memories, mcpServers] = await Promise.all([memoriesP, mcpServersP, cliAuthP])
         const recall = recallSection(memories, history)
 
-        const resumeThreadId = provider === 'codex' ? codexThreadToResume(agent.id, sessionId, connection?.id ?? RERUN_CONNECTION_ID, await lastMessageId(agent.id, sessionId)) : undefined
+        const resumeThreadId = provider === 'codex' ? codexThreadToResume(agent.id, sessionId, connection?.id ?? RERUN_CONNECTION_ID, await lastMessageId(agent.id, sessionId), connection?.codexGeneration) : undefined
 
         const suffix = [recall, shared ? '' : userBlock(author?.name), userLanguageBlock(trigger.source === 'chat' ? trigger.userLanguage : undefined), nowBlock()].filter(Boolean).join('\n\n')
         const context = suffix ? [contextTextPart(suffix)] : []
@@ -529,10 +536,12 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
                     .catch(err => logger.warn({ err: String(err), agent: agent.id, run: run.id }, 'handover note not saved'))
             }
         }
-        const stepGuard = typeof compactAt === 'number' && !CLI_PROVIDERS.has(provider) ? stepContextGuard(ctx, override, systemText, toolPayloadChars(sentTools), compactAt, cached.messages.length - 1, onCompact) : undefined
+        const stepGuard = typeof compactAt === 'number' && !CLI_PROVIDERS.has(provider) ? stepContextGuard(ctx, undefined, systemText, toolPayloadChars(sentTools), compactAt, cached.messages.length - 1, onCompact) : undefined
 
+        if (pinnedApiRoute && !await isCurrentApiRoute(pinnedApiRoute)) throw noUsableConnection(connection?.id, model)
+        updateInvoked = connection ? forInvokedCredential(connection) : undefined
         spawnToken = claudeTokenOf(connection)
-        const resolvedModel = resolveModel(agent, override, tools, mcpServers, { system: systemText, screenshots: id => ctx.screenshots?.get(id), sessionId, goal: goalOption, compactAt, onCompact, handover, labels: sessionLabels({ agentId: agent.id, agentName: agent.config.name, sessionId, runId: run.id, jobRef: ctx.lineage?.jobRef, branch: ctx.lineage?.branch, copyIndex: ctx.lineage?.copyIndex }) })
+        const resolvedModel = resolveModel(agent, undefined, tools, mcpServers, { system: systemText, screenshots: id => ctx.screenshots?.get(id), sessionId, goal: goalOption, compactAt, onCompact, handover, labels: sessionLabels({ agentId: agent.id, agentName: agent.config.name, sessionId, runId: run.id, jobRef: ctx.lineage?.jobRef, branch: ctx.lineage?.branch, copyIndex: ctx.lineage?.copyIndex }) })
         closeModel = resolvedModel.close
         contextUsage = resolvedModel.contextUsage
         if (offersQuickReplies(agent.config)) quickReplies = resolvedModel.quickReplies
@@ -587,7 +596,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
                     toolCallWithheld = true
                     return
                 }
-                await settle({ kind: 'error', error, errorCode: classifyProviderError(provider, error), messages: streamed.messages() })
+                await settle({ kind: 'error', error, errorCode: classifyProviderError(provider, error), messages: streamed.messages(), fromProvider: true })
             },
             onAbort: async () => {
                 await settle({ kind: 'cancelled' })
@@ -610,7 +619,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
                     })
                     return
                 }
-                await settle({ kind: 'done', text, usage: totalUsage, costMicros: runCostMicros ?? costMicrosFrom(providerMetadata), messages: response.messages })
+                await settle({ kind: 'done', text, finalAnswer: finishReason === 'stop' && !toolCallWithheld, usage: totalUsage, costMicros: runCostMicros ?? costMicrosFrom(providerMetadata), messages: response.messages })
             },
         })
 
@@ -629,6 +638,7 @@ async function runTurn(baseAgent: LoadedAgent, sessionId: string, userText: stri
                           error: drainError ?? new ProviderStreamCutError(),
                           errorCode: drainError ? classifyProviderError(provider, drainError) : RUN_ERROR_CODES.streamIncomplete,
                           messages: streamed.messages(),
+                          fromProvider: true,
                       },
             )
         })().catch(err => logger.warn({ err: String(err), agent: agent.id, run: run.id }, 'run drain failed'))

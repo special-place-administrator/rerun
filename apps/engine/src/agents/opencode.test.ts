@@ -16,6 +16,7 @@ const { findOpencodeUsage, opencodeCost } = await import('./opencode-stream.js')
 const { recordPlanLimits, forgetPlanLimits } = await import('../connections/plan-limits.js')
 const { classifyProviderError, RUN_ERROR_CODES } = await import('../runtime/provider-errors.js')
 const { resetOpencodeCatalogForTests } = await import('../connections/opencode-catalog.js')
+const { createConnection } = await import('../connections/store.js')
 
 const FIXTURES = resolve(import.meta.dirname, '__fixtures__/opencode')
 const fixture = (name: string) => readFileSync(resolve(FIXTURES, name), 'utf8')
@@ -183,8 +184,9 @@ describe('opencodeFetch', () => {
 
     it('reads a 429 on Go as the plan limit when the usage read taken on the spot says a window is spent', async () => {
         fetchMock.mockImplementation(async () => Response.json({ usage: { weekly: { status: 'limited', percent: 97, resetsAt: '2026-11-06T15:00:00.000Z' } } }))
+        const live = await createConnection({ name: 'OpenCode', provider: 'opencode', models: ['go/deepseek-v4-pro'], keys: { OPENCODE_API_KEY: 'oc_sk_test' } }, 'oc-cnx')
         const rateLimited = refusal(429, 'Too many requests')
-        const spent = await opencodeFetch({ sessionId: 's', connection, model: go }, rateLimited as unknown as typeof fetch)('u')
+        const spent = await opencodeFetch({ sessionId: 's', connection: live, model: go }, rateLimited as unknown as typeof fetch)('u')
         expect(await messageOf(spent)).toBe('OpenCode Go limit reached: weekly window · resets Nov 6, 3:00 PM UTC')
         expect(String(fetchMock.mock.calls[0]?.[0])).toBe(OPENCODE_USAGE_URL)
     })

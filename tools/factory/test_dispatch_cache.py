@@ -32,9 +32,9 @@ class RunCache(T.Base):
         self.tick()
         self.assertEqual(self.w.rows("SELECT status, ended_at IS NOT NULL, tokens_in FROM fires WHERE run_id=?", rid), [("error", 1, 400)])
 
-    def old_run(self, rid, job, status):
+    def old_run(self, rid, job, status, agent="b1"):
         st = self.d.store
-        st.fired(st.intent(job, "", "build", coworker=self.d.names["b1"]), rid)
+        st.fired(st.intent(job, "", "build", coworker=self.d.names["b1"], agent_id=agent), rid)
         st.db.execute("UPDATE fires SET intent_at=? WHERE run_id=?", ("1969-12-01T00:00:00Z", rid))
         st.db.commit()
         self.w.runs[rid] = {"status": status, "finishedAt": "2026-01-01T00:20:00Z", "inputTokens": 70, "outputTokens": 5, "cachedInputTokens": 40}
@@ -65,13 +65,22 @@ class RunCache(T.Base):
         self.assertEqual(self.w.rows("SELECT status FROM fires WHERE run_id=?", "old1"), [("done",)])
         self.assertEqual(self.w.rows("SELECT status FROM fires WHERE run_id=?", "old2"), [("running",)])
 
-    def test_an_old_run_of_a_coworker_no_longer_in_the_pools_is_closed_as_lost(self):
+    def test_a_name_only_historical_run_of_a_retired_coworker_is_held(self):
         self.tick()
-        self.old_run("old1", "7", "done")
+        self.old_run("old1", "7", "done", agent=None)
         self.d.store.db.execute("UPDATE fires SET coworker='HOPPER' WHERE run_id='old1'")
         self.tick()
         self.assertEqual(self.w.rows("SELECT status, error FROM fires WHERE run_id=?", "old1"),
-                         [("lost", "coworker HOPPER is not in the pools: the run cannot be read")])
+                         [("running", None)])
+
+    def test_stale_cleanup_keeps_recorded_cost_when_the_agent_is_missing(self):
+        self.tick()
+        self.old_run('old1', '7', 'done', agent=None)
+        assert self.d is not None
+        self.d.store.db.execute("UPDATE fires SET coworker='retired', tokens_in=70, tokens_out=5, cache_read=40 WHERE run_id='old1'")
+        self.tick()
+        self.assertEqual(self.w.rows('SELECT status, tokens_in, tokens_out, cache_read FROM fires WHERE run_id=?', 'old1'),
+                         [('running', 70, 5, 40)])
 
     def test_old_runs_that_cannot_be_read_do_not_keep_later_ones_from_being_closed(self):
         self.tick()

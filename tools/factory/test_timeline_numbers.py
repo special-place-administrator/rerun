@@ -32,7 +32,7 @@ class Numbers(unittest.TestCase):
             self.st.put_job("171", state, DATA, at=at(hm))
         fire = self.st.intent("171", "", "build", coworker="code", at=at("10:06"))
         self.st.fired(fire, "run-1")
-        self.st.close_run("run-1", "done", at=at("10:20"), tokens_in=1000, tokens_out=200)
+        self.st.close_fire(fire, "run-1", "done", at=at("10:20"), tokens_in=1000, tokens_out=200)
         self.st.put_job("172", "queued", DATA, at=at("11:00"))
         self.st.set("accept:9", "state", "running")
 

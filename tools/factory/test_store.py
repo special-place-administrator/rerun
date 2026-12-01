@@ -31,16 +31,17 @@ class TestStore(unittest.TestCase):
         fid = self.s.intent("60", "5", "build")
         self.s.fired(fid, "r1")
         self.assertEqual(self.s.running("60")[0]["run_id"], "r1")
-        self.s.close_run("r1", "done", tokens_in=10, tokens_out=2)
+        self.s.close_fire(fid, "r1", "done", tokens_in=10, tokens_out=2)
         r = self.s.resume("60")
         self.assertEqual((r["running"], r["pending"]), ([], []))
         self.assertEqual((r["last"]["status"], r["last"]["tokens_in"]), ("done", 10))
 
     def test_refire_count(self):
         self.assertEqual(self.s.refires("60", "5", "build"), 0)
-        self.s.fired(self.s.intent("60", "5", "build"), "r1")
+        fid = self.s.intent("60", "5", "build")
+        self.s.fired(fid, "r1")
         self.assertEqual(self.s.refires("60", "5", "build"), 0)
-        self.s.close_run("r1", "error", error="engine restarted")
+        self.s.close_fire(fid, "r1", "error", error="engine restarted")
         f2 = self.s.intent("60", "5", "build")
         self.assertEqual(self.s.refires("60", "5", "build"), 1)
         self.assertEqual(self.s.pending("60")[0]["refire"], 1)
@@ -65,7 +66,9 @@ class TestStore(unittest.TestCase):
         a, b = self.s.intent("60", "A", "build"), self.s.intent("60", "B", "build")
         self.s.fired(a, "r1")
         self.s.fired(b, "r1")
-        self.s.close_run("r1", "done")
+        self.s.close_fire(a, "r1", "done")
+        self.assertEqual([r['id'] for r in self.s.running()], [b])
+        self.s.close_fire(b, "r1", "done")
         self.assertEqual([r[0] for r in self.s.db.execute("SELECT status FROM fires")], ["done", "done"])
 
     def test_single_writer(self):
