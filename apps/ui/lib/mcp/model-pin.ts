@@ -6,7 +6,7 @@ export type ModelPin = { connectionId: string | null; provider: Provider | null;
 
 const FOLLOW: ModelPin = { connectionId: null, provider: null, model: null }
 
-export function connectionModels(connection: BoxConnection): string[] {
+export function connectionModels(connection: Pick<BoxConnection, 'models' | 'extraModels'>): string[] {
     return [...connection.models, ...connection.extraModels]
 }
 

@@ -51,6 +51,7 @@ export const runs = sqliteTable('runs', {
     startedAt: text('started_at').notNull(),
     finishedAt: text('finished_at'),
     error: text('error'),
+    errorCode: text('error_code'),
     initiatorAgentId: text('initiator_agent_id'),
     initiatorRunId: text('initiator_run_id'),
     initiatorSessionId: text('initiator_session_id'),
@@ -66,6 +67,7 @@ export const runs = sqliteTable('runs', {
     compactSummaryChars: integer('compact_summary_chars'),
     compactAtTokens: integer('compact_at_tokens'),
     handoverPath: text('handover_path'),
+    finalOutput: text('final_output'),
 })
 
 export const runSteps = sqliteTable('run_steps', {

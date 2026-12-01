@@ -1,6 +1,9 @@
 import json
 import os
 import re
+import sqlite3
+from pathlib import Path
+from contextlib import closing
 import shutil
 import stat
 import threading
@@ -8,11 +11,15 @@ import time
 import urllib.parse
 
 import authors
+import cutshape
 import factory
+import intent_drain
+import store as ledger_store
 import limits
 import mirror
 import pools
 import projects
+import refresh
 import states
 import upload
 
@@ -38,6 +45,8 @@ ORDER_KINDS = ("feature", "bug", "issue", "all_issues")
 ORDER_ISSUES_MAX = 200
 ORDER_TEXT_MAX = 4000
 ORDER_ACTIONS = ("retry", "skip")
+QUEUE_CLEAR_MAX = 500
+QUEUE_CLEAR_TTL_S = 90
 FAILED = ("blocked", "failed")
 DEPENDENCY_ENDED = re.compile(r"^dependency #[0-9]+ ended [a-z_]+$")
 GHOSTS_CEILING = 32
@@ -110,15 +119,29 @@ class Lines:
         self.checks_run, self.future_asks = [], {}
         self.managed, self.cloning, self.unpacking = {}, None, None
         self.leftovers_checked = False
+        self.missing, self.archives = set(), {}
         self.kv = self.open(self.home).store
         self.active = self.home
         saved = self.read("project", {})
-        for repo in [saved.get("repo")] + list(self.read("finishing", [])):
+        finishing = self.read('finishing', [])
+        try:
+            known = self.ledger_inventory()
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+            self.missing.add('project inventory')
+            known, saved, finishing = set(), {}, []
+        self.missing.update(known - {self.home})
+        for repo in [saved.get('repo')] + list(finishing):
             if isinstance(repo, str) and REPO.match(repo) and repo not in self.lines:
+                self.missing.add(repo)
                 try:
                     self.open(repo)
                 except Exception as e:
                     self.problem("project %s not opened: %s" % (repo, e if isinstance(e, RuntimeError) else type(e).__name__))
+        for repo in known - set(self.lines) - set(finishing) - {saved.get('repo')}:
+            try:
+                self.archive(repo)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                self.problem('historical ledger unavailable: %s' % repo)
         if saved.get("repo") in self.lines:
             self.active, self.last = saved["repo"], saved
             self.mend()
@@ -131,6 +154,61 @@ class Lines:
             return default
         return got if isinstance(got, type(default)) else default
 
+    def ledger_inventory(self):
+        kv = self.kv.get_all('-')
+        known = {self.home}
+        def include(repo):
+            if not isinstance(repo, str) or not REPO.fullmatch(repo):
+                raise ValueError('invalid project name')
+            known.add(repo)
+        past = self.kv.db.execute("SELECT new FROM events WHERE key='project'").fetchall()
+        for raw, in past:
+            project = json.loads(json.loads(raw))
+            include(project['repo'])
+            if project.get('from') is not None:
+                include(project['from'])
+        if 'project' in kv:
+            include(json.loads(kv['project'])['repo'])
+        for k in kv:
+            if k.startswith('ledger:'):
+                include(k[7:])
+        directory = Path(self.cfg['ledger_file']).parent
+        for path in directory.iterdir():
+            if path.name.startswith('ledger-') and path.suffix == '.db' and path != Path(self.cfg['ledger_file']):
+                with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+                    row = db.execute("SELECT v FROM kv WHERE job='-' AND k='project_of'").fetchone()
+                    if not row and any(db.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
+                                       for table in ('jobs', 'fires', 'transitions')):
+                        self.problem('the ledger %s holds rows and names no project' % path.name)
+                if not row or path != Path(ledger_path(self.cfg, row[0])):
+                    raise ValueError('unidentified ledger')
+                include(row[0])
+        if 'finishing' in kv or len(known) > 1:
+            finishing = json.loads(kv['finishing'])
+            if not isinstance(finishing, list):
+                raise ValueError('invalid finishing list')
+            for repo in finishing:
+                include(repo)
+        if 'project' not in kv and (past or len(known) > 1):
+            raise ValueError('missing active project')
+        return known
+
+    def archive(self, repo):
+        path = ledger_path(self.cfg, repo)
+        if not os.path.isfile(path):
+            raise ValueError('missing ledger')
+        st = ledger_store.Store(path)
+        if st.get_all('-').get('project_of') != repo:
+            st.close()
+            raise ValueError('unverified historical ledger')
+        self.archives[repo] = st
+        self.missing.discard(repo)
+
+    def account_ledgers(self):
+        if self.missing:
+            return None
+        return tuple(d.store for d in self.lines.values()) + tuple(self.archives.values())
+
     def mend(self):
         raw = self.kv.get_all("-").get("project")
         if not any(e["key"] == "project" and e["to"] == raw for e in self.kv.events()):
@@ -138,7 +216,17 @@ class Lines:
             self.problem("project: the switch to %s had no events row; it is written now" % self.active)
 
     def open(self, repo):
+        if repo in self.missing and not os.path.isfile(ledger_path(self.cfg, repo)):
+            raise RuntimeError("saved ledger is unavailable")
+        if repo in self.archives:
+            self.archives.pop(repo).close()
+            self.missing.add(repo)
         self.lines[repo] = self.make(line_cfg(self.cfg, repo))
+        self.lines[repo].aggregated_drain = True
+        self.lines[repo].store.account_ledgers = self.account_ledgers
+        if repo != self.home:
+            self.kv.set('-', 'ledger:' + repo, repo)
+        self.missing.discard(repo)
         return self.lines[repo]
 
     def roles(self):
@@ -146,9 +234,20 @@ class Lines:
             d.taking = d.reporting = repo == self.active
             d.others = (lambda me: lambda: [p for r, x in self.lines.items() if r != me for p in x.own()])(repo)
             d.extra = self.extra if repo == self.active else dict
+            d.drain_report = self.drain_status
 
     def finishing(self):
-        return [(r, len(live(d))) for r, d in self.lines.items() if r != self.active and live(d)]
+        return [(r, n) for r, d in self.lines.items() if r != self.active
+                and (n := max(len(live(d)), d.drain_left()))]
+
+    def drain_status(self):
+        return intent_drain.status({r: d.store for r, d in self.lines.items()}, self.missing)
+
+    def update_drain_left(self):
+        d = self.lines[self.active]
+        if d.draining is True:
+            base = os.environ.get("FACTORY_DATA_DIR", "/state")
+            d.publish_drain_left(base, lambda: None if self.missing else sum(line.drain_left() for line in self.lines.values()))
 
     def control(self):
         saved = self.read("control", {})
@@ -163,7 +262,7 @@ class Lines:
         for d in self.lines.values():
             d.run_state, d.off_connections, d.work = state, off, None
             d.cfg["pool"] = self.pool(d)
-        self.lines[self.active].work = self.work()
+        self.lines[self.active].work = dict(self.work(), id=(self.order() or {}).get("id"))
 
     def throttle(self):
         saved = self.read("throttle", {})
@@ -261,18 +360,24 @@ class Lines:
             issues = [order["filed"]]
         store, skipped, retried, done, picked, waiting = self.lines[self.active].store, order.get("skipped", []), order.get("retried", {}), [], [], []
         most = max(1, min(self.throttle()["max_ghosts"], ceiling()))
+        priority = self.lines[self.active].dependency_order(issues, skipped)
+        issues = list(dict.fromkeys(priority + issues)) if priority else issues
         for n in issues:
             j, kv = store.get_job(str(n)) or {}, store.get_all(str(n))
-            if n in skipped or (not j and kv.get("closed_unstarted")) or (order["kind"] == "all_issues" and kv.get("order_paused")) or (
-                    j.get("state") == "blocked" and DEPENDENCY_ENDED.match(j.get("reason") or "")):
+            recover = n in priority and j.get("state") in ("failed", "blocked", "returned", "rejected")
+            returned_closed = j.get("state") == "returned" and kv.get("returned_closed_order") == order["id"]
+            if (returned_closed or n in skipped or (j.get("state") in (None, "cancelled") and kv.get("closed_unstarted"))
+                    or (order["kind"] == "all_issues" and kv.get("order_paused"))
+                    or (not recover and j.get("state") == "blocked" and DEPENDENCY_ENDED.match(j.get("reason") or ""))):
                 done.append(n)
                 continue
-            if j.get("state") in FAILED and retried.get(str(n)) != j.get("take", 1):
+
+            if j.get("state") in FAILED and not recover and retried.get(str(n)) != j.get("take", 1):
                 return {"wait": "job #%d failed: retry or skip" % n, "issues": picked, "order": issues, "done": done, "halted": n, "skipped": skipped}
-            if j.get("state") in states.END and j.get("state") not in FAILED:
+            if j.get("state") in states.END and not recover and j.get("state") not in FAILED + ("cancelled",) and not self.fresh_return(order, j):
                 done.append(n)
                 continue
-            if j.get("state") == "waiting":
+            if j.get("state") == "waiting" and n not in priority:
                 waiting.append(n)
                 continue
             wait = None
@@ -288,6 +393,15 @@ class Lines:
         if picked or waiting:
             return {"wait": None, "issues": picked, "order": issues, "done": done, "skipped": skipped}
         return {"wait": "the work order is done", "issues": [], "order": issues, "done": done, "skipped": skipped}
+
+    def fresh_return(self, order, job):
+        if job["state"] != "returned" or not job.get("relabelled"):
+            return False
+        if job.get("reason") != self.lines[self.active].withdrawal_reason():
+            return False
+        ended, asked = stamp(job.get("ended_at")), stamp(order.get("asked_at"))
+        return (ended is not None and asked is not None and ended < asked
+                and bool(cutshape.parse({"number": job["issue"], "body": job.get("body")})["deps"]))
 
     def learn_action(self, ask):
         if ask is None:
@@ -308,6 +422,36 @@ class Lines:
         else:
             order = dict(order, skipped=order.get("skipped", []) + [n])
         self.change("work_order", dict(order, by=printable(ask.get("by")), at=self.mod.iso(self.now())), "work order %s: %s #%d" % (order["id"], action, n))
+
+    def learn_clear(self, ask):
+        if ask is None:
+            return
+        fingerprint = json.dumps(ask, sort_keys=True, default=str)[:8000]
+        if self.read("queue_clear_asked", {}).get("raw") == fingerprint:
+            return
+        self.kv.set("-", "queue_clear_asked", json.dumps({"raw": fingerprint}))
+        ask = ask if isinstance(ask, dict) else {}
+        issues, at = ask.get("issues"), stamp(str(ask.get("at"))[:64])
+        if (not isinstance(ask.get("id"), str) or not CONNECTION_ID.match(ask["id"]) or not isinstance(ask.get("repo"), str) or not REPO.match(ask["repo"])
+                or not isinstance(issues, list) or not 0 < len(issues) <= QUEUE_CLEAR_MAX or len(set(issues)) != len(issues)
+                or not all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in issues) or at is None):
+            return self.problem("queue clear not understood: nothing is cleared")
+        last = stamp(self.read("queue_clear", {}).get("asked_at"))
+        if last is not None and at <= last:
+            return
+        by, now = printable(ask.get("by")), self.mod.iso(self.now())
+        refused = "expired" if self.now() - at > QUEUE_CLEAR_TTL_S else "wrong_project" if ask["repo"] != self.active else None
+        if refused:
+            return self.change("queue_clear", {"id": ask["id"], "repo": ask["repo"], "outcome": refused, "cleared": [], "kept": [], "by": by, "at": now, "asked_at": str(ask.get("at"))[:64]},
+                               "queue clear for %s not taken: %s, the factory is on %s" % (ask["repo"], refused.replace("_", " "), self.active))
+        cleared, kept = self.lines[self.active].clear_pending(issues)
+        order, ordered = self.order(), self.work().get("order") or []
+        skip = [n for n in cleared if n in ordered and n not in (order or {}).get("skipped", [])]
+        if skip:
+            self.change("work_order", dict(order, skipped=order.get("skipped", []) + skip, by=by, at=now),
+                        "work order %s: skip %s, cleared from the queue" % (order["id"], ", ".join("#%d" % n for n in skip)))
+        self.change("queue_clear", {"id": ask["id"], "repo": ask["repo"], "outcome": "cleared", "cleared": cleared, "kept": kept, "by": by, "at": now, "asked_at": str(ask.get("at"))[:64]},
+                    "queue cleared in %s: %d cleared, %d kept" % (ask["repo"], len(cleared), len(kept)))
 
     def learn_order(self, ask):
         if ask is None:
@@ -378,9 +522,9 @@ class Lines:
         self.change("control", {"state": state, "by": printable(ask.get("by")), "at": self.mod.iso(self.now()), "asked_at": asked["at"]}, "%s -> %s" % (old, state))
 
     def drained(self):
-        if self.control() != "DRAINING" or any(d.store.running() or d.store.pending() for d in self.lines.values()):
+        if self.control() != "DRAINING" or self.drain_status() or any(d.store.running() for d in self.lines.values()):
             return
-        self.change("control", {"state": "STOPPED", "by": "factory", "at": self.mod.iso(self.now())}, "DRAINING -> STOPPED")
+        self.change("control", dict(self.read("control", {}), state="STOPPED", by="factory", at=self.mod.iso(self.now())), "DRAINING -> STOPPED")
 
     def learn_providers(self, ask):
         if ask is None:
@@ -397,7 +541,7 @@ class Lines:
     def extra(self):
         out = {"home": self.home, "finishing": [{"repo": r, "jobs": n} for r, n in self.finishing()][:10]}
         saved = self.read("control", {})
-        out["control"] = {"state": self.control(), "by": saved.get("by"), "at": saved.get("at")}
+        out["control"] = {"state": self.control(), "by": saved.get("by"), "at": saved.get("at"), "applied_request_id": saved.get("asked_at")}
         listed = (self.lines[self.active].connections or {}).get("connections") if isinstance(self.lines[self.active].connections, dict) else None
         ids = sorted(c["id"] for c in listed or [] if isinstance(c, dict) and isinstance(c.get("id"), str))
         out["providers"] = {"off": self.off(), "enabled": [c for c in ids if c not in self.off()]}
@@ -408,6 +552,9 @@ class Lines:
         pool, ghosts, wanted = self.lines[self.active].cfg.get("pool") or self.pool(self.lines[self.active]), self.ghosts(), self.throttle()
         out["throttle"] = {"max_ghosts": pool["max"], "ghosts_running": len(ghosts), "max_ghosts_ceiling": ceiling(), "by": wanted["by"], "at": wanted["at"],
                            "stations": {s: {"max": pool["seats"][s], "running": sum(1 for a, _ in ghosts if a in m)} for s, m in sorted(pool["members"].items())}}
+        cleared = self.read("queue_clear", {})
+        if cleared.get("id"):
+            out["queue_clear"] = {k: cleared.get(k) for k in ("id", "repo", "outcome", "cleared", "kept", "at")}
         if self.last:
             out["switch"] = self.last
         owners = [o for o in self.owners() if isinstance(o, str) and len(o) <= OWNER_MAX][:OWNERS_SHOWN]
@@ -743,28 +890,48 @@ class Lines:
         self.draining = waiting
 
     def once(self):
+        base = os.environ.get("FACTORY_DATA_DIR", "/state")
+        try:
+            mark = os.path.getmtime(os.path.join(base, "drain"))
+        except FileNotFoundError:
+            mark = None
+        if mark is not None and self.now() - mark <= self.mod.DRAIN_MAX_S:
+            refresh.write(os.path.join(base, "drain-left"), "?")
+        if 'project inventory' in self.missing:
+            self.problem('cannot reconcile project ledger inventory')
+            return
         self.file_order()
         self.apply_controls()
         self.drain()
         self.lines[self.active].once()
         for repo in [r for r in self.lines if r != self.active]:
-            if live(self.lines[repo]):
+            if live(self.lines[repo]) or self.lines[repo].drain_left():
                 self.lines[repo].once()
             elif repo != self.home:
-                self.lines.pop(repo).close()
-        self.kv.set("-", "finishing", json.dumps([r for r, _ in self.finishing()]))
+                self.archives[repo] = self.lines.pop(repo).store
+        self.kv.set("-", "finishing", json.dumps(sorted(self.missing | {r for r, _ in self.finishing()})))
+        before = self.control()
         self.learn(self.lines[self.active].answer)
+        self.apply_controls()
+        if self.control() == "DRAINING":
+            for d in self.lines.values():
+                d.clear_queue()
         self.drained()
         self.apply_controls()
         if self.control() == "STOPPED":
             for d in self.lines.values():
                 d.stop_running()
+        if self.control() != before and self.lines[self.active].reporting:
+            self.lines[self.active].report_line()
+            self.learn(self.lines[self.active].answer)
+        self.update_drain_left()
 
     def learn(self, answer):
         if isinstance(answer, dict):
             self.learn_providers(answer.get("providers"))
             self.learn_order(answer.get("work_order"))
             self.learn_action(answer.get("work_order_action"))
+            self.learn_clear(answer.get("queue_clear"))
             self.learn_throttle(answer.get("throttle"))
             self.learn_control(answer.get("control"))
             self.check(answer.get("check"))
@@ -805,5 +972,7 @@ class Lines:
         return self.lines[self.active].refresh_to
 
     def close(self):
+        for st in self.archives.values():
+            st.close()
         for d in self.lines.values():
             d.close()

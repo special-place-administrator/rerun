@@ -142,6 +142,8 @@ class Two(Pair):
         self.assertEqual(self.p.sends[0][0], "b1")
 
     def test_a_switch_lets_the_job_of_the_work_order_finish_and_sends_none_twice(self):
+        # Both projects use one account; these two physical sends have distinct receipts.
+        self.p.run_prefix = 'second-project-run'
         self.w.issues += [issue(6, "Six"), issue(7, "Seven", deps="#6")]
         self.w.open_numbers.add(6)
         self.start()
@@ -370,20 +372,24 @@ class Controls(Pair):
         self.seed(control=False)
         return super().new()
 
-    def run_on(self, conns, off=(), default="c1", down=(), unlisted=False):
+    def run_on(self, conns, off=(), default="c1", down=(), unlisted=False, inventory=None):
         inner, self.unlisted, self.unknown, self.down = self.w.account, unlisted, False, set(down)
 
         def account(tool, args, timeout=30):
             if tool == "list_ai_connections":
                 if self.unlisted:
                     raise D.Error("account list_ai_connections failed: TimeoutError")
-                return {"connections": [{"id": c, "provider": "claude", "isDefault": c == default, "connected": c not in self.down, "signIn": None, "planLimits": None}
-                                        for c in sorted({c for c in conns.values() if c} | {default})]}
+                return {"default": {"connectionId": default, "model": "claude-default"},
+                        "connections": inventory if inventory is not None else [
+                            {"id": c, "provider": "claude", "isDefault": c == default, "connected": c not in self.down,
+                             "credentialRejected": False, "models": ["claude-default"], "signIn": None, "planLimits": None}
+                            for c in sorted({c for c in conns.values() if c} | {default})]}
             if tool == "get_agent":
                 if self.unknown:
                     raise D.Error("account get_agent failed: TimeoutError")
                 conn = conns.get(args["agentId"], "c1")
-                return dict(inner(tool, args), runsOn={"connectionId": conn} if conn else None)
+                return dict(inner(tool, args), runsOn={"connectionId": conn, "model": "claude-default",
+                                                      "followsWorkspaceDefault": conn is None})
             return inner(tool, args)
 
         self.w.account = account
@@ -410,6 +416,7 @@ class Controls(Pair):
         self.assertEqual(len(self.lines_said("#control RUNNING -> PAUSED by rob")), 1)
         self.assertIn("control PAUSED", self.d.lines["o/r"].beat_line)
         self.assertEqual(self.w.reports[-1]["control"]["state"], "PAUSED")
+        self.assertEqual(self.w.reports[-1]["control"]["applied_request_id"], self.answer["control"]["at"])
 
     def jobs_by_state(self):
         return sorted((j["issue"], j["state"]) for j in self.d.lines["o/r"].store.jobs())
@@ -424,11 +431,15 @@ class Controls(Pair):
         self.assertEqual(self.state(), "building")
         self.waiting_job()
         self.control("DRAINING")
-        self.tick(2)
-        self.assertEqual(self.jobs_by_state(), [(5, "building"), (6, "cancelled")])
-        self.assertEqual((len(self.w.sends), self.d.read("control", {})["state"]), (1, "DRAINING"))
+        for _ in range(2):
+            self.tick()
+            self.assertEqual(self.jobs_by_state(), [(5, "building"), (6, "cancelled")])
+            self.assertEqual((len(self.w.sends), self.d.read("control", {})["state"]), (1, "DRAINING"))
         self.w.finish("b1", PR_LINE)
-        self.tick(3)
+        self.tick()
+        self.assertEqual((self.d.read("control", {})["state"], self.w.reports[-1]["control"]["state"]), ("STOPPED", "STOPPED"))
+        self.tick(2)
+        self.assertEqual(self.w.reports[-1]["control"]["applied_request_id"], self.answer["control"]["at"])
         self.assertEqual((self.jobs_by_state(), len(self.w.sends), self.w.cancels), ([(5, "cancelled"), (6, "cancelled")], 1, []))
         self.assertEqual(self.w.rows("SELECT status FROM fires"), [("done",)])
         self.assertEqual(self.d.read("control", {})["state"], "STOPPED")
@@ -438,6 +449,14 @@ class Controls(Pair):
         self.control("RUNNING")
         self.tick(3)
         self.assertEqual((self.jobs_by_state(), len(self.w.sends)), ([(5, "cancelled"), (6, "cancelled")], 1))
+
+    def test_an_idle_drain_is_reported_stopped_in_the_beat_it_is_learnt(self):
+        self.d = self.new()
+        self.waiting_job()
+        self.control("DRAINING")
+        self.tick()
+        self.assertEqual((self.jobs_by_state(), self.w.sends), ([(5, "cancelled"), (6, "cancelled")], []))
+        self.assertEqual((self.d.read("control", {})["state"], self.w.reports[-1]["control"]["state"]), ("STOPPED", "STOPPED"))
 
     def test_a_hard_stop_leaves_nothing_in_flight_and_nothing_queued_without_an_error(self):
         self.d = self.new()
@@ -459,7 +478,7 @@ class Controls(Pair):
     def test_a_hard_stop_ends_planner_and_station_work_cancelled_and_running_again_does_not_resume_it(self):
         self.d = self.new()
         line = self.d.lines["o/r"]
-        for job, stage, agent, run in (("plan:7", "review", "p1", "pr1"), ("accept:8", "accept", "r1", "ar1"), ("9", "resolve", "x1", "rr1")):
+        for job, stage, agent, run in (("plan:7", "plan review", "p1", "pr1"), ("accept:8", "accept", "r1", "ar1"), ("9", "resolve", "x1", "rr1")):
             line.store.fired(line.store.intent(job, "", stage, coworker=agent), run)
             self.w.runs[run] = {"status": "running"}
         line.store.set_many("plan:7", (("state", "reviewing"), ("agent", "p1"), ("copy", "1"), ("run", "pr1"), ("lens", "0"), ("started", "2026-11-23T00:00:00Z")))
@@ -484,15 +503,15 @@ class Controls(Pair):
         self.tick(3)
         self.assertEqual((ended(), len(self.w.sends)), (["cancelled"] * 6, 0))
 
-    def test_an_off_connection_is_never_fired_and_its_work_goes_to_a_coworker_on_an_enabled_one(self):
+    def test_an_off_connection_is_never_fired_and_its_coworker_uses_the_remaining_enabled_one(self):
         self.w.issues.append(issue(6, "Six"))
         self.w.open_numbers.add(6)
         self.run_on({"b1": "c1", "b2": "c2", "r1": "c2", "r2": "c2"}, off=["c1"])
         self.d = self.new()
         self.control("RUNNING")
         self.tick(4)
-        self.assertEqual([a for a, _, _ in self.w.sends], ["b2"])
-        self.assertNotIn("connectionId", self.w.send_args[-1])
+        self.assertEqual([a for a, _, _ in self.w.sends], ["b1"])
+        self.assertEqual((self.w.send_args[-1]["connectionId"], self.w.send_args[-1]["model"]), ("c2", "claude-default"))
         self.assertEqual(self.w.reports[-1]["providers"]["off"], ["c1"])
 
     def test_with_every_connection_off_jobs_wait_for_an_enabled_provider(self):
@@ -515,7 +534,13 @@ class Controls(Pair):
         self.assertEqual((self.state(), len(self.w.sends)), ("building", 1))
         self.assertEqual(self.w.send_args[-1]["connectionId"], "opus")
         self.assertIn(self.w.send_args[-1]["agentId"], ("b1", "b2"))
-        self.assertTrue(any("on default opus, its own connection is off" in line for line in self.lines_said("on default")))
+        self.assertEqual(self.w.send_args[-1]["model"], "claude-default")
+
+    def test_slash_qualified_model_fires_once_on_its_advertising_connection(self):
+        self.failing_over(inventory=[{"id": "router", "provider": "openrouter", "connected": True,
+                                      "credentialRejected": False, "models": ["vendor/model-v1"]}])
+        self.tick(3)
+        self.assertEqual([(a["connectionId"], a["model"]) for a in self.w.send_args], [("router", "vendor/model-v1")])
 
     def test_with_the_default_off_too_the_work_waits_and_nothing_is_sent(self):
         self.failing_over(off=["95h6", "opus"])
@@ -525,7 +550,7 @@ class Controls(Pair):
     def test_a_default_that_is_not_connected_is_never_used(self):
         self.failing_over(down=["opus"])
         self.assertEqual((self.w.sends, self.state()), ([], "queued"))
-        self.assertEqual(self.d.lines["o/r"].store.get_job("5")["wait_reason"], "no enabled provider")
+        self.assertEqual(self.d.lines["o/r"].store.get_job("5")["wait_reason"], "no working provider")
 
     def recovers_once(self, why, fix, pinned="opus"):
         self.assertEqual((self.w.sends, self.state()), ([], "queued"))
@@ -553,16 +578,17 @@ class Controls(Pair):
         self.d = self.new()
         self.control("RUNNING")
         self.tick(4)
-        self.recovers_once(D.NO_PROVIDER, self.down.clear, pinned=None)
+        self.recovers_once(D.NO_WORKING_PROVIDER, self.down.clear)
 
-    def test_a_route_the_engine_refuses_four_times_holds_the_work_and_launches_once_when_it_can_run(self):
+    def test_a_legacy_definite_refusal_holds_the_work_until_the_route_changes(self):
+        self.cfg["builders"] = self.cfg["builders"][:1]
         refusing, refused = [True], []
         why = {"error": "The coworker could not be reached: 503 " + json.dumps({"error": "No connection can run this coworker now: opus cannot run "
                "claude-opus-5-5, and the default picked under Providers cannot either. It runs once one of them is connected again."})}
 
         def opener(req, timeout):
             refused.append(json.loads(req.data)["params"]["arguments"]["agentId"])
-            return io.BytesIO(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps(why)}], "isError": True}}).encode())
+            return io.BytesIO(json.dumps({"jsonrpc": "2.0", "id": json.loads(req.data)["id"], "result": {"content": [{"type": "text", "text": json.dumps(why)}], "isError": True}}).encode())
 
         engine = D.make_account("https://acct.example/mcp", "k", opener)
         self.run_on({"b1": "95h6", "b2": "95h6", "r1": "95h6", "r2": "95h6"}, off=["95h6"], default="opus")
@@ -570,16 +596,77 @@ class Controls(Pair):
         self.w.account = lambda tool, args, **kw: engine(tool, args) if tool == "send_message" and refusing else listed(tool, args, **kw)
         self.d = self.new()
         self.control("RUNNING")
-        for _ in range(40):
-            if len(refused) >= 4:
-                break
+        for _ in range(6):
             self.tick()
             self.w.clock += 300
+        self.assertEqual((len(refused), self.state()), (1, "queued"))
         refusing.clear()
+        self.answer["providers"] = {"off": ["95h6", "opus"], "by": "rob", "at": D.iso(self.w.clock)}
+        self.tick()
+        self.answer["providers"] = {"off": ["95h6"], "by": "rob", "at": D.iso(self.w.clock + 1)}
         self.tick(4)
-        self.assertEqual((len(refused), self.state(), [a.get("connectionId") for a in self.w.send_args]), (4, "building", ["opus"]))
+        self.assertEqual((len(refused), self.state(), [a.get("connectionId") for a in self.w.send_args]), (1, "building", ["opus"]))
         self.assertFalse(self.d.lines["o/r"].store.retries("5", "transient"))
         self.tick(4)
+        self.assertEqual(len(self.w.sends), 1)
+
+    def test_definite_refusals_exhaust_routes_and_recover_only_after_inventory_changes(self):
+        self.cfg["builders"] = self.cfg["builders"][:1]
+        inventory = [{"id": c, "provider": "codex", "connected": True, "credentialRejected": False, "models": ["gpt-a"]}
+                     for c in ("opus", "reserve")]
+        self.run_on({"b1": None}, default="opus", inventory=inventory)
+        listed, refused = self.w.account, []
+        reply = {"result": {"content": [{"type": "text", "text": json.dumps({"code": "no_usable_connection"})}], "isError": True}}
+        engine = D.make_account("https://acct.example/mcp", "synthetic", lambda req, timeout: io.BytesIO(json.dumps(dict(reply, jsonrpc="2.0", id=json.loads(req.data)["id"])).encode()))
+
+        def account(tool, args, **kw):
+            if tool == "send_message" and args.get("connectionId") != "new":
+                refused.append((args.get("connectionId"), args.get("model")))
+                return engine(tool, args)
+            return listed(tool, args, **kw)
+
+        self.w.account = account
+        self.d = self.new()
+        self.control("RUNNING")
+        for _ in range(6):
+            self.w.clock += 300
+            self.tick()
+        self.assertEqual((refused, self.state(), len(self.w.sends)), ([("opus", "gpt-a"), ("reserve", "gpt-a")], "queued", 0))
+        line = self.d.lines["o/r"]
+        self.assertEqual(line.store.get_job("5")["wait_reason"], "no working provider")
+        self.assertFalse(line.store.retries("5", "transient"))
+        self.d.close()
+        self.d = self.new()
+        self.w.clock += 300
+        self.tick(3)
+        self.assertEqual(len(refused), 2)
+        inventory.append({"id": "new", "provider": "codex", "connected": True, "credentialRejected": False, "models": ["gpt-new"]})
+        inventory[0]["connected"] = inventory[1]["connected"] = False
+        self.tick(5)
+        self.assertEqual((self.state(), len(self.w.sends)), ("building", 1))
+        self.assertEqual((self.w.send_args[-1]["connectionId"], self.w.send_args[-1]["model"]), ("new", "gpt-new"))
+
+    def test_route_change_never_replays_an_unacknowledged_send(self):
+        self.run_on({"b1": "c1", "b2": "c1"}, default="c2")
+        self.d = self.new()
+        self.control("RUNNING")
+        self.w.cut_off_next_send = self.w.hide_runs = True
+        self.tick(3)
+        self.answer["providers"] = {"off": ["c1"], "by": "rob", "at": D.iso(self.w.clock)}
+        self.d.close()
+        self.d = self.new()
+        for _ in range(8):
+            self.w.clock += 300
+            self.tick()
+        self.assertEqual((self.state(), len(self.w.sends)), ("building", 1))
+        self.w.hide_runs = False
+        self.tick(2)
+        line = self.d.lines["o/r"]
+        job = line.store.get_job("5")
+        self.assertEqual((job["run"], job["sending"]), (None, "build"))
+        line.store.fired(job["fire_id"], "run1")
+        self.tick(2)
+        self.assertEqual(self.d.lines["o/r"].store.get_job("5")["run"], "run1")
         self.assertEqual(len(self.w.sends), 1)
 
     def test_an_off_coworker_is_never_sent_by_a_replan_a_resend_or_a_direct_send(self):
@@ -603,6 +690,26 @@ class Controls(Pair):
         self.failing_over(off=[], down=["95h6"])
         self.assertEqual((self.state(), len(self.w.sends), self.w.send_args[-1]["connectionId"]), ("building", 1, "opus"))
 
+    def test_dispatch_binds_the_deterministic_working_third_connection_and_its_model(self):
+        inventory = [
+            {"id": "z-works", "provider": "codex", "connected": True, "models": ["gpt-other"]},
+            {"id": "0-unknown", "provider": "codex", "models": ["gpt-unknown"]},
+            {"id": "1-disconnected", "provider": "codex", "connected": False, "models": ["gpt-disconnected"]},
+            {"id": "2-revoked", "provider": "codex", "connected": True, "revoked": True, "models": ["gpt-revoked"]},
+            {"id": "3-no-wire-model", "provider": "opencode", "connected": True, "models": ["go//example"]},
+            {"id": "4-disabled", "provider": "codex", "connected": True, "enabled": False, "models": ["gpt-disabled"]},
+            {"id": "a-works", "provider": "codex", "connected": True, "models": ["gpt-z", "gpt-a"]},
+            {"id": "95h6", "provider": "claude", "connected": True, "models": ["claude-default"]},
+            {"id": "opus", "provider": "claude", "connected": True, "isDefault": True, "models": ["claude-default"]},
+        ]
+        self.failing_over(off=["95h6", "opus"], inventory=[dict(row, credentialRejected=False) for row in inventory])
+        self.assertEqual((self.state(), len(self.w.sends)), ("building", 1))
+        self.assertEqual((self.w.send_args[-1]["connectionId"], self.w.send_args[-1]["model"]), ("a-works", "gpt-a"))
+        self.assertNotIn("thinkingLevel", self.w.send_args[-1])
+        self.assertIn(("queued", "building"), [(t["from_state"], t["to_state"]) for t in self.d.lines["o/r"].store.transitions_of("5")])
+        self.tick(4)
+        self.assertEqual(len(self.w.sends), 1)
+
     def test_once_the_default_is_on_again_the_waiting_work_is_sent_once(self):
         self.failing_over(off=["95h6", "opus"])
         self.answer["providers"] = {"off": ["95h6"], "by": "rob", "at": D.iso(self.w.clock)}
@@ -610,6 +717,35 @@ class Controls(Pair):
         self.assertEqual((self.state(), len(self.w.sends), self.w.send_args[-1]["connectionId"]), ("building", 1, "opus"))
         self.tick(4)
         self.assertEqual(len(self.w.sends), 1)
+
+
+    def test_own_binding_wins_over_default_and_config_changes_do_not_replace_the_accepted_run(self):
+        self.run_on({"b1": "z-own", "b2": "z-own"}, default="a-default")
+        self.d = self.new()
+        self.control("RUNNING")
+        self.tick(4)
+        self.assertEqual((self.w.send_args[-1]["connectionId"], self.w.send_args[-1]["model"]), ("z-own", "claude-default"))
+        self.answer["providers"] = {"off": ["z-own"], "by": "rob", "at": D.iso(self.w.clock)}
+        self.tick(4)
+        j = self.d.lines["o/r"].store.get_job("5")
+        self.assertEqual((j["state"], j["run"], j["route_connection"], len(self.w.sends)), ("building", "run1", "z-own", 1))
+
+
+    def test_rejected_and_unreported_credentials_wait_until_inventory_confirms_repair(self):
+        inventory = [
+            {"id": "own", "provider": "claude", "connected": True, "credentialRejected": True, "models": ["claude-default"]},
+            {"id": "default", "provider": "claude", "connected": True, "models": ["claude-default"]},
+        ]
+        self.run_on({"b1": "own", "b2": "own"}, default="default", inventory=inventory)
+        self.d = self.new()
+        self.control("RUNNING")
+        self.tick(4)
+        self.assertEqual((self.state(), len(self.w.sends)), ("queued", 0))
+        self.assertEqual(self.d.lines["o/r"].store.get_job("5")["wait_reason"], "no working provider")
+        inventory[1]["credentialRejected"] = False
+        self.tick(4)
+        self.assertEqual((self.state(), len(self.w.sends)), ("building", 1))
+        self.assertEqual((self.w.send_args[0]["connectionId"], self.w.send_args[0]["model"]), ("default", "claude-default"))
 
 
 class WorkOrders(Pair):
@@ -684,6 +820,61 @@ class OrderRules(Pair):
         self.tick(3)
         self.assertEqual(self.order_jobs(), [(5, "building")])
 
+    def test_new_order_retakes_returned_dependency_job_after_its_blocker_completes(self):
+        self.w.issue(5)["body"] = ready(deps="#7")
+        self.ready_order("issue", [5])
+        self.tick(3)
+        store = self.d.lines["o/r"].store
+        old = store.get_job("5")
+        self.assertEqual((old["state"], old["waiting"]), ("waiting", [7]))
+        store.put_job("5", "returned", dict(old, state="returned", reason="issue closed or the factory label removed",
+                                          ended_at=D.iso(self.w.clock), relabelled=True, commented=True))
+        self.w.open_numbers.remove(7)
+        self.tick(2)
+        self.assertEqual(self.state(), "returned")
+        self.w.unlabelled.add(5)
+        self.w.issue(5)["state"] = "CLOSED"
+        self.w.clock += 1
+        self.order("issue", [5])
+        self.tick(3)
+        self.assertEqual(self.w.reports[-1]["work_order"]["done"], [5])
+        self.w.issue(5)["state"] = "OPEN"
+        self.w.open_numbers.add(5)
+        self.w.clock += 1
+        self.order("issue", [5])
+        self.tick(4)
+        self.assertEqual((self.state(), store.get_job("5").get("take", 1), len(self.w.sends)), ("building", 2, 1))
+        self.assertTrue(any(t["from_state"] == "returned" and t["to_state"] == "queued" for t in store.transitions_of("5")))
+
+    def test_same_order_does_not_retake_a_reopened_returned_blocker(self):
+        self.w.issue(5)["body"] = ready(deps="#9")
+        self.w.issues.append(issue(9, deps="#10"))
+        self.w.open_numbers.add(9)
+        self.w.unlabelled.add(9)
+        self.ready_order("issue", [5])
+        self.tick(2)
+        line = self.d.lines["o/r"]
+        store = line.store
+        self.assertEqual(store.get_job("5")["order_blockers"], [9])
+        store.put_job("9", "returned", dict(issue=9, title="Dependency", body=self.w.issue(9)["body"],
+                                            state="returned", take=1, round=1, worker="coder", relabelled=True,
+                                            commented=True, reason=line.withdrawal_reason(), ended_at=D.iso(self.w.clock)))
+        self.w.issue(9)["state"] = "CLOSED"
+        self.w.open_numbers.remove(9)
+        self.d.apply_controls()
+        self.assertEqual(line.work["issues"], [9])
+        self.assertEqual(line.order_issues([]), [])
+        order_id = self.d.order()["id"]
+        self.assertEqual(store.get_all("9")["returned_closed_order"], order_id)
+
+        self.w.issue(9)["state"] = "OPEN"
+        self.w.open_numbers.add(9)
+        self.w.clock += D.ORDER_VIEW_S
+        self.tick(3)
+        self.assertEqual(self.d.order()["id"], order_id)
+        self.assertEqual((self.state(9), store.get_job("9").get("take", 1), len(self.w.sends)), ("returned", 1, 0))
+        self.assertEqual(self.state(5), "waiting")
+
     def test_both_stops_cancel_the_work_order(self):
         self.ready_order("all_issues", [5])
         self.tick(2)
@@ -699,6 +890,56 @@ class OrderRules(Pair):
     def control(self, state):
         self.clicks = getattr(self, "clicks", 0) + 1
         self.answer["control"] = {"state": state, "by": "rob", "at": D.iso(self.w.clock + self.clicks)}
+
+    def stop_readd_start(self, stop, stage):
+        self.ready_order("all_issues", [5])
+        self.tick(2)
+        self.control(stop)
+        self.tick(2)
+        if stop == "DRAINING":
+            self.w.finish("b1", PR_LINE)
+            self.tick()
+        self.assertEqual((self.order_jobs(), self.d.read("control", {})["state"]), ([(5, "cancelled")], "STOPPED"))
+        churn = lambda: (len(self.lines_said("#5 queued")), len(self.lines_said("#5 cancelled: the factory was stopped")))
+        before, sends = churn(), len(self.w.sends)
+        self.order("all_issues", [5])
+        self.tick(3)
+        self.assertEqual((churn(), len(self.w.sends), self.order_jobs()), (before, sends, [(5, "cancelled")]))
+        self.control("RUNNING")
+        self.tick(4)
+        wo = self.w.reports[-1]["work_order"]
+        self.assertEqual((wo["current"], wo["done"], wo["wait"]), (5, [], None))
+        self.assertEqual((len(self.w.sends), self.order_jobs(), self.d.lines["o/r"].store.get_job("5")["takes"]), (sends + 1, [(5, stage)], 1))
+
+    def test_after_a_hard_stop_a_re_added_issue_is_taken_once_on_start(self):
+        self.stop_readd_start("STOPPED", "building")
+
+    def test_after_a_normal_stop_a_re_added_issue_is_taken_once_on_start(self):
+        self.stop_readd_start("DRAINING", "reviewing")
+
+    def test_order_parks_waiter_runs_dead_dependencies_first_and_resumes(self):
+        self.w.issue(5)["body"] = ready(deps="#9")
+        self.w.issues.extend([issue(4), issue(9, deps="#10"), issue(10)])
+        self.w.open_numbers.update([4, 5, 9, 10])
+        self.w.unlabelled.update([9, 10])
+        self.ready_order("all_issues", [5, 4])
+        line = self.d.lines["o/r"]
+        for n, state, why in ((9, "blocked", "dependency #10 ended rejected"), (10, "rejected", "review failed")):
+            line.store.put_job(str(n), state, dict(issue=n, title="Dependency", body=self.w.issue(n)["body"],
+                                                  state=state, round=1, worker="coder", reason=why, relabelled=True))
+        for n in (10, 9):
+            self.tick(5)
+            self.assertEqual((self.state(5), self.state(n), self.d.work()["issues"]), ("waiting", "building", [n]))
+            self.assertIsNone(line.store.get_job("4"))
+            self.assertEqual(line.store.get_job(str(n))["take"], 2)
+            self.w.open_numbers.remove(n)
+            self.w.issue(n)["state"] = "CLOSED"
+            blocker = line.store.get_job(str(n))
+            line.store.put_job(str(n), "merged", dict(blocker, state="merged", relabelled=True, commented=True))
+        self.tick(3)
+        self.assertEqual(self.state(5), "building")
+        self.assertIsNone(line.store.get_job("4"))
+        self.assertTrue(any(t["from_state"] == "waiting" and t["to_state"] == "queued" for t in line.store.transitions_of("5")))
 
     def test_a_failed_job_halts_the_sequence_until_the_owner_retries_or_skips_it(self):
         self.w.issues.append(issue(6, "Six"))
@@ -760,6 +1001,39 @@ class OrderRules(Pair):
             self.w.clock += 30
             line.order_issues([])
         self.assertEqual((first, views() - first), (3, 0))
+
+    def test_clearing_the_queue_cancels_only_pending_jobs_and_they_stay_out_of_the_next_intake(self):
+        for n in (6, 7, 8):
+            self.w.issues.append(issue(n, "N%d" % n))
+            self.w.open_numbers.add(n)
+        self.ready_order("all_issues", [5, 6, 7])
+        self.tick(3)
+        line = self.d.lines["o/r"]
+        five = line.store.get_job("5")
+        for n, state, extra in ((6, "queued", {}), (7, "waiting", {}), (8, "queued", {"sending": "build"})):
+            line.store.put_job(str(n), state, dict(five, issue=n, title="N%d" % n, state=state, run=None, agent=None, **dict({"sending": None}, **extra)))
+        self.answer["queue_clear"] = {"id": "qc-1", "repo": "o/r", "issues": [5, 6, 7, 8, 9], "by": "rob", "at": D.iso(self.w.clock)}
+        sends = len(self.w.sends)
+        self.tick(4)
+        self.assertEqual(self.order_jobs(), [(5, "building"), (6, "cancelled"), (7, "cancelled"), (8, "queued")])
+        self.assertEqual({k: self.w.reports[-1]["queue_clear"][k] for k in ("cleared", "kept")}, {"cleared": [6, 7], "kept": [5, 8, 9]})
+        self.assertEqual((self.w.reports[-1]["work_order"]["skipped"], len(self.w.sends) - sends), ([6, 7], 0))
+        self.assertEqual(len(self.lines_said("queue cleared in o/r")), 1)
+        report = lambda: {k: self.w.reports[-1]["queue_clear"][k] for k in ("id", "outcome", "cleared", "kept")}
+        self.assertEqual(report(), {"id": "qc-1", "outcome": "cleared", "cleared": [6, 7], "kept": [5, 8, 9]})
+        self.w.clock += 1
+        self.answer["queue_clear"] = {"id": "qc-2", "repo": "o/x", "issues": [8], "by": "rob", "at": D.iso(self.w.clock)}
+        self.tick(2)
+        self.assertEqual(report(), {"id": "qc-2", "outcome": "wrong_project", "cleared": [], "kept": []})
+        self.w.clock += 1
+        self.answer["queue_clear"] = {"id": "qc-3", "repo": "o/r", "issues": [8], "by": "rob", "at": D.iso(self.w.clock)}
+        self.w.clock += 91
+        self.tick(2)
+        self.assertEqual(report(), {"id": "qc-3", "outcome": "expired", "cleared": [], "kept": []})
+        jobs = self.order_jobs()
+        self.answer["queue_clear"] = {"id": "qc-4", "repo": "o/r", "issues": [8], "by": "rob", "at": D.iso(self.w.clock - 100)}
+        self.tick(2)
+        self.assertEqual((report()["id"], self.order_jobs()), ("qc-3", jobs))
 
 class Seats(unittest.TestCase):
     def test_the_pool_caps_all_stations_together_and_each_station_stays_within_its_seats(self):
@@ -901,7 +1175,7 @@ class Report(Pair):
             for k in range(12):
                 fid = store.intent(str(n), "", "build", coworker="B1")
                 store.fired(fid, "run-%d-%d-%s" % (n, k, "a" * 40))
-                store.close_run("run-%d-%d-%s" % (n, k, "a" * 40), "done", tokens_in=1, tokens_out=1)
+                store.close_fire(fid, "run-%d-%d-%s" % (n, k, "a" * 40), "done", tokens_in=1, tokens_out=1)
         self.d.repos = ["special-place-ai-heaven/repo-%03d-%s" % (i, "q" * 150) for i in range(300)]
         self.d.repos_at = self.w.clock
         line = {"name": "n" * 40, "ok": False, "why": "y" * 500}

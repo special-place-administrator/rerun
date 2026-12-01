@@ -27,6 +27,7 @@ import {
     getSkill as engineGetSkill,
     getTrigger as engineGetTrigger,
     importSkill as engineImportSkill,
+    listAccountConnections as engineListAccountConnections,
     listConnections as engineListConnections,
     listDbTables as engineListDbTables,
     listRuns as engineListRuns,
@@ -593,7 +594,7 @@ export async function dispatchAccountTool(actor: Actor, name: string, args: Reco
         }
 
         case 'list_ai_connections': {
-            const { connections, default: workspaceDefault } = await engineListConnections(await getWorkspaceConnection(workspaceId))
+            const { connections, default: workspaceDefault } = await engineListAccountConnections(await getWorkspaceConnection(workspaceId))
             return {
                 default: workspaceDefault ? { ...workspaceDefault, connectionName: connections.find(connection => connection.id === workspaceDefault.connectionId)?.name ?? null } : null,
                 connections: connections.map(connection => ({
@@ -602,6 +603,7 @@ export async function dispatchAccountTool(actor: Actor, name: string, args: Reco
                     provider: connection.provider,
                     models: connectionModels(connection),
                     connected: connection.connected,
+                    credentialRejected: connection.credentialRejected,
                     isDefault: effectiveDefault(workspaceDefault ?? null).connectionId === connection.id,
                     planLimits: connection.planLimits ? { windows: connection.planLimits.windows, readAt: connection.planLimits.capturedAt } : null,
                     signIn: connection.signIn ? { minutesLeft: connection.signIn.minutesLeft, renewalDue: connection.signIn.renewalDue } : null,
@@ -904,8 +906,8 @@ export async function dispatchAccountTool(actor: Actor, name: string, args: Reco
 
             let model: string | undefined
             if (args.model !== undefined) {
-                if (typeof args.model !== 'string' || args.model.length < 1 || args.model.length > 100 || !/^[a-z0-9][a-z0-9.-]*$/.test(args.model)) {
-                    throw new Error('invalid_run_model: model must be 1 to 100 characters of lowercase letters, digits, dots and hyphens, starting with a letter or digit')
+                if (typeof args.model !== 'string' || args.model.length > 100 || !/^[a-z0-9][a-z0-9.-]*(?:\/[a-z0-9][a-z0-9.-]*)?$/.test(args.model)) {
+                    throw new Error('invalid_run_model: model must have the form model or vendor/model, up to 100 characters; each part starts with a lowercase letter or digit and may contain dots and hyphens')
                 }
                 model = args.model
             }

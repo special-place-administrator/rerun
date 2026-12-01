@@ -45,7 +45,7 @@ class TierFloor(Base):
         self.seed(5, 2)
         self.tick()
         self.assertTrue(self.args)
-        self.assertNotIn("model", self.args[0])
+        self.assertEqual(self.args[0]["model"], "claude-default")
         self.assertNotIn("thinkingLevel", self.args[0])
         self.assertIn("tier models off", self.out.getvalue())
 

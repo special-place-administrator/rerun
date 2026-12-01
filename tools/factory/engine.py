@@ -5,6 +5,15 @@ KEY_ENV, URL_ENV = "RERUN_DEV_ENGINE_KEY", "RERUN_DEV_ENGINE_URL"
 TIMEOUT_S = 30
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def direct_opener():
+    return urllib.request.build_opener(NoRedirect).open
+
+
 class EngineError(Exception):
     pass
 
@@ -17,14 +26,14 @@ def _scrub(path):
 
 
 class Engine:
-    def __init__(self, base_url=None, key=None, urlopen=urllib.request.urlopen, timeout=TIMEOUT_S):
+    def __init__(self, base_url=None, key=None, urlopen=None, timeout=TIMEOUT_S):
         self.base = (base_url or os.environ.get(URL_ENV) or "").rstrip("/")
         self._key = key if key is not None else os.environ.get(KEY_ENV, "")
         if not self.base:
             raise EngineError("%s is not set" % URL_ENV)
         if not self._key:
             raise EngineError("%s is not set" % KEY_ENV)
-        self._urlopen, self._timeout = urlopen, timeout
+        self._urlopen, self._timeout = urlopen or direct_opener(), timeout
         self.last_status = 0
 
     def __repr__(self):
@@ -39,7 +48,12 @@ class Engine:
         try:
             req = urllib.request.Request(url, data=data, method=method, headers=headers)
             with self._urlopen(req, timeout=self._timeout) as r:
-                code, raw = r.status, r.read()
+                code = r.status
+                if not 200 <= code < 300 or (hasattr(r, 'geturl') and r.geturl() != url):
+                    raise EngineError('indirect or unsuccessful engine response for %s' % _scrub(path))
+                raw = r.read()
+        except EngineError:
+            raise
         except urllib.error.HTTPError as e:
             e.close()
             raise EngineError("engine answered HTTP %d for %s %s" % (e.code, method, _scrub(path))) from None
@@ -86,6 +100,12 @@ class Engine:
         if not isinstance(steps, list):
             raise EngineError("engine answered without a steps list")
         return steps
+
+    def session_messages(self, agent_id, session_id):
+        rows = self._call('GET', '/agents/%s/sessions/%s/messages' % (_q(agent_id), _q(session_id))).get('messages')
+        if not isinstance(rows, list):
+            raise EngineError('engine answered without a message list')
+        return rows
 
     def cancel(self, agent_id, run_id):
         return self._call("POST", self._run_path(agent_id, run_id) + "/cancel").get("ok") is True

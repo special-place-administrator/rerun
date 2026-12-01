@@ -50,6 +50,10 @@ class Cut(Base):
         for k, v in (("state", state), ("agent", agent), ("copy", "1"), ("started", "1970-01-01T00:16:40Z"),
                      ("run", run), ("why", ""), ("title", "Fix x")):
             self.store.set(job, k, v)
+        stage = planning.STAGES[state]
+        fire = self.store.intent(job, '', stage, coworker=agent, at='1970-01-01T00:16:40Z', agent_id=agent)
+        self.store.fired(fire, run)
+        self.store.set(job, 'fire', fire)
         self.w.runs[run] = {"status": "running"}
         self.w.order.append((run, agent))
         self.w.sent_at[run] = 1000.0

@@ -88,6 +88,15 @@ class DeadDeps(Base):
         self.assertEqual(self.data()["dead"], [[7, "returned"]])
         self.assertEqual(len(self.w.issue(5)["comments"]), 1)
 
+    def test_a_waiter_on_a_failed_job_is_not_commented(self):
+        self.w.issues = [issue(5, "#7")]
+        self.ended(7, "failed")
+        self.w.open_numbers.add(7)
+        self.tick(2)
+        self.assertEqual(self.state(), "waiting")
+        self.assertEqual(self.data()["dead"], [[7, "failed"]])
+        self.assertEqual(self.w.issue(5)["comments"], [])
+
     def test_an_open_issue_without_a_job_or_the_label_is_named_and_not_commented(self):
         self.w.issues = [issue(5, "#7")]
         self.tick()

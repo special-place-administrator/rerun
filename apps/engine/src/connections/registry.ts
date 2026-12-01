@@ -4,15 +4,20 @@ import { isPathSegment } from '../config/paths.js'
 import { connectionExists, listConnectionIds, loadConnectionFromDisk } from './loader.js'
 import type { LoadedConnection } from './types.js'
 
-const cache = new Map<string, LoadedConnection>()
+const cache = new Map<string, Promise<LoadedConnection>>()
 
 export async function getConnection(id: string): Promise<LoadedConnection> {
     const cached = cache.get(id)
     if (cached) return cached
     if (!connectionExists(id)) throw notFound('connection')
-    const connection = await loadConnectionFromDisk(id)
-    cache.set(id, connection)
-    return connection
+    const loading = loadConnectionFromDisk(id)
+    cache.set(id, loading)
+    try {
+        return await loading
+    } catch (error) {
+        if (cache.get(id) === loading) cache.delete(id)
+        throw error
+    }
 }
 
 export async function findConnection(id: string | null | undefined): Promise<LoadedConnection | null> {

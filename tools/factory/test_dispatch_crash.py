@@ -53,7 +53,7 @@ class Crash(Base):
       self.assertIn("reconcile: OSError", self.out.getvalue())
       self.assertEqual(self.state(), "building")
 
-  def test_recovers_or_requeues_job_left_in_sending_without_run_id_after_crash(self):
+  def test_recovers_or_reserves_job_left_in_sending_without_run_id_after_crash(self):
       self.d = self.new()
       ts = iso(self.w.clock)
       fid_a = self.d.store.intent("5", "", "build", coworker="B1", at=ts)
@@ -63,6 +63,10 @@ class Crash(Base):
       self.w.order.append(("r_adopt", "b1"))
       self.w.sent_at["r_adopt"] = self.w.clock
       self.tick()
+      j_a = self.d.store.get_job("5")
+      self.assertEqual((j_a["run"], j_a["sending"]), (None, "build"))
+      self.d.store.fired(fid_a, "r_adopt")
+      self.tick(fresh=True)
       j_a = self.d.store.get_job("5")
       self.assertEqual((j_a["state"], j_a["run"], j_a["sending"]), ("building", "r_adopt", None))
       self.assertEqual(self.w.rows("SELECT status, run_id FROM fires WHERE id=?", fid_a), [("running", "r_adopt")])
@@ -75,8 +79,8 @@ class Crash(Base):
       j_b = self.d.store.get_job("6")
       self.d.finished_run(j_b)
       j_b = self.d.store.get_job("6")
-      self.assertEqual((j_b["state"], j_b["sending"]), ("queued", None))
-      self.assertEqual(self.w.rows("SELECT status FROM fires WHERE id=?", fid_b), [("lost",)])
+      self.assertEqual((j_b["state"], j_b["sending"]), ("building", "build"))
+      self.assertEqual(self.w.rows("SELECT status FROM fires WHERE id=?", fid_b), [("intent",)])
       self.assertFalse(j_b.get("errors"))
 
 

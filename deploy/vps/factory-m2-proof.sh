@@ -26,7 +26,9 @@ step "1/8 development engine key (kept if it exists)"
 step "2/8 start the development engine, the stub model and the runner"
 try $ENGINE up -d
 try $STUB up -d
-try $RUNNER up -d
+$RUNNER stop factory-runner || exit 1
+$RUNNER run --rm --no-deps --build factory-runner python3 -I /app/runner_loop.py migrate-ledger || exit 1
+$RUNNER up -d || exit 1
 engine_up
 
 step "3/8 set up the development engine (safe to repeat)"

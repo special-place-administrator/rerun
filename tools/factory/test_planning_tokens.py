@@ -22,7 +22,7 @@ class TokensFirst(unittest.TestCase):
     def test_a_parked_issue_keeps_its_park_under_a_replan_label(self):
         saved = list(T.BACKLOG)
         self.addCleanup(T.BACKLOG.__setitem__, slice(None), saved)
-        r = R.rig(["P0", planning.REPLAN, "factory-paused", planning.TOKENS], "blocked")
+        r = R.rig(self, ["P0", planning.REPLAN, "factory-paused", planning.TOKENS], "blocked")
         r.station.once(1)
         self.assertEqual(r.sends, [])
         self.assertEqual(R.removed(r), [])
@@ -30,7 +30,7 @@ class TokensFirst(unittest.TestCase):
         self.assertEqual(r.store.get_all("plan:12")["review_round"], "3")
 
     def test_the_backlog_read_covers_more_than_a_hundred_issues(self):
-        r = T.Rig()
+        r = T.Rig(self)
         r.station.once(1)
         listed = r.listed()[0]
         self.assertEqual(listed[listed.index("--limit") + 1], "1000")

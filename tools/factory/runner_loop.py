@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-import argparse, base64, json, os, signal, subprocess, sys, tempfile, threading, time, uuid
+import argparse, base64, hashlib, json, math, os, signal, subprocess, sys, tempfile, threading, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import applypatch as AP, batch as BT, checkout as CO, engine as E, evidence as EV, factory as F, ghclient as GH, intake as IN, limits as L, roster, publish as PB, followups as FU, readyq as RQ, repo_events as RE, store as S, testrun as TR, trigger as T, wake
-from publish import body as pr_body
+from evidence import produced
+from testrun import Unavailable
+from checkout import UnverifiedCheckout
+import publication as PUB
 
 POLL_S = 30
 REPO_OVERLAP_S = 300
@@ -15,7 +18,20 @@ def log(msg):
     print("runner: " + msg, flush=True)
 
 def store_path(cfg):
-    return cfg.get("store_file") or os.path.join(os.environ.get("FACTORY_DATA_DIR", "/state"), "ledger.db")
+    return cfg.get("store_file") or os.path.join(os.environ.get("FACTORY_DATA_DIR", "/state"), "ledger", "ledger.db")
+
+def state_root(cfg):
+    path = store_path(cfg)
+    parent = os.path.dirname(path)
+    return os.path.dirname(parent) if path.endswith('/ledger/ledger.db') else parent
+
+def open_store(cfg):
+    path = store_path(cfg)
+    if not path.endswith('/ledger/ledger.db'):
+        return S.Store(path)
+    from ledger_layout import prepare
+    root = state_root(cfg)
+    return S.Store(path, lock_path=os.path.join(root, 'ledger.db.lock'), prepare=lambda: prepare(root))
 
 STATE_NAME = "runner-state.json"
 STUB = {"name": "stub", "provider": "custom", "baseUrl": "http://stub-model:8080/v1", "models": ["stub-fast", "stub-hold"]}
@@ -25,7 +41,7 @@ class NeedsSetup(RuntimeError):
     pass
 
 def state_path(cfg):
-    return cfg.get("state_file") or os.path.join(os.path.dirname(store_path(cfg)), STATE_NAME)
+    return cfg.get("state_file") or os.path.join(state_root(cfg), STATE_NAME)
 
 def read_state(cfg):
     try:
@@ -110,7 +126,7 @@ def iso(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 def inbox_path(cfg):
-    return cfg.get("inbox_dir") or os.path.join(os.path.dirname(store_path(cfg)), INBOX_NAME)
+    return cfg.get("inbox_dir") or os.path.join(state_root(cfg), INBOX_NAME)
 
 def enqueue(inbox, job, stage, chunk="", payload=None):
     os.makedirs(inbox, exist_ok=True)
@@ -149,6 +165,18 @@ def ingest(st, inbox):
         n += 1
     return n
 
+def wire_numbers(value):
+    if isinstance(value, dict):
+        return {k: wire_numbers(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [wire_numbers(v) for v in value]
+    if type(value) in (float, int):
+        if abs(value) > 2**53 - 1 or not math.isfinite(value):
+            raise ValueError('number outside interoperable trigger range')
+        return int(value) if int(value) == value else value
+    return value
+
+
 class ChainFailed(Exception):
     pass
 
@@ -175,29 +203,67 @@ class Runner:
         self.start_queued()
         self.start_ready()
 
-    def _agent(self, f):
-        e = self.by_slug.get(f["slug"])
-        return e["agent"] if e else None
+    @staticmethod
+    def packet_hash(members, payload):
+        binding = [(f['id'], f['job'], f['stage'], f['chunk'], f['agent_id'], f['slug']) for f in members]
+        encoded = json.dumps([binding, payload], sort_keys=True, separators=(',', ':')).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    def members(self, key):
+        return self.st.db.execute('SELECT * FROM fires WHERE dispatch_key=? ORDER BY id', (key,)).fetchall()
+
+    def bind_packet(self, key, payload):
+        digest = self.packet_hash(self.members(key), payload)
+        self.st.db.execute('UPDATE fires SET packet_hash=? WHERE dispatch_key=?', (digest, key))
+        for f in self.members(key):
+            if f['stage'] == 'build':
+                self.st.set(f['job'], 'build-intent:%s' % f['id'], json.dumps(self.build_inputs(f), sort_keys=True))
+
+    def build_inputs(self, f):
+        job, chunk = f['job'], f['chunk']
+        kv, ready = self.st.get_all(job), self.st.get_ready(job, chunk)
+        return dict(repo=kv.get('repo_url'), base=kv.get('base'), target=kv.get('base_branch'),
+                    paths=ready and ready['paths'], test=kv.get('test:' + chunk), title=kv.get('title'))
+
+    def packet_matches(self, members, payload):
+        first = members[0]
+        if not payload or payload.get('factoryReceipt') != first['dispatch_key']:
+            return False
+        if any(f['packet_hash'] is not None for f in members):
+            digest = self.packet_hash(members, payload)
+            return all(f['packet_hash'] == digest for f in members)
+        return ((payload.get('job'), payload.get('stage')) == (first['job'], first['stage']) and
+                payload.get('chunks', [payload.get('chunk', '')]) == [f['chunk'] for f in members])
 
     def resolve_pending(self):
-        for f in self.st.pending():
-            agent = self._agent(f)
-            if not agent:
-                self.st.abandon(f["id"], "no trigger entry for slug")
+        groups = {}
+        for fire in self.st.pending():
+            if fire['dispatch_key'] and fire['agent_id'] and fire['slug']:
+                groups.setdefault(fire['dispatch_key'], []).append(fire)
+        for key, members in groups.items():
+            first = members[0]
+            if any((f['agent_id'], f['slug'], f['job'], f['stage']) !=
+                   (first['agent_id'], first['slug'], first['job'], first['stage']) for f in members):
                 continue
+            agent, slug = first['agent_id'], first['slug']
             try:
-                rows = [T.map_run(r) for r in self.eng.list_runs(agent)]
-            except E.EngineError as e:
-                log("cannot list runs of %s: %s" % (agent, e))
+                rows = (T.map_run(raw) for raw in self.eng.list_runs(agent))
+                matches = set()
+                for row in rows:
+                    if (not row or not row['id'] or not row['session_id'] or row['agent_id'] != agent
+                            or row['trigger_source'] != 'trigger' or row['trigger_slug'] != slug):
+                        continue
+                    payload = T.fire_payload(self.eng.session_messages(agent, row['session_id']), row['session_id'])
+                    if self.packet_matches(members, payload):
+                        matches.add(row['id'])
+            except (E.EngineError, T.TriggerError) as e:
+                log('cannot confirm trigger receipt: %s' % e)
                 continue
-            taken = self.st.known_run_ids()
-            rows = [r for r in rows if r and r["id"] not in taken]
-            what, val = L.resolve_pending(f["intent_at"], f["slug"], rows, self.clock(), self.cfg.get("poll_s", POLL_S))
-            if what == "RUN":
-                self.st.fired(f["id"], val)
-            elif what == "FAILED":
-                self.st.abandon(f["id"], val)
-                log("fire %d abandoned: %s" % (f["id"], val))
+            if len(matches) == 1:
+                rid = matches.pop()
+                with self.st._tx():
+                    for fire in members:
+                        self.st.fired(fire['id'], rid)
 
     def _steps(self, agent, f, row):
         tokens = (row.get("input_tokens") or 0) + (row.get("output_tokens") or 0)
@@ -212,50 +278,89 @@ class Runner:
             ok = False
         return {"last_step_at": last, "tokens": tokens} if ok else {"tokens": tokens}
 
-    def check(self, f):
-        agent = self._agent(f)
-        if not agent:
-            self.st.close_run(f["run_id"], "failed", error="no trigger entry for slug")
+    def run_row(self, f):
+        agent = f['agent_id']
+        if not agent or not f['run_id']:
+            return None
+        row = T.read_run(self.eng, agent, f['run_id'])
+        if (not row or row['id'] != f['run_id'] or row['agent_id'] != agent
+                or row['trigger_slug'] not in (None, f['slug']) or row['trigger_source'] not in (None, 'trigger')
+                or row['status'] not in ('running', 'done', 'error', 'cancelled')):
+            return None
+        collision = self.st.db.execute("SELECT 1 FROM fires WHERE run_id=? AND agent_id=? AND id<>? "
+                                       "AND (dispatch_key IS NULL OR dispatch_key IS NOT ?) LIMIT 1",
+                                       (f['run_id'], agent, f['id'], f['dispatch_key'])).fetchone()
+        if collision:
+            if not f['dispatch_key'] or not row['session_id']:
+                return None
+            payload = T.fire_payload(self.eng.session_messages(agent, row['session_id']), row['session_id'])
+            if not self.packet_matches(self.members(f['dispatch_key']), payload):
+                return None
+        return row
+
+    def check(self, f, expired=False):
+        if not f['slug']:
             return
-        row = T.read_run(self.eng, agent, f["run_id"])
+        if f['stage'] == 'build' and self.recover_publication(f):
+            return
+        agent = f['agent_id']
+        row = self.run_row(f)
+        if row is None:
+            return
         steps = self._steps(agent, f, row) if row and row.get("status") == "running" else None
         what, why = L.run_outcome(row, self.clock(), steps, L.stage_cfg(self.cfg, self.by_slug.get(f["slug"])))
-        tin, tout = (row or {}).get("input_tokens") or 0, (row or {}).get("output_tokens") or 0
+        if expired and row['status'] == 'running':
+            what, why = 'CANCEL', 'lease expired'
+        if what == 'CANCEL':
+            if not self.eng.cancel(agent, f['run_id']):
+                return
+            row = self.run_row(f)
+            if row is None or row['status'] == 'running':
+                return
+            what = 'CANCELLED' if row['status'] == 'cancelled' else L.run_outcome(row, self.clock())[0]
+        elif row['status'] == 'cancelled':
+            what = 'CANCELLED'
+        tin, tout = row.get('input_tokens') or 0, row.get('output_tokens') or 0
         rid = f["run_id"]
         if what == "RUNNING":
             return
         if what == "DONE" and self.lease_closed(f):
-            self.st.close_run(rid, "discarded", iso(self.clock()), tin, tout, "result under a closed lease")
+            self.st.close_fire(f["id"], rid, "discarded", iso(self.clock()), tin, tout, "result under a closed lease")
             log("run %s result discarded: lease of chunk %s closed" % (rid, f["chunk"]))
         elif what == "DONE":
-            if f["stage"] == "build" and f["chunk"] and "published:" + f["chunk"] not in self.st.get_all(f["job"]):
+            build = f['stage'] == 'build'
+            if build and any(type(row.get(k)) is not int or row[k] < 0 for k in ('input_tokens', 'output_tokens')):
+                return
+            if build:
+                f = dict(f, produced=produced(row.get('final_output'), f['dispatch_key'], f['chunk']), usage=[tin, tout])
+            ev = self.evidence(f) if self.evidence else ('NONE' if build else 'OK', '')
+            if not ev or ev[0] != 'OK':
+                return
+            if build:
                 try:
-                    self.finish_build(f)
+                    if not self.finish_build(f, ev[1]):
+                        return
                 except ChainFailed as e:
                     return self.chain_failed(f, str(e), tin, tout)
-            ev = self.evidence(f) if self.evidence else ("OK", "")
-            if ev[0] != "OK":
-                return
             if f["stage"] == "review" and self.issues and isinstance(ev[1], str):
                 self.follow_up(f["job"], ev[1])
-            self.st.close_run(rid, "done", iso(self.clock()), tin, tout)
-        elif what == "CANCEL":
-            self.eng.cancel(agent, rid)
-            self.st.close_run(rid, "cancelled", iso(self.clock()), tin, tout, why)
+            self.st.close_fire(f["id"], rid, "done", iso(self.clock()), tin, tout)
+        elif what == 'CANCELLED':
+            self.st.close_fire(f["id"], rid, "cancelled", iso(self.clock()), tin, tout, why)
             log(why)
         elif what in ("REFIRE_ONCE", "RESTARTED"):
             n = self.st.refires(f["job"], f["chunk"], f["stage"])
             ok = (n < 1) if what == "REFIRE_ONCE" else L.restart(n)[0] == "REFIRE"
             err = why or L.RESTARTED
             if ok:
-                self.st.close_run(rid, "error", iso(self.clock()), tin, tout, err)
+                self.st.close_fire(f["id"], rid, "error", iso(self.clock()), tin, tout, err)
                 self.requeue(f)
                 log("run %s ended in error, stage %s queued again once" % (rid, f["stage"]))
             else:
-                self.st.close_run(rid, "failed", iso(self.clock()), tin, tout, err)
+                self.st.close_fire(f["id"], rid, "failed", iso(self.clock()), tin, tout, err)
                 log("run %s failed: refire already used" % rid)
         else:
-            self.st.close_run(rid, "failed", iso(self.clock()), tin, tout, why)
+            self.st.close_fire(f["id"], rid, "failed", iso(self.clock()), tin, tout, why)
 
     def follow_up(self, job, verdict):
         kv = self.st.get_all(job)
@@ -268,64 +373,107 @@ class Runner:
 
     def chain_failed(self, f, why, tin, tout):
         what, note = L.failure(self.st.attempts(f["job"], f["chunk"]), self.cfg, why)
-        self.st.close_run(f["run_id"], "error" if what == "RETRY" else "failed", iso(self.clock()), tin, tout, note or why)
+        self.st.close_fire(f["id"], f["run_id"], "error" if what == "RETRY" else "failed", iso(self.clock()), tin, tout, note or why)
         if what == "RETRY":
             return self.requeue(f)
         self.st.set_ready_state(f["job"], f["chunk"], "needs_boss")
         log("chunk %s of job %s escalated: %s" % (f["chunk"], f["job"], note))
 
-    def finish_build(self, f):
-        job, chunk = f["job"], f["chunk"]
-        kv, paths = self.st.get_all(job), self.st.get_ready(job, chunk)["paths"]
-        if "repo_url" not in kv:
-            return log("chunk %s: job %s has no repo_url, nothing to publish" % (chunk, job))
-        d = self.cfg.get("work_dir") or os.path.join(os.path.dirname(store_path(self.cfg)), "work")
+    def finish_build(self, f, proof):
+        job, chunk = f['job'], f['chunk']
+        kv, ready = self.st.get_all(job), self.st.get_ready(job, chunk)
+        if not ready or not isinstance(proof, dict):
+            return False
+        patch = proof.get('patch')
+        if (not isinstance(patch, str) or not patch or proof.get('base') != kv.get('base')
+                or (proof.get('job'), proof.get('chunk')) != (job, chunk)
+                or kv.get('repo_url', '').rstrip('/').removesuffix('.git') != 'https://github.com/' + str(proof.get('repo'))
+                or kv.get('patch:' + chunk, patch) != patch):
+            return False
+        if (not PUB.oid(proof.get('sha')) or proof['sha'] != f.get('produced')
+                or not f['dispatch_key'] or not f['run_id'] or getattr(self.issues, 'repo', None) != proof['repo']
+                or json.dumps(self.build_inputs(f), sort_keys=True) != kv.get('build-intent:%s' % f['id'])
+                or any(k.startswith('published:') for k in kv)):
+            return False
+        if PUB.KEY in kv:
+            self.st.set(job, 'publication-deferred:%d' % f['id'], proof['sha'])
+            return False
+        paths = ready['paths']
+        d = self.cfg.get('work_dir') or os.path.join(state_root(self.cfg), 'work')
+        os.makedirs(d, exist_ok=True)
         try:
-            base, head = (CO.Checkout(os.path.join(d, job, n), kv["repo_url"], kv["base"]).ensure() for n in ("base", "head"))
-            if "patch:" + chunk not in kv and self.compare_diff:
-                kv["patch:" + chunk] = self.compare_diff(kv["base"], "chunk/%s-%s" % (job, chunk))
-                self.st.set(job, "patch:" + chunk, kv["patch:" + chunk])
-            if (r := AP.apply(head, kv["patch:" + chunk], paths)) != "applied":
-                raise ChainFailed("patch %s" % r)
-            res = TR.run(base, head, kv["test:" + chunk].split())
-            if res["verdict"] != "ok":
-                raise ChainFailed("done-test %s" % res["verdict"])
-            self.st.set(job, "receipt:" + chunk, json.dumps(res))
-            repo = kv["repo_url"].replace("https://github.com/", "", 1)
-            text = pr_body("%s#%s" % (repo, job), unmerged_receipts(self.st, job))
-            PB.publish(head, job, kv["title"], kv["base_branch"], lambda t, h, b, _="": self.open_pr(t, h, b, text), paths)
-            self.st.set(job, "published:" + chunk, "1")
-            self.run_gate(repo, job)
-        except (KeyError, ValueError, OSError, subprocess.CalledProcessError, GH.GhError) as e:
-            raise ChainFailed("publish chain stopped: %s" % type(e).__name__) from e
+            with tempfile.TemporaryDirectory(dir=d) as work:
+                base, head = (CO.Checkout(os.path.join(work, n), kv['repo_url'], proof['base']) for n in ('base', 'head'))
+                try:
+                    base_dir, head_dir = base.ensure(), head.ensure()
+                except (OSError, subprocess.CalledProcessError):
+                    return False
+                if not head.proves_patch(proof['sha'], patch):
+                    return False
+                if (r := AP.apply(head_dir, patch, paths)) != 'applied':
+                    raise ChainFailed('patch %s' % r)
+                if not head.matches(proof['sha']):
+                    return False
+                res = TR.run(base_dir, head_dir, kv['test:' + chunk].split())
+                if res['verdict'] != 'ok':
+                    raise ChainFailed('done-test %s' % res['verdict'])
+                tree = head.tree(proof['sha'])
+                op = dict(phase='prepared', fire=PUB.owner(f), test=res, repo=proof['repo'], base=proof['base'],
+                          sha=proof['sha'], tree=tree, digest=hashlib.sha256(patch.encode()).hexdigest(),
+                          branch='factory/job-' + job + '-' + uuid.uuid4().hex, target=kv['base_branch'], title=kv['title'], usage=f['usage'])
+                op['body'] = PB.handoff(op)
+                if op['branch'] == op['target']:
+                    return False
+                PUB.store(self.st, op)
+            return self.publication_current(f, op)
+        except (UnverifiedCheckout, Unavailable, KeyError, AttributeError, TypeError, ValueError,
+                OSError, IndexError, subprocess.SubprocessError, GH.GhError) as e:
+            log('publication held for %s/%s: %s' % (job, chunk, type(e).__name__))
+            return False
 
-    def run_gate(self, repo, job):
+    def publication_current(self, f, op):
+        def active():
+            row = self.st.db.execute("SELECT * FROM fires WHERE id=? AND stage='build' AND status='running'", (f['id'],)).fetchone()
+            ready = self.st.get_ready(f['job'], f['chunk'])
+            return (row is not None and PUB.owner(row) == op['fire'] and ready is not None
+                    and ready['state'] == 'running' and not self.lease_closed(f))
+        return active() and PUB.resume(self.st, self.issues, op, self.run_gate) and active()
+
+    def recover_publication(self, f):
+        raw = self.st.get_all(f['job']).get(PUB.KEY)
+        if raw is None:
+            return False
         try:
-            pr = self.pr_by_head and self.pr_by_head("factory/job-%s" % job)
-            if not pr:
-                return log("gate skipped for job %s: no PR found" % job)
-            env = dict(os.environ, GATE_POST_STATUS="1", FACTORY_GH="gh",
-                       FACTORY_WORK=os.path.join(os.environ.get("FACTORY_DATA_DIR", "/state"), "work"))
-            p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate.py"), repo, str(pr["number"])],
-                               env=env, capture_output=True, text=True, timeout=600)
-            log("gate %s#%s exit %s" % (repo, pr["number"], p.returncode))
-        except Exception as e:
-            log("gate for job %s did not run: %s" % (job, type(e).__name__))
+            op = PUB.load(raw)
+            if op['fire'] != PUB.owner(f):
+                return False
+            if self.publication_current(f, op):
+                self.st.close_fire(f['id'], f['run_id'], 'done', iso(self.clock()), *op['usage'])
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError, OSError, GH.GhError, subprocess.SubprocessError) as e:
+            log('publication readback held for job %s: %s' % (f['job'], type(e).__name__))
+        return True
+
+    def run_gate(self, op):
+        env = dict(os.environ, GATE_POST_STATUS='0', GATE_CMD='gate', FACTORY_GH='gh',
+                   FACTORY_PUBLICATION_DB=os.path.abspath(self.st.path),
+                   GATE_PUBLICATION=json.dumps(op), FACTORY_WORK=os.path.join(os.environ.get('FACTORY_DATA_DIR', '/state'), 'work'))
+        evaluated = subprocess.run([sys.executable, os.path.join(HERE, 'gate.py'), op['repo'], str(op['number'])],
+                                   env=env, capture_output=True, text=True, timeout=600)
+        return 'success' if evaluated.returncode == 0 else None
 
     def see_merges(self):
-        if not self.pr_by_head:
-            return
-        for (job,) in self.st.db.execute("SELECT DISTINCT job FROM ready_chunks WHERE state='running'").fetchall():
-            done = [r[0] for r in self.st.db.execute("SELECT chunk FROM ready_chunks WHERE job=? AND state='running'", (job,))
-                    if "published:" + r[0] in self.st.get_all(job)]
+        for job, raw in self.st.db.execute('SELECT job,v FROM kv WHERE k=?', (PUB.KEY,)).fetchall():
             try:
-                pr = done and self.pr_by_head("factory/job-%s" % job)
-            except GH.GhError as e:
-                log("merge check of job %s failed, will retry: %s" % (job, e))
-                continue
-            if pr and pr["merged"]:
-                for c in done:
-                    self.st.set_ready_state(job, c, "merged")
+                op = PUB.load(raw)
+                fire = self.st.db.execute("SELECT * FROM fires WHERE id=? AND job=? AND stage='build' AND status='done'",
+                                          (op['fire']['id'], job)).fetchone()
+                if not fire or PUB.owner(fire) != op['fire']:
+                    continue
+                ready = self.st.get_ready(job, fire['chunk'])
+                if ready and ready['state'] == 'running' and PUB.merged(self.issues, op):
+                    self.st.set_ready_state(job, fire['chunk'], 'merged')
+            except (KeyError, TypeError, AttributeError, ValueError, OSError, IndexError, GH.GhError) as e:
+                log('merge readback held for job %s: %s' % (job, type(e).__name__))
 
     def see_repo(self):
         if not self.repo:
@@ -401,7 +549,14 @@ class Runner:
                 log("job %s is over its token total, stage %s dropped" % (job, stage))
                 self.st.dequeue(q["id"])
                 continue
-            if L.packet_oversize(json.dumps(q["payload"]), self.cfg):
+            key = uuid.uuid4().hex
+            try:
+                payload = wire_numbers(dict(q['payload'], factoryReceipt=key))
+            except ValueError:
+                log('job %s refused: trigger number outside supported range' % job)
+                self.st.dequeue(q['id'])
+                continue
+            if L.packet_oversize(json.dumps(payload), self.cfg):
                 log("job %s stage %s: packet over the cap, refused" % (job, stage))
                 self.st.dequeue(q["id"])
                 continue
@@ -410,10 +565,13 @@ class Runner:
                 log("no token for %s, skipped" % ent["slug"])
                 continue
             self.st.set(job, "payload:" + stage, json.dumps(q["payload"]))
-            fid = self.st.dequeue_to_intent(q["id"], job, q["chunk"], stage, ent.get("coworker", ""), ent["slug"])
+            with self.st._tx():
+                fid = self.st.dequeue_to_intent(q['id'], job, q['chunk'], stage, ent.get('coworker', ''), ent['slug'], agent_id=ent['agent'])
+                self.st.db.execute('UPDATE fires SET dispatch_key=? WHERE id=?', (key, fid))
+                self.bind_packet(key, payload)
             busy.add(job)
             try:
-                run_id, _ = T.fire(self.eng, ent["agent"], ent["slug"], token, q["payload"])
+                run_id, _ = T.fire(self.eng, ent["agent"], ent["slug"], token, payload)
             except T.TriggerError as e:
                 log("fire of %s failed (kept as intent, resolved next tick): %s" % (ent["slug"], e))
                 continue
@@ -433,20 +591,18 @@ class Runner:
     def sweep_leases(self):
         at = iso(self.clock())
         for l in self.st.open_leases():
-            mine = lambda f: f["chunk"] == l["chunk"]
-            if l["expires_at"] >= at or any(mine(f) for f in self.st.pending(l["job"])):
+            def mine(f):
+                return f['chunk'] == l['chunk'] and f['refire'] == l['attempt'] and f['stage'] == 'build'
+
+            if l['expires_at'] >= at or any(mine(f) for f in self.st.pending(l['job'])):
                 continue
             try:
-                for f in filter(mine, self.st.running(l["job"])):
-                    row = T.read_run(self.eng, self._agent(f), f["run_id"])
-                    if row and row.get("status") == "done":
-                        self.st.close_run(f["run_id"], "done", at)
-                        continue
-                    if row and row.get("status") == "running":
-                        self.eng.cancel(self._agent(f), f["run_id"])
-                    self.st.close_run(f["run_id"], "cancelled", at, error="lease expired")
+                for fire in filter(mine, self.st.running(l['job'])):
+                    self.check(fire, expired=True)
             except (E.EngineError, T.TriggerError) as e:
-                log("lease %s kept open, cancel failed: %s" % (l["id"], e))
+                log('lease %s kept open: %s' % (l['id'], e))
+                continue
+            if any(mine(f) for f in self.st.running(l['job'])):
                 continue
             self.st.close_lease(l["id"], "expired", at=at)
 
@@ -467,18 +623,21 @@ class Runner:
     def fire_batch(self, batch):
         ent = self.by_stage.get("build")
         token = ent and self.tokens.get("%s/%s" % (ent["agent"], ent["slug"]))
-        if not token or not batch:
+        if not ent or not token or not batch:
             return None
         job, ids = batch[0]["job"], [c["chunk"] for c in batch]
         exp = iso(self.clock() + 2 * self.cfg.get("run_limit_s", 600))
-        payload = {"job": job, "stage": "build", "chunks": ids}
+        key = uuid.uuid4().hex
+        payload = {"job": job, "stage": "build", "chunks": ids, "factoryReceipt": key}
         with self.st._tx():
             fid = self.st.dequeue_to_intent(self.st.enqueue(job, "build", ids[0], payload), job, ids[0], "build",
-                                            ent.get("coworker", ""), ent["slug"], batch[0]["paths"], exp)
+                                            ent.get("coworker", ""), ent["slug"], batch[0]["paths"], exp, agent_id=ent["agent"])
             fids = [fid]
             for c in batch[1:]:
                 self.st.grant_lease(job, c["chunk"], c["paths"], exp, attempt=self.st.attempts(job, c["chunk"]))
-                fids.append(self.st.intent(job, c["chunk"], "build", ent.get("coworker", ""), ent["slug"]))
+                fids.append(self.st.intent(job, c["chunk"], "build", ent.get("coworker", ""), ent["slug"], agent_id=ent["agent"]))
+            self.st.db.executemany('UPDATE fires SET dispatch_key=? WHERE id=?', [(key, fid) for fid in fids])
+            self.bind_packet(key, payload)
             for c in ids:
                 self.st.set_ready_state(job, c, "running")
         try:
@@ -530,9 +689,13 @@ def build(cfg=None, eng=None, clock=time.time, gh=None):
     cfg = load_runtime(cfg)
     gh = gh or GH.Client(cfg.get("github_api", "https://api.github.com"), cfg.get("repo", "special-place-ai-heaven/moldwright"))
     eng = eng or E.Engine()
-    tokens = T.ensure_triggers(eng, cfg)
-    st = S.Store(store_path(cfg))
-    return Runner(eng, st, cfg, tokens, clock, open_pr=gh.open_pr, issues=gh, pr_by_head=lambda b: gh.pr_by_head(b), compare_diff=getattr(gh, "compare_diff", None), evidence=lambda f: stage_evidence(gh, st, f), repo=gh if cfg.get("repo_events") else None)
+    st = open_store(cfg)
+    try:
+        tokens = T.ensure_triggers(eng, cfg)
+        return Runner(eng, st, cfg, tokens, clock, open_pr=gh.open_pr, issues=gh, pr_by_head=lambda b: gh.pr_by_head(b), compare_diff=getattr(gh, "compare_diff", None), evidence=lambda f: stage_evidence(gh, st, f), repo=gh if cfg.get("repo_events") else None)
+    except BaseException:
+        st.close()
+        raise
 
 def unmerged_receipts(st, job):
     merged = {c for (c,) in st.db.execute("SELECT chunk FROM ready_chunks WHERE job=? AND state='merged'", (job,))}
@@ -540,12 +703,26 @@ def unmerged_receipts(st, job):
 
 def stage_evidence(gh, st, f):
     kv = st.get_all(f["job"])
-    if f["stage"] != "build" or "repo_url" not in kv:
-        return "OK", ""
+    if f['stage'] != 'build':
+        return 'OK', ''
+    ready = st.get_ready(f['job'], f['chunk'])
+    if (not f['chunk'] or not ready or not ready['paths'] or
+            not all(kv.get(k, '').strip() for k in ('repo_url', 'base', 'base_branch', 'title', 'test:' + f['chunk']))):
+        return 'NONE', 'missing build metadata'
     try:
-        return EV.stage_check(gh.get, f, kv, st.get_ready(f["job"], f["chunk"]))
+        verdict, proof = EV.stage_check(gh.get, f, kv, ready)
+        if verdict != 'OK':
+            return verdict, proof
+        if not isinstance(proof, dict) or proof['repo'] != gh.repo:
+            return 'NONE', 'different repository'
+        patch = gh.compare_diff(proof['base'], proof['sha'])
+        if not isinstance(patch, str) or not patch:
+            return 'NONE', 'missing comparison diff'
+        return 'OK', dict(proof, patch=patch)
     except GH.GhError as e:
         return "NONE", str(e)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return 'NONE', 'unreadable repository evidence'
 
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 FACTORY_LOGINS = ("special-place-administrator", "moldwright-factory[bot]")
@@ -589,6 +766,7 @@ def main(argv=None):
     sub.add_parser("run")
     sub.add_parser("once")
     sub.add_parser("setup")
+    sub.add_parser("migrate-ledger")
     en = sub.add_parser("enqueue")
     en.add_argument("job")
     en.add_argument("stage")
@@ -599,9 +777,13 @@ def main(argv=None):
     ik.add_argument("--base", default="dev")
     a = ap.parse_args(argv)
     cfg = T.load_config()
+    if a.cmd == 'migrate-ledger':
+        open_store(cfg).close()
+        print('Runner ledger ready')
+        return 0
     if a.cmd == "intake":
         repo, _, n = a.ref.rpartition("#")
-        st = S.Store(store_path(cfg))
+        st = open_store(cfg)
         try:
             state, errors = intake_issue(st, GH.Client(cfg.get("github_api", "https://api.github.com"), repo), repo, int(n), a.base)
         except (GH.GhError, ValueError) as e:

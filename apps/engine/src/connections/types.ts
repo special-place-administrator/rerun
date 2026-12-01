@@ -6,5 +6,6 @@ export type { ConnectionConfig, ConnectionSummary } from '@moldwright/contracts'
 export type LoadedConnection = {
     id: string
     config: ConnectionConfig
+    codexGeneration?: string
     env: Record<string, string>
 }

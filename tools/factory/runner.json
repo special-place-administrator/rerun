@@ -60,7 +60,7 @@
   "per_job_cap": 2,
   "retries": 1,
   "model_tiers": {"small": "stub-small", "mid": "stub-mid", "large": "stub-large"},
-  "store_file": "/state/ledger.db",
+  "store_file": "/state/ledger/ledger.db",
   "token_file": "/state/trigger-tokens.json",
   "state_file": "/state/runner-state.json"
 }

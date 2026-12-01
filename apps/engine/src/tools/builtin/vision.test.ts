@@ -36,6 +36,7 @@ const { afterEach, describe, expect, it } = await import('vitest')
 const sharp = (await import('sharp')).default
 const { workspaceDir } = await import('../../config/paths.js')
 const { visionTools } = await import('./vision.js')
+const { SHELL_NEEDS_CONFIRM } = await import('../../agents/everos-allowlist.js')
 
 const agentId = 'viewer'
 const uploads = resolve(workspaceDir(agentId), 'chat-uploads')
@@ -99,6 +100,13 @@ describe('vision_analyze', () => {
         model.hang = true
 
         expect(await analyze(ctxWith(), 'chat-uploads/slow.png', 50)).toMatch(/^Vision analysis timed out/)
+    })
+
+    it('gives an unconfirmed agent on a CLI provider the confirm text, without starting a model', async () => {
+        await png('pending.png', 40, 30)
+
+        expect(await analyze({ ...ctxWith(), agent: { id: agentId, resolved: { provider: 'claude' } } }, 'chat-uploads/pending.png')).toBe(SHELL_NEEDS_CONFIRM)
+        expect(model.calls).toHaveLength(0)
     })
 
     it('lets a stopped run end while the model is still silent', async () => {

@@ -237,6 +237,7 @@ class Repair(Station):
         for k, v in (("state", "cutting"), ("agent", "ss"), ("copy", "1"), ("started", "1970-01-01T00:16:40Z"), ("run", "c1"),
                      ("why", ""), ("title", "Fix x"), ("cut_text", PLAN)):
             self.store.set("plan:5", k, v)
+        self.store.fired(self.store.intent("plan:5", "", "cut", coworker="ss"), "c1")
         self.w.runs["c1"] = {"status": "done", "output": "CUT: #601"}
         self.w.order.append(("c1", "ss"))
         self.w.sent_at["c1"] = 1000.0
@@ -284,6 +285,7 @@ class CutNotes(Station):
         for k, v in (("state", "cutting"), ("agent", "ss"), ("copy", "1"), ("started", "1970-01-01T00:16:40Z"), ("run", "c1"),
                      ("why", ""), ("title", "Fix x"), ("cut_text", PLAN)):
             self.store.set("plan:5", k, v)
+        self.store.fired(self.store.intent("plan:5", "", "cut", coworker="ss"), "c1")
         self.w.runs["c1"] = {"status": "done", "output": CHANGE.replace("REVIEW: 1 notes", "BLOCKED: plan: the empty queue is not planned")}
         self.w.order.append(("c1", "ss"))
         self.once()
@@ -344,6 +346,15 @@ class Recheck(Station):
         self.once()
         row = self.store.get_all("recheck:7")
         self.assertEqual((row["state"], row["why"]), ("blocked", "plan: dev already does it"))
+
+    def test_a_done_elsewhere_recheck_is_kept_as_blocked(self):
+        self.build(review={}, extra={"recheck": {"tries": 2}}, issues=[])
+        self.waiting()
+        self.once()
+        self.w.finish(self.w.sends[-1][0], "BLOCKED: done elsewhere: 8fa9522")
+        self.once()
+        row = self.store.get_all("recheck:7")
+        self.assertEqual((row["state"], row["why"]), ("blocked", "done elsewhere: 8fa9522"))
 
     def test_without_recheck_settings_nothing_is_sent(self):
         self.build(review={}, issues=[])

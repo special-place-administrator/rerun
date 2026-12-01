@@ -31,7 +31,9 @@ class DevEngine(unittest.TestCase):
 class Runner(unittest.TestCase):
     def setUp(self):
         self.t = read("factory-runner.yml")
-        self.c = code(self.t)
+        services, secrets = code(self.t).split("\nsecrets:\n")
+        self.c, self.gate = services.split("\n  factory-gate:")
+        self.c += "\nsecrets:\n" + secrets
 
     def test_same_network_project_as_dev_engine(self):
         self.assertIn("name: rerun-dev", self.c)
@@ -60,7 +62,9 @@ class Runner(unittest.TestCase):
         self.assertIn("../../tools/factory:/app:ro", self.c)
         self.assertRegex(self.c, r"factory-runner-data:/state")
         mounts = re.findall(r"^\s+- (\S+:/\S+)$", self.c, re.M)
-        self.assertEqual(len(mounts), 2, mounts)
+        self.assertCountEqual(mounts, ['../../tools/factory:/app:ro', 'factory-runner-data:/state', 'factory-runner-ledger:/state/ledger'])
+        self.assertCountEqual(re.findall(r"^\s+- (\S+:/\S+)$", self.gate, re.M), ['../../tools/factory:/app:ro', 'factory-runner-ledger:/state/ledger:ro'])
+        self.assertNotRegex(self.gate, 'factory-runner-data|secrets:|RERUN_DEV_ENGINE_KEY|FACTORY_GH_TOKEN_FILE')
 
     def test_token_comes_from_key_file_secret(self):
         self.assertRegex(self.c, r"(?m)^    secrets:\n      - gh_token$")
@@ -68,7 +72,7 @@ class Runner(unittest.TestCase):
         self.assertNotRegex(self.c, r"(GH|GITHUB|FACTORY_GIT)_TOKEN\s*:")
         self.assertNotIn("env_file", self.c)
         self.assertNotIn("ports:", self.c)
-        self.assertEqual(len(re.findall(r"^\s+- (\S+:/\S+)$", self.c, re.M)), 2)
+
 
     def test_dispatcher_health_check_reads_the_heartbeat(self):
         c = code(read("factory-dispatcher.yml"))
@@ -297,7 +301,12 @@ class RunnerScripts(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^== (\d)/8 ", out), [str(i) for i in range(1, 9)])
         self.assertNotIn("STEP FAILED", out)
         calls = self.calls()
-        self.assertEqual(len(calls), 16)
+        runner = 'compose -f deploy/vps/factory-runner.yml '
+        stop = calls.index(runner + 'stop factory-runner')
+        migrate = calls.index(runner + 'run --rm --no-deps --build factory-runner python3 -I /app/runner_loop.py migrate-ledger')
+        self.assertLess(stop, migrate)
+        self.assertLess(migrate, calls.index(runner + 'up -d'))
+        self.assertEqual(len(calls), 18)
         enq = [c.split("runner_loop.py ", 1)[1] for c in calls if "runner_loop.py enqueue" in c]
         self.assertEqual(
             enq,

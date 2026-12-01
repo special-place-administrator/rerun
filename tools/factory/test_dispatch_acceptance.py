@@ -129,7 +129,8 @@ class Acceptance(Base):
         self.tick_until(lambda: self.sent_to("a1"))
         self.w.finish("a1", "checked\nACCEPTED: every ask holds on dev")
         self.tick()
-        self.assertEqual(self.w.closed, [(9, "Accepted by BARBARA.\nACCEPTED: every ask holds on dev")])
+        fire = self.kv('accept:9', 'fire')
+        self.assertEqual(self.w.closed, [(9, f'Accepted by BARBARA.\nACCEPTED: every ask holds on dev\n\n<!-- factory-accept:{fire}:close -->')])
         self.assertEqual(self.kv("accept:9", "state"), "accepted")
         self.tick(12)
         self.assertEqual(len(self.sent_to("a1")), 1)
@@ -201,7 +202,8 @@ class Acceptance(Base):
         self.tick_until(lambda: len(self.sent_to("a1")) == 2)
         self.w.finish("a1", "checked\nACCEPTED: every ask holds on dev")
         self.tick()
-        self.assertEqual(self.w.closed, [(9, "Accepted by BARBARA.\nACCEPTED: every ask holds on dev")])
+        fire = self.kv('accept:9', 'fire')
+        self.assertEqual(self.w.closed, [(9, f'Accepted by BARBARA.\nACCEPTED: every ask holds on dev\n\n<!-- factory-accept:{fire}:close -->')])
         self.assertEqual(self.kv("accept:9", "state"), "accepted")
 
     def test_the_brief_asks_for_one_issue_per_parent_listing_every_gap(self):

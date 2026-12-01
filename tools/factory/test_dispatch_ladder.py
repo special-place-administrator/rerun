@@ -77,14 +77,19 @@ class Ladder(LadderBase):
         self.assertEqual(len(senior_briefs(self.w)), 1)
         self.no_refused_move()
 
-    def test_the_senior_fix_keeps_its_model_while_the_tier_floor_has_tier_models_off(self):
+    def test_tier_floor_keeps_default_route_bindings_and_the_senior_override(self):
         self.cfg["tiers"] = SHIPPED["tiers"]
         self.cfg["tier_models"] = SHIPPED["tier_models"]
         with unittest.mock.patch.object(D.Dispatcher, "tier_floor", lambda d: setattr(d, "tiers_off", True)):
             self.two_rejects()
             self.tick()
-        self.assertTrue(all("model" not in a for a in self.args[:-1]))
-        self.assertEqual((self.args[-1]["model"], self.args[-1]["thinkingLevel"]), ("claude-opus-5-5", "high"))
+        self.assertEqual(self.state(), "fixing")
+        self.assertEqual([a["agentId"] for a in self.args], ["b1", "r1", "b1", "r1", "b1"])
+        for args in self.args[:-1]:
+            self.assertEqual((args["connectionId"], args["model"]), ("c1", "claude-default"))
+            self.assertNotIn("thinkingLevel", args)
+        senior = self.args[-1]
+        self.assertEqual((senior["connectionId"], senior["model"], senior["thinkingLevel"]), ("c1", "claude-opus-5-5", "high"))
 
     def test_a_level_1_job_rejected_again_ends_rejected(self):
         self.two_rejects()
@@ -227,6 +232,17 @@ class ResolverSpent(Base):
         self.d.store.put_job("8", "blocked", {"issue": 8, "title": "T8", "body": ready(), "relabelled": True, "commented": True,
                                               "reason": "cannot", "ended_at": ledger_store.now()})
         self.tick(2)
+
+    def test_a_requeued_job_whose_resolver_attempts_are_spent_is_left_to_intake(self):
+        self.d = self.new()
+        self.d.store.put_job("8", "blocked", {"issue": 8, "title": "T8", "body": ready(), "take": 1, "relabelled": True})
+        self.assertIn("intake takes it", self.d.resolver.do(self.d, "requeue #8"))
+        self.d.resolver.put(self.d, "ended #8", {"state": "owner", "attempt": 3, "issue": 8, "line": "RESOLVED: requeued"})
+        self.d.spent()
+        self.assertEqual(self.state(8), "blocked")
+        self.assertFalse(any(FINAL in c for c in self.w.issue(8)["comments"]))
+        self.tick()
+        self.assertIn(self.state(8), ("queued", "building"))
 
     def test_a_job_whose_resolver_attempts_are_spent_ends_unsolvable(self):
         self.ended()

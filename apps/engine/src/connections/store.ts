@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdir, rm } from 'node:fs/promises'
 import { writeFileAtomic } from '../lib/atomic-write.js'
 import {
@@ -16,12 +17,10 @@ import { readEnvFile, serializeEnv, writeEnvFile } from '../lib/env-file.js'
 import { badRequest, HttpError } from '../lib/errors.js'
 import { newId, nowIso } from '../lib/ids.js'
 import { forgetCredentialRejected } from './credential-rejections.js'
-import { connectionExists } from './loader.js'
+import { CODEX_GENERATION_KEY, connectionExists } from './loader.js'
 import { withConnectionLock } from './lock.js'
 import { forgetCliModels } from './cli-models.js'
-import { forgetPlanLimits } from './plan-limits.js'
-import { forgetOpencodePlanLimitsAttempt } from './opencode-plan-limits.js'
-import { forgetClaudePlanLimitsAttempt } from './claude-plan-limits.js'
+import { clearPlanLimitLatch, forgetPlanLimits } from './plan-limits.js'
 import { forgetCustomCatalog } from './custom-catalog.js'
 import { forgetProviderCatalog } from './provider-catalog.js'
 import { getConnection, reloadConnection, unloadConnection } from './registry.js'
@@ -46,6 +45,10 @@ function assertNoInlineCredentials(baseUrl: string | undefined): void {
     if (parsed.username || parsed.password) throw new HttpError(400, "A base URL cannot carry a username or password: put user:password in the connection's base URL credentials field (CUSTOM_BASE_URL_AUTH) instead.", 'base_url_inline_credentials')
 }
 
+function assertPublicKeys(names: string[]): void {
+    if (names.some(k => k.trim() === CODEX_GENERATION_KEY)) throw badRequest('Internal credential metadata is not a connection key')
+}
+
 export async function createConnection(input: CreateConnectionInput, id = newId()): Promise<LoadedConnection> {
     const config = connectionConfigSchema.parse({
         name: input.name,
@@ -59,11 +62,14 @@ export async function createConnection(input: CreateConnectionInput, id = newId(
     })
     assertCustomHasBaseUrl(config)
     assertNoInlineCredentials(config.baseUrl)
+    assertPublicKeys(Object.keys(input.keys))
     serializeEnv(input.keys)
-    await mkdir(connectionDir(id), { recursive: true, mode: 0o700 })
-    await writeConfig(id, config)
-    await writeEnvFile(connectionEnvPath(id), input.keys)
-    return reloadConnection(id)
+    return withConnectionLock(id, async () => {
+        await mkdir(connectionDir(id), { recursive: true, mode: 0o700 })
+        await writeConfig(id, config)
+        await writeEnvFile(connectionEnvPath(id), input.keys)
+        return reloadConnection(id)
+    })
 }
 
 export async function patchConnection(id: string, patch: UpdateConnectionInput): Promise<LoadedConnection> {
@@ -76,6 +82,8 @@ export async function patchConnection(id: string, patch: UpdateConnectionInput):
         if (next.baseUrl !== current.config.baseUrl) assertNoInlineCredentials(next.baseUrl)
         await writeConfig(id, next)
         if (next.baseUrl !== current.config.baseUrl) {
+            forgetCredentialRejected(id)
+            clearPlanLimitLatch(id)
             forgetCustomCatalog(id)
             forgetProviderCatalog(id)
         }
@@ -85,21 +93,23 @@ export async function patchConnection(id: string, patch: UpdateConnectionInput):
 
 export async function updateConnectionKeys(id: string, { set, remove }: UpdateConnectionKeysInput): Promise<string[]> {
     if (id === RERUN_CONNECTION_ID) throw badRequest('The Rerun connection is keyless')
+    assertPublicKeys([...Object.keys(set), ...remove])
     return withConnectionLock(id, async () => {
+        const current = await getConnection(id)
         const path = connectionEnvPath(id)
         const next = await readEnvFile(path)
         for (const key of remove) delete next[key]
         for (const [key, value] of Object.entries(set)) next[key] = value
+        if (current.config.provider === 'codex') next[CODEX_GENERATION_KEY] = randomUUID()
         await writeEnvFile(path, next)
+        clearPlanLimitLatch(id)
         forgetPlanLimits(id)
         forgetCliModels(id)
-        forgetOpencodePlanLimitsAttempt(id)
-        forgetClaudePlanLimitsAttempt(id)
         forgetCustomCatalog(id)
         forgetProviderCatalog(id)
         forgetCredentialRejected(id)
         await reloadConnection(id)
-        return Object.keys(next).sort()
+        return Object.keys(next).filter(k => k !== CODEX_GENERATION_KEY).sort()
     })
 }
 
@@ -109,15 +119,16 @@ export function assertConnectionDeletable(id: string): void {
 
 export async function deleteConnection(id: string): Promise<void> {
     assertConnectionDeletable(id)
-    unloadConnection(id)
-    forgetPlanLimits(id)
-    forgetCliModels(id)
-    forgetOpencodePlanLimitsAttempt(id)
-    forgetClaudePlanLimitsAttempt(id)
-    forgetCustomCatalog(id)
-    forgetProviderCatalog(id)
-    forgetCredentialRejected(id)
-    await rm(connectionDir(id), { recursive: true, force: true })
+    await withConnectionLock(id, async () => {
+        clearPlanLimitLatch(id)
+        forgetPlanLimits(id)
+        forgetCliModels(id)
+        forgetCustomCatalog(id)
+        forgetProviderCatalog(id)
+        forgetCredentialRejected(id)
+        await rm(connectionDir(id), { recursive: true, force: true })
+        unloadConnection(id)
+    })
 }
 
 export async function ensureMoldwrightConnection(): Promise<void> {

@@ -31,14 +31,15 @@ class PlanRuns(Base):
         self.assertEqual(self.fire_rows("plan:5"), [("error", 400, 20, 0)])
         self.assertEqual(self.w.rows("SELECT v FROM kv WHERE job='plan:5' AND k='state'"), [("resend",)])
 
-    def test_lost_send_abandons_the_fire(self):
+    def test_lost_ack_keeps_the_original_intent(self):
         self.tick()
         fid = self.d.store.intent("plan:5", "", "plan", coworker="Boss", at="2026-11-13T18:00:00Z")
         self.d.store.set("plan:5", "state", "sending")
         self.d.store.set("plan:5", "fire", fid)
+        self.d.store.set("plan:5", "run", "")
         self.tick()
         self.assertEqual(self.w.rows("SELECT status, error FROM fires WHERE id=?", fid),
-                         [("lost", "the send was cut off before a run id was kept")])
+                         [("intent", None)])
 
 
 class ReplanRuns(Base):

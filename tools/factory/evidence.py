@@ -39,13 +39,26 @@ def challenge(get, full, issue, plan_comment):
     return "NONE", "no PLAN READY or PLAN REJECT after plan comment %s" % plan_comment
 
 
-def build(get, full, issue, job_branch, ch, fired):
+def produced(output, dispatch, chunk):
+    if not dispatch or not isinstance(output, str):
+        return None
+    prefix = 'FACTORY-OUTPUT %s %s ' % (dispatch, chunk)
+    revisions = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
+    return revisions[0] if len(revisions) == 1 and re.fullmatch('[0-9a-f]{40}', revisions[0]) else None
+
+
+def build(get, full, issue, base, ch, fired):
     branch = "chunk/%s-%s" % (issue, ch["id"])
     refs = get("repos/%s/git/matching-refs/heads/%s" % (full, branch))
     head = next((r["object"]["sha"] for r in refs if r.get("ref") == "refs/heads/" + branch), None)
     if not head:
         return "NONE", "%s was not pushed" % branch
-    cmp = get("repos/%s/compare/%s...%s" % (full, job_branch, branch))
+    if not all(isinstance(sha, str) and re.fullmatch('[a-f0-9]{40}', sha) for sha in (base, head)):
+        return 'NONE', 'unresolved comparison'
+    cmp = get("repos/%s/compare/%s...%s" % (full, base, head))
+    if (cmp.get('base_commit', {}).get('sha') != base or cmp.get('merge_base_commit', {}).get('sha') != base
+            or not cmp.get('commits') or cmp['commits'][-1].get('sha') != head):
+        return 'NONE', 'unverified comparison endpoints'
     if not any(ts(c["commit"]["committer"]["date"]) > ts(fired) for c in cmp.get("commits", [])):
         return "NONE", "no commit after %s on %s" % (fired, branch)
     files = [f["filename"] for f in cmp.get("files", [])]
@@ -56,13 +69,13 @@ def build(get, full, issue, job_branch, ch, fired):
         return "NONE", "files outside paths: " + ", ".join(out)
     lines = sum(f.get("additions", 0) + f.get("deletions", 0) for f in cmp.get("files", []))
     flags = ["%d changed lines > max-lines %d" % (lines, ch["max_lines"])] if ch.get("max_lines") and lines > ch["max_lines"] else []
-    return "OK", {"sha": head, "files": files, "lines": lines, "flags": flags}
+    return "OK", {"sha": head, "base": base, "repo": full, "job": str(issue), "chunk": ch["id"], "files": files, "lines": lines, "flags": flags}
 
 
 def review(get, full, pr, head, name, fired):
     for c in reversed(comments(get, full, pr)):
-        m = G.REVIEW_RE.match(c.get("body") or "")
-        if m and m.group(2) == head[:8] and m.group(3).upper() == name.upper() and ts(c["created_at"]) > ts(fired):
+        m = G.authenticated_review(c, head)
+        if m and m.group(3).upper() == name.upper() and ts(c["created_at"]) > ts(fired):
             return m.group(4), {"comment": c["id"], "url": c.get("html_url")}
     return "NONE", "no %s verdict @%s after %s" % (name.upper(), head[:8], fired)
 
@@ -92,6 +105,12 @@ def verdict(get, full, pr, name, fired):
 def stage_check(get, f, kv, ready):
     if f["stage"] != "build":
         return "OK", ""
-    full = re.sub(r"(\.git)?/*$", "", kv["repo_url"]).split("github.com/")[-1]
+    match = re.fullmatch(r'https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?', kv['repo_url'])
+    if not match:
+        return 'NONE', 'unverified repository URL'
+    full = match[1]
     ch = {"id": f["chunk"], "test": kv["test:" + f["chunk"]].split()[-1], "paths": ready["paths"]}
-    return build(get, full, f["job"], "job/" + f["job"], ch, f["intent_at"])
+    result, proof = build(get, full, f["job"], kv.get("base"), ch, f["intent_at"])
+    if result == 'OK' and (not isinstance(proof, dict) or proof.get('sha') != f.get('produced')):
+        return 'NONE', 'revision not acknowledged by the original build'
+    return result, proof

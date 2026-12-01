@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock
 
 from test_dispatch import Base
 
@@ -35,6 +36,56 @@ class ClassifyModel(Base):
         self.assertEqual(self.prob(300)["comments"], ["Classified P3 (ui, feature) by model: a label on a screen."])
         self.assertEqual(self.fires(), [("classify:300", "classify", "Issue Triage", "done")])
         self.assertEqual(len(self.w.sends), 1)
+
+    def test_retiring_classifier_does_not_retire_its_receipt(self):
+        self.seed(300)
+        self.tick()
+        del self.cfg['classify']
+        self.tick(fresh=True)
+        self.assertEqual(self.d.drain_left(), 1)
+        self.w.finish('triage', 'CLASS: ui feature P3 a label')
+        self.tick()
+        self.assertEqual(self.d.drain_left(), 0)
+        self.assertEqual(self.fires()[0][-1], 'done')
+        self.assertEqual(len(self.w.sends), 1)
+
+    def test_positive_conflicting_pointer_survives_restart_poll_and_stop(self):
+        self.seed(300)
+        self.tick()
+        job = 'classify:300'
+        original = self.d.store.get_all(job)
+        self.d.store.set(job, 'run', 'another-run')
+        self.close()
+        self.d = self.new()
+        station = self.d.classifier
+        station.account = Mock(return_value=dict(runId=original['run'], status='done', inputTokens=13))
+        station.once(False)
+        station.owner_stop(lambda *_: None)
+        station.account.assert_not_called()
+        self.assertEqual(station.running(), [('triage', None)])
+        self.d.store.set(job, 'run', original['run'])
+        station.once(False)
+        self.assertEqual(station.running(), [])
+        self.assertEqual(self.w.rows('SELECT status,tokens_in FROM fires'), [('done', 13)])
+
+    def test_ambiguous_send_counts_without_replay_after_reopen(self):
+        self.seed(300)
+        send = self.w.account
+        def account(tool, args, **kw):
+            result = send(tool, args, **kw)
+            if tool == 'send_message':
+                raise TimeoutError()
+            return result
+        self.w.account = account
+        self.tick()
+        self.cfg['classify']['agent'] = 'replacement'
+        self.w.clock += 9000
+        self.tick(fresh=True)
+        self.assertEqual(len(self.w.sends), 1)
+        self.assertEqual(self.d.classifier.running(), [('triage', None)])
+        self.assertEqual(self.d.drain_left(), 1)
+        self.assertEqual(self.fires()[0][-1], 'intent')
+        self.assertFalse(self.prob(300)['comments'])
 
     def test_at_most_five_runs_a_beat(self):
         self.cfg["classify"]["model_runs"] = 5

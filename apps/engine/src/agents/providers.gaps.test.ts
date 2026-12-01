@@ -12,6 +12,7 @@ delete process.env.OPENAI_BASE_URL
 const { vi } = await import('vitest')
 
 const codexAppServerCalls = vi.hoisted(() => [] as Array<{ defaultSettings: Record<string, any> }>)
+const codexExecCalls = vi.hoisted(() => [] as Array<{ defaultSettings: Record<string, any> }>)
 
 vi.mock('ai-sdk-provider-codex-cli', async importOriginal => {
     const original = await importOriginal<typeof import('ai-sdk-provider-codex-cli')>()
@@ -20,6 +21,10 @@ vi.mock('ai-sdk-provider-codex-cli', async importOriginal => {
         createCodexAppServer: (options: Parameters<typeof original.createCodexAppServer>[0]) => {
             codexAppServerCalls.push(options as { defaultSettings: Record<string, any> })
             return original.createCodexAppServer(options)
+        },
+        createCodexExec: (options: Parameters<typeof original.createCodexExec>[0]) => {
+            codexExecCalls.push(options as { defaultSettings: Record<string, any> })
+            return original.createCodexExec(options)
         },
     }
 })
@@ -44,6 +49,7 @@ const { agentConfigSchema, connectionConfigSchema } = await import('@moldwright/
 const { CLAUDE_HARNESS_ENV, CODEX_HARNESS_OVERRIDES, CODEX_ONE_SHOT_INSTRUCTIONS, modelFor, resolveModel } = await import('./providers.js')
 const { applyCaching } = await import('./caching.js')
 const { codexHomeDir, workspaceDir } = await import('../config/paths.js')
+const { SHELL_NEEDS_CONFIRM } = await import('./everos-allowlist.js')
 
 type Provider = import('@moldwright/contracts').Provider
 
@@ -101,6 +107,7 @@ beforeEach(() => {
     fetchMock = vi.fn()
     globalThis.fetch = fetchMock as unknown as typeof fetch
     codexAppServerCalls.length = 0
+    codexExecCalls.length = 0
     claudeCalls.length = 0
 })
 
@@ -253,10 +260,11 @@ describe('modelFor', () => {
     })
 
     it('builds the codex exec transport for one-shot calls, in the connection home', () => {
-        const model = modelFor(agentOn('codex', 'gpt-5.5', { CODEX_OAUTH_TOKEN: 't' })) as any
+        const model = modelFor(agentOn('codex', 'gpt-5.5', { CODEX_OAUTH_TOKEN: 't' }))
+        const settings = codexExecCalls.at(-1)!.defaultSettings
 
-        expect(model.modelId).toBe('gpt-5.5')
-        expect(model.settings).toMatchObject({
+        expect((model as any).modelId).toBe('gpt-5.5')
+        expect(settings).toMatchObject({
             approvalMode: 'never',
             sandboxMode: 'danger-full-access',
             skipGitRepoCheck: true,
@@ -264,8 +272,8 @@ describe('modelFor', () => {
             cwd: workspaceDir('agent-codex'),
             configOverrides: { ...CODEX_HARNESS_OVERRIDES, instructions: CODEX_ONE_SHOT_INSTRUCTIONS },
         })
-        expect(model.settings.env).toMatchObject({ CODEX_HOME: codexHomeDir('codex-cnx'), AGENT_SECRET: 's', RERUN_WORKSPACE: workspaceDir('agent-codex'), PATH: process.env.PATH })
-        expect(model.settings.env).toMatchObject({ RERUN_API_KEY: '', RERUN_HUB_BASE_URL: '', RERUN_DATA_DIR: '' })
+        expect(settings.env).toMatchObject({ CODEX_HOME: codexHomeDir('codex-cnx'), AGENT_SECRET: 's', RERUN_WORKSPACE: workspaceDir('agent-codex'), PATH: process.env.PATH })
+        expect(settings.env).toMatchObject({ RERUN_API_KEY: '', RERUN_HUB_BASE_URL: '', RERUN_DATA_DIR: '' })
     })
 
     it('reopens the named claude built-ins for that call alone', () => {
@@ -358,6 +366,15 @@ describe('resolveModel on the codex subscription', () => {
         expect(Object.keys(settings.mcpServers)).toEqual(['rerun'])
         expect(resolved.contextUsage).toBeUndefined()
         await expect(resolved.close()).resolves.toBeUndefined()
+    })
+
+    it('refuses an unconfirmed agent with the confirm text before Codex starts, on a run and on a one-shot call', async () => {
+        const agent = agentOn('codex', 'gpt-5.5', { CODEX_OAUTH_TOKEN: 't' })
+        const resolved = resolveModel(agent)
+
+        await expect(generateText({ model: resolved.model, prompt: 'hello' })).rejects.toThrow(SHELL_NEEDS_CONFIRM)
+        await expect(generateText({ model: modelFor(agent), prompt: 'hello' })).rejects.toThrow(SHELL_NEEDS_CONFIRM)
+        await resolved.close()
     })
 
     it('keeps the web search off for an agent without the web', () => {

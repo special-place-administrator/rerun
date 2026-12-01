@@ -100,7 +100,7 @@ class Report(unittest.TestCase):
 
         def opener(req, timeout):
             seen.append(timeout)
-            return Reply(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "{}"}]}}).encode())
+            return Reply(json.dumps({"jsonrpc": "2.0", "id": json.loads(req.data)["id"], "result": {"content": [{"type": "text", "text": "{}"}]}}).encode())
 
         call = D.make_account("http://x/mcp", "k", opener=opener)
         call("a", {})

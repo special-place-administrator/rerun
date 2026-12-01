@@ -1,4 +1,6 @@
 import json, os, sys, threading, time, unittest, urllib.error, urllib.request
+from http.server import ThreadingHTTPServer
+from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stub_model as S
 
@@ -8,9 +10,14 @@ class StubTest(unittest.TestCase):
     def setUpClass(cls):
         os.environ["STUB_HOLD_SECONDS"] = "0.4"
         S.Handler.counts.clear()
-        cls.server = S.serve(0)
+        with mock.patch.object(S, "ThreadingHTTPServer", side_effect=cls.loopback_server):
+            cls.server = S.serve(0)
         cls.base = "http://127.0.0.1:%d" % cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @staticmethod
+    def loopback_server(address, handler):
+        return ThreadingHTTPServer(("127.0.0.1", address[1]), handler)
 
     @classmethod
     def tearDownClass(cls):

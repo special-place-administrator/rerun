@@ -30,7 +30,7 @@ class PlanSend(unittest.TestCase):
         return cfg
 
     def test_plan_send_carries_opus_medium(self):
-        r = Rig(cfg=self.cfg(True))
+        r = Rig(self, cfg=self.cfg(True))
         got, r.station.account = captured(r.account)
         r.station.once(1)
         self.assertTrue(got)
@@ -38,7 +38,7 @@ class PlanSend(unittest.TestCase):
         self.assertEqual(got[0]["thinkingLevel"], OPUS_PLAN["thinkingLevel"])
 
     def test_no_tables_plan_args_unchanged(self):
-        r = Rig(cfg=self.cfg(False))
+        r = Rig(self, cfg=self.cfg(False))
         got, r.station.account = captured(r.account)
         r.station.once(1)
         self.assertTrue(got)

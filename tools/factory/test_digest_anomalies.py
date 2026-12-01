@@ -13,7 +13,7 @@ class Anomalies(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def put(self, n, state, hhmmss, reason=None):
         self.st.put_job(str(n), state, {"issue": n, "title": "T", "body": BODY}, reason, at="2026-11-15T%sZ" % hhmmss)
@@ -34,7 +34,7 @@ class Anomalies(unittest.TestCase):
     def fire(self, issue, at, tin, tout, rid):
         fid = self.st.intent(str(issue), "", "build", at=at)
         self.st.fired(fid, rid)
-        self.st.close_run(rid, "done", at=at, tokens_in=tin, tokens_out=tout)
+        self.st.close_fire(fid, rid, "done", at=at, tokens_in=tin, tokens_out=tout)
 
     def test_the_fixture_lists_the_three_kinds_in_order(self):
         self.fixture()

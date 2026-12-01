@@ -9,7 +9,7 @@ class Threads(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.st = ledger_store.Store(os.path.join(self.tmp.name, "l.db"))
-        self.addCleanup(self.st.db.close)
+        self.addCleanup(self.st.close)
 
     def put(self, n, state, parent, deps):
         body = "**Depends on**: %s\n" % deps

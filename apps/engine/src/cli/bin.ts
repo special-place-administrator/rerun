@@ -14,6 +14,7 @@ import { restoreFinalizeCommand } from './commands/restore-finalize.js'
 import { snapshotCommand } from './commands/snapshot.js'
 import { redactCommand } from './commands/redact.js'
 import { sharedEnvCommand } from './commands/shared-env.js'
+import { sandboxSelftestCommand } from './commands/sandbox-selftest.js'
 
 const HELP = `rerun-engine
 
@@ -37,6 +38,7 @@ Usage:
   rerun mcp logout <id> <server>  Clear a stored MCP token
   rerun mcp set-all <server>       Replace that MCP server on every coworker that has it (JSON on stdin)
   rerun doctor                    Check the environment
+  rerun sandbox-selftest          Check the coworker sandbox (launcher, namespaces, profiles)
   rerun update                    Pull, rebuild, migrate and restart the service (git checkout)
   rerun update --artifact <url> --sha256 <hex> --commit <sha>
                                   Install a prebuilt release, migrate and restart the service
@@ -75,6 +77,8 @@ async function main() {
             return mcpCommand(rest)
         case 'doctor':
             return doctorCommand()
+        case 'sandbox-selftest':
+            return sandboxSelftestCommand()
         case 'update':
             return updateCommand(rest)
         case 'rollback':

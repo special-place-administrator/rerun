@@ -1,4 +1,4 @@
-import { createProviderRegistry, wrapLanguageModel, type LanguageModel, type ToolSet } from 'ai'
+import { createProviderRegistry, wrapLanguageModel, type LanguageModel, type LanguageModelMiddleware, type ToolSet } from 'ai'
 import type { GoalVerdict, RunGoal } from '@moldwright/contracts'
 import { goalStopHook } from './claude-goal-hook.js'
 import { createAnthropic } from '@ai-sdk/anthropic'
@@ -42,6 +42,7 @@ import { opencodeLanguageModel } from './opencode.js'
 import { customEndpointFetch } from './custom-endpoint-fetch.js'
 import { opencodeChatReasoningMiddleware, opencodeUsageMiddleware } from './opencode-stream.js'
 import { agentProcessEnv } from './process-env.js'
+import { trustRefusal } from './everos-allowlist.js'
 import { BRIDGE_SERVER_NAME, CLI_PROVIDERS, type LoadedAgent } from './types.js'
 import { hubCallerHeaders } from '../runtime/hub.js'
 import type { StoredScreenshot } from '../runtime/screenshots.js'
@@ -318,12 +319,24 @@ function codexShared(agent: LoadedAgent, labels?: Record<string, string>): Codex
     const path = codexPath()
     return {
         cwd,
-        env: envOverlay(childProcessEnv(agentEnv, { CODEX_HOME: codexHomeDir(agent.resolved.connection?.id ?? RERUN_CONNECTION_ID) })),
+        env: envOverlay(childProcessEnv(agentEnv, { CODEX_HOME: codexHomeDir(agent.resolved.connection?.id ?? RERUN_CONNECTION_ID, agent.resolved.connection?.codexGeneration) })),
         ...(path ? { codexPath: path } : {}),
     }
 }
 
 export const CODEX_ONE_SHOT_INSTRUCTIONS = 'Do what the user message asks and answer with the result alone.'
+
+function codexConfirmGate(agent: LoadedAgent): LanguageModelMiddleware {
+    const refuseUnconfirmed = async () => {
+        const blocked = await trustRefusal(agent)
+        if (blocked) throw new Error(blocked)
+    }
+    return {
+        specificationVersion: 'v3',
+        wrapGenerate: async ({ doGenerate }) => (await refuseUnconfirmed(), doGenerate()),
+        wrapStream: async ({ doStream }) => (await refuseUnconfirmed(), doStream()),
+    }
+}
 
 function codexExecProvider(agent: LoadedAgent, labels?: Record<string, string>) {
     return createCodexExec({
@@ -410,7 +423,8 @@ export function modelFor(agent: LoadedAgent, override?: ModelOverride, tools?: T
         const opencode = opencodeLanguageModel(agent.resolved.connection, model, oneShotSessionId(agent, options))
         return wrapLanguageModel({ model: opencode.model, middleware: opencode.middleware })
     }
-    return registryFor(agent, model, tools, mcpServers, options).languageModel(`${provider}:${model}`)
+    const registered = registryFor(agent, model, tools, mcpServers, options).languageModel(`${provider}:${model}`)
+    return provider === 'codex' ? wrapLanguageModel({ model: registered, middleware: codexConfirmGate(agent) }) : registered
 }
 
 export type ResolvedModel = { model: ReturnType<typeof wrapLanguageModel>; close: () => Promise<void>; contextUsage?: () => ContextOccupancy | undefined; quickReplies: () => QuickRepliesCapture | undefined }
@@ -418,16 +432,16 @@ export type ResolvedModel = { model: ReturnType<typeof wrapLanguageModel>; close
 const noClose = async (): Promise<void> => {}
 
 export function resolveModel(agent: LoadedAgent, override?: ModelOverride, tools?: ToolSet, mcpServers?: RunMcpServer[], { system, screenshots, sessionId, labels, goal, compactAt, onCompact, handover }: ResolveModelOptions = {}): ResolvedModel {
-    const { provider, model } = pairFor(agent, override)
+    const { provider, model } = override?.model ? pairFor(agent, override) : agent.resolved
     const replies = createQuickRepliesCapture()
     const cardTags = createCardTagGuard(agent.id, provider)
     const guard = createFakeToolCallGuard(agent.id)
     if (provider === 'codex') {
         const codex = codexAppServerProvider(agent, tools, mcpServers, { system, labels })
-        return { model: wrapLanguageModel({ model: codex(model), middleware: [codexMcpCompatibilityMiddleware, createCodexImageMiddleware(agent.id), replies.middleware, cardTags, guard] }), close: () => codex.close(), quickReplies: replies.read }
+        return { model: wrapLanguageModel({ model: codex(model), middleware: [codexConfirmGate(agent), codexMcpCompatibilityMiddleware, createCodexImageMiddleware(agent.id), replies.middleware, cardTags, guard] }), close: () => codex.close(), quickReplies: replies.read }
     }
     if (provider === 'claude') {
-        const capture = claudeContextCapture(agent.resolved.connection?.id, onCompact, handover)
+        const capture = claudeContextCapture(agent.resolved.connection ?? undefined, onCompact, handover)
         const claude = claudeProvider(agent, model, tools, mcpServers, capture, { system, screenshots, labels, goal, compactAt, claudeTools: agent.config.tools.web ? CLAUDE_RUN_TOOLS : [] }).languageModel(model)
         return { model: wrapLanguageModel({ model: claude, middleware: [claudeScreenshotMiddleware, replies.middleware, cardTags, guard] }), close: noClose, contextUsage: capture.read, quickReplies: replies.read }
     }
