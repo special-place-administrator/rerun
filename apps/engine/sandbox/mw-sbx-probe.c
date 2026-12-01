@@ -10,10 +10,14 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #define SBX_UID 10002
 #define SBX_GID 10002
+#define EGRESS_ROOT "/run/mw-sbx/"
+
+extern char **environ;
 
 static const char *const NAMESPACES[] = { "user", "mnt", "pid", "net", "ipc", "uts" };
 #define NS_COUNT (sizeof NAMESPACES / sizeof NAMESPACES[0])
@@ -235,6 +239,68 @@ static void check_nested_userns(void) {
     else fail("nested user namespace blocked", "unshare(CLONE_NEWUSER) succeeded");
 }
 
+static void check_env(void) {
+    if (getenv("LD_PRELOAD")) fail("env LD_PRELOAD absent", "LD_PRELOAD is set");
+    else ok("env LD_PRELOAD absent");
+    int has_ld = 0;
+    for (char **entry = environ; entry && *entry; entry++) {
+        if (strncmp(*entry, "LD_", 3) == 0) has_ld = 1;
+    }
+    if (has_ld) fail("env no LD_*", "an LD_ variable is set");
+    else ok("env no LD_*");
+    const char *tmpdir = getenv("TMPDIR");
+    if (tmpdir && strcmp(tmpdir, "/tmp") == 0) ok("env TMPDIR=/tmp");
+    else fail("env TMPDIR=/tmp", tmpdir ? tmpdir : "unset");
+}
+
+static void check_unix_connect(const char *path) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    size_t len = strlen(path);
+    if (len >= sizeof addr.sun_path) {
+        fail("unix connect via ro bind", "path does not fit sun_path");
+        return;
+    }
+    memcpy(addr.sun_path, path, len + 1);
+    int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock < 0) {
+        fail("unix connect via ro bind", errno_name(errno));
+        return;
+    }
+    if (connect(sock, (struct sockaddr *)&addr, (socklen_t)sizeof addr) != 0) {
+        fail("unix connect via ro bind", errno_name(errno));
+        close(sock);
+        return;
+    }
+    ok("unix connect via ro bind");
+    char byte = 0;
+    ssize_t got = read(sock, &byte, 1);
+    int err = errno;
+    close(sock);
+    if (got == 1 && byte == 'k') ok("unix reply k");
+    else fail("unix reply k", got < 0 ? errno_name(err) : "no k byte");
+}
+
+static void check_ro_bind_not_writable(const char *path) {
+    char probe[sizeof ((struct sockaddr_un *)0)->sun_path + 3];
+    const char *slash = strrchr(path, '/');
+    int dir_len = slash ? (int)(slash - path) : 0;
+    int written = snprintf(probe, sizeof probe, "%.*s/w", dir_len, path);
+    if (written < 0 || (size_t)written >= sizeof probe) {
+        fail("ro bind not writable", "path too long");
+        return;
+    }
+    int fd = open(probe, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        ok("ro bind not writable");
+        return;
+    }
+    close(fd);
+    unlink(probe);
+    fail("ro bind not writable", "created a file next to the socket");
+}
+
 static int parse_inner_args(char **argv, unsigned long long outer[NS_COUNT]) {
     for (size_t i = 0; i < NS_COUNT; i++) {
         const char *arg = argv[i];
@@ -275,8 +341,15 @@ int main(int argc, char **argv) {
         check_net_devices();
         check_tcp_blocked();
         check_nested_userns();
+        check_env();
         return finish("inner");
     }
-    fprintf(stderr, "usage: mw-sbx-probe --outer | mw-sbx-probe --inner user=N mnt=N pid=N net=N ipc=N uts=N\n");
+    if (argc == 3 && strcmp(argv[1], "--connect") == 0 && strncmp(argv[2], EGRESS_ROOT, strlen(EGRESS_ROOT)) == 0) {
+        check_ids();
+        check_unix_connect(argv[2]);
+        check_ro_bind_not_writable(argv[2]);
+        return finish("connect");
+    }
+    fprintf(stderr, "usage: mw-sbx-probe --outer | mw-sbx-probe --inner user=N mnt=N pid=N net=N ipc=N uts=N | mw-sbx-probe --connect /run/mw-sbx/<dir>/<socket>\n");
     return 2;
 }

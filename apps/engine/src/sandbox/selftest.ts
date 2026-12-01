@@ -1,4 +1,9 @@
 import { spawn, type StdioOptions } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { chmod, chown, mkdir, rm } from 'node:fs/promises'
+import { createServer, type Server } from 'node:net'
+import { join } from 'node:path'
+import { COWORKER_GID, engineUid } from '../datadir/coworker-user.js'
 
 export type SandboxStatus = { available: true } | { available: false; reason: string }
 
@@ -18,7 +23,10 @@ type Step = {
     args: string[]
     stdio: StdioOptions
     passLine: string
+    env?: Record<string, string>
 }
+
+type SelftestResult = { status: SandboxStatus; output: string[] }
 
 const PROBE_PATH = '/usr/local/libexec/mw-sbx-probe'
 const LAUNCHER_PATH = '/usr/local/libexec/mw-sbx'
@@ -28,6 +36,11 @@ const STEP_TIMEOUT_MS = STEP_TIMEOUT_SECONDS * MS_PER_SECOND
 const LAUNCHER_REFUSED_EXIT_CODE = 125
 const REFUSAL_PREFIX = 'mw-sbx: refused: '
 const PROBE_FAIL_PREFIX = 'mw-sbx-probe: FAIL '
+const EGRESS_ROOT = '/run/mw-sbx'
+const EGRESS_SOCKET_NAME = 'egress.sock'
+const EGRESS_DIR_MODE = 0o750
+const EGRESS_SOCKET_MODE = 0o660
+const EGRESS_SUFFIX_BYTES = 8
 
 const OUTER_STEP: Step = {
     name: 'the outer probe',
@@ -45,6 +58,19 @@ const INNER_STEP: Step = {
     args: ['--selftest'],
     stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     passLine: 'mw-sbx-probe: PASS inner',
+    env: { LD_PRELOAD: '/nonexistent.so' },
+}
+
+function socketStep(dir: string, socketPath: string): Step {
+    return {
+        name: 'the unix socket step',
+        prefix: 'socket',
+        command: LAUNCHER_PATH,
+        args: ['--', PROBE_PATH, '--connect', socketPath],
+        stdio: ['ignore', 'pipe', 'pipe'],
+        passLine: 'mw-sbx-probe: PASS connect',
+        env: { MW_SBX_SPEC: `ro ${dir}` },
+    }
 }
 
 let status: SandboxStatus = { available: false, reason: 'the sandbox selftest has not run' }
@@ -62,7 +88,7 @@ function runStep(step: Step): Promise<StepResult> {
         let stdout = ''
         let stderr = ''
         let timedOut = false
-        const child = spawn(step.command, step.args, { stdio: step.stdio, env: { PATH: '/usr/bin:/bin' } })
+        const child = spawn(step.command, step.args, { stdio: step.stdio, env: { PATH: '/usr/bin:/bin', ...step.env } })
         const finish = (fields: Partial<StepResult>) => {
             clearTimeout(timer)
             resolve({ stdout: splitLines(stdout), stderr: splitLines(stderr), code: null, signal: null, timedOut, ...fields })
@@ -106,12 +132,52 @@ function stepStatus(step: Step, result: StepResult): SandboxStatus {
     return stepPassed(step, result) ? { available: true } : { available: false, reason: failureReason(step, result) }
 }
 
-function settle(next: SandboxStatus, output: string[]): { status: SandboxStatus; output: string[] } {
+function settle(next: SandboxStatus, output: string[]): SelftestResult {
     status = next
     return { status: next, output }
 }
 
-export async function runSandboxSelftest(): Promise<{ status: SandboxStatus; output: string[] }> {
+function errorMessage(err: unknown): string {
+    return err instanceof Error ? err.message : String(err)
+}
+
+function listen(socketPath: string): Promise<Server> {
+    return new Promise((resolve, reject) => {
+        const server = createServer(connection => {
+            connection.once('error', () => connection.destroy())
+            connection.end('k')
+        })
+        server.once('error', reject)
+        server.listen(socketPath, () => resolve(server))
+    })
+}
+
+async function runSocketStep(): Promise<SelftestResult> {
+    const dir = join(EGRESS_ROOT, `selftest-${process.pid}-${randomBytes(EGRESS_SUFFIX_BYTES).toString('hex')}`)
+    const socketPath = join(dir, EGRESS_SOCKET_NAME)
+    let server: Server | undefined
+    try {
+        try {
+            const uid = engineUid()
+            await mkdir(dir, { mode: EGRESS_DIR_MODE })
+            await chmod(dir, EGRESS_DIR_MODE)
+            await chown(dir, uid, COWORKER_GID)
+            server = await listen(socketPath)
+            await chmod(socketPath, EGRESS_SOCKET_MODE)
+            await chown(socketPath, uid, COWORKER_GID)
+        } catch (err) {
+            return { status: { available: false, reason: `the egress socket dir ${EGRESS_ROOT} is not usable: ${errorMessage(err)}` }, output: [] }
+        }
+        const step = socketStep(dir, socketPath)
+        const result = await runStep(step)
+        return { status: stepStatus(step, result), output: outputOf(step, result) }
+    } finally {
+        server?.close()
+        await rm(dir, { recursive: true, force: true })
+    }
+}
+
+export async function runSandboxSelftest(): Promise<SelftestResult> {
     status = { available: false, reason: 'the sandbox selftest is running' }
     try {
         const outer = await runStep(OUTER_STEP)
@@ -119,8 +185,12 @@ export async function runSandboxSelftest(): Promise<{ status: SandboxStatus; out
         const outerStatus = stepStatus(OUTER_STEP, outer)
         if (!outerStatus.available) return settle(outerStatus, outerOutput)
         const inner = await runStep(INNER_STEP)
-        return settle(stepStatus(INNER_STEP, inner), [...outerOutput, ...outputOf(INNER_STEP, inner)])
+        const innerOutput = [...outerOutput, ...outputOf(INNER_STEP, inner)]
+        const innerStatus = stepStatus(INNER_STEP, inner)
+        if (!innerStatus.available) return settle(innerStatus, innerOutput)
+        const socket = await runSocketStep()
+        return settle(socket.status, [...innerOutput, ...socket.output])
     } catch (err) {
-        return settle({ available: false, reason: err instanceof Error ? err.message : String(err) }, [])
+        return settle({ available: false, reason: errorMessage(err) }, [])
     }
 }

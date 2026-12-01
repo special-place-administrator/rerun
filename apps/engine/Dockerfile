@@ -17,7 +17,9 @@ RUN apt-get update \
 COPY apps/engine/sandbox/ /src/
 RUN mkdir -p /out \
     && gcc -O2 -Wall -Wextra -Werror -static -o /out/mw-sbx /src/mw-sbx.c \
-    && gcc -O2 -Wall -Wextra -Werror -static -o /out/mw-sbx-probe /src/mw-sbx-probe.c
+    && gcc -O2 -Wall -Wextra -Werror -static -o /out/mw-sbx-probe /src/mw-sbx-probe.c \
+    && gcc -O2 -Wall -Wextra -Werror -o /tmp/mw-sbx-test /src/mw-sbx-test.c \
+    && /tmp/mw-sbx-test
 
 FROM base AS runtime
 RUN apt-get update \
@@ -32,6 +34,7 @@ RUN groupadd --gid 10002 coworker \
     && command -v setfacl
 COPY --from=sandbox /out/mw-sbx /out/mw-sbx-probe /usr/local/libexec/
 RUN chown root:rerun /usr/local/libexec/mw-sbx && chmod 0750 /usr/local/libexec/mw-sbx && setcap cap_setuid,cap_setgid=ep /usr/local/libexec/mw-sbx && chown root:root /usr/local/libexec/mw-sbx-probe && chmod 0755 /usr/local/libexec/mw-sbx-probe
+RUN install -d -o rerun -g rerun -m 0711 /run/mw-sbx
 RUN test "$(getent passwd 10002 | cut -d: -f1)" = coworker && test "$(getent group 10002 | cut -d: -f1)" = coworker
 COPY --from=build --chown=rerun:rerun /out /app
 COPY --chmod=755 apps/engine/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

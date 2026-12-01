@@ -17,6 +17,10 @@
 #define BWRAP "/usr/bin/bwrap"
 #define PROBE "/usr/local/libexec/mw-sbx-probe"
 #define DATA_ROOT "/data"
+#define WT_ROOT "/data/work/wt/"
+#define REPOS_ROOT "/data/work/repos/"
+#define SBX_HOME_ROOT "/data/sbx-home/"
+#define EGRESS_ROOT "/run/mw-sbx/"
 #define MAX_BINDS 64
 #define MAX_LINE 4096
 
@@ -39,8 +43,13 @@ static const char *const FIXED_ARGS[] = {
 };
 #define FIXED_COUNT (sizeof FIXED_ARGS / sizeof FIXED_ARGS[0])
 
-static const char *const FORBIDDEN_TREES[] = { "/proc", "/sys", "/dev", "/run", "/root", "/boot" };
+static const char *const FORBIDDEN_TREES[] = { "/proc", "/sys", "/dev", "/run", "/root", "/boot", "/tmp", "/home" };
+static const char *const RO_ONLY[] = { "/app", "/data/tools", "/data/mcp-packages", "/usr/local", "/etc" };
 static const char *const DATA_ALLOWED[] = { "/data/mcp-packages", "/data/shared", "/data/tools/bin", "/data/tools/everos-mcp", "/data/tools/uv-python" };
+static const char *const DATA_SEGMENT_ROOTS[] = { "/data/mcp-cwd/", WT_ROOT, REPOS_ROOT, SBX_HOME_ROOT };
+static const char *const ENV_DROPPED_PREFIXES[] = { "LD_", "MALLOC_" };
+static const char *const ENV_DROPPED_NAMES[] = { "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "HOSTALIASES", "RES_OPTIONS", "LOCALDOMAIN", "NLSPATH", "TMPDIR" };
+static char SBX_TMPDIR_ENTRY[] = "TMPDIR=/tmp";
 static const char *const NAMESPACES[] = { "user", "mnt", "pid", "net", "ipc", "uts" };
 #define NS_COUNT (sizeof NAMESPACES / sizeof NAMESPACES[0])
 
@@ -87,14 +96,16 @@ static int data_path_allowed(const char *path) {
     for (size_t i = 0; i < sizeof DATA_ALLOWED / sizeof DATA_ALLOWED[0]; i++) {
         if (is_under(path, DATA_ALLOWED[i])) return 1;
     }
-    const char *rest = after_segment(path, "/data/mcp-cwd/");
-    if (rest && (*rest == '\0' || *rest == '/')) return 1;
-    rest = after_segment(path, "/data/agents/");
+    for (size_t i = 0; i < sizeof DATA_SEGMENT_ROOTS / sizeof DATA_SEGMENT_ROOTS[0]; i++) {
+        const char *rest = after_segment(path, DATA_SEGMENT_ROOTS[i]);
+        if (rest && (*rest == '\0' || *rest == '/')) return 1;
+    }
+    const char *rest = after_segment(path, "/data/agents/");
     if (rest && is_under(rest, "/workspace")) return 1;
     return 0;
 }
 
-static void check_path(const char *path) {
+static void check_path(const char *path, int writable) {
     if (path[0] != '/') refuse_path("path is not absolute", path);
     char *resolved = realpath(path, NULL);
     if (!resolved) refuse_path("path does not resolve", path);
@@ -102,8 +113,16 @@ static void check_path(const char *path) {
     free(resolved);
     if (!same) refuse_path("path is not canonical", path);
     if (strcmp(path, "/") == 0) refuse_path("path is the root", path);
+    const char *egress_end = after_segment(path, EGRESS_ROOT);
+    if (egress_end && *egress_end == '\0') {
+        if (writable) refuse_path("path is read-only only", path);
+        return;
+    }
     for (size_t i = 0; i < sizeof FORBIDDEN_TREES / sizeof FORBIDDEN_TREES[0]; i++) {
         if (is_under(path, FORBIDDEN_TREES[i])) refuse_path("path is in a system tree", path);
+    }
+    for (size_t i = 0; writable && i < sizeof RO_ONLY / sizeof RO_ONLY[0]; i++) {
+        if (is_under(path, RO_ONLY[i])) refuse_path("path is read-only only", path);
     }
     if (is_under(path, DATA_ROOT) && !data_path_allowed(path)) refuse_path("path is not allowed under /data", path);
 }
@@ -120,13 +139,13 @@ static size_t parse_spec(char *spec, struct bind *binds, const char **cwd) {
         if (len > 0) {
             if (strncmp(line, "ro ", 3) == 0 || strncmp(line, "rw ", 3) == 0) {
                 if (count == MAX_BINDS) refuse("spec", "too many bind lines");
-                check_path(line + 3);
+                check_path(line + 3, line[1] == 'w');
                 binds[count].writable = line[1] == 'w';
                 binds[count].path = line + 3;
                 count++;
             } else if (strncmp(line, "cwd ", 4) == 0) {
                 if (has_cwd) refuse("spec", "more than one cwd line");
-                check_path(line + 4);
+                if (strcmp(line + 4, "/tmp") != 0) check_path(line + 4, 0);
                 *cwd = line + 4;
                 has_cwd = 1;
             } else {
@@ -141,6 +160,33 @@ static size_t parse_spec(char *spec, struct bind *binds, const char **cwd) {
         if (!bound) refuse_path("cwd is not under a bound path", *cwd);
     }
     return count;
+}
+
+static int env_entry_dropped(const char *entry) {
+    const char *eq = strchr(entry, '=');
+    if (!eq) return 1;
+    size_t name_len = (size_t)(eq - entry);
+    for (size_t i = 0; i < sizeof ENV_DROPPED_PREFIXES / sizeof ENV_DROPPED_PREFIXES[0]; i++) {
+        size_t len = strlen(ENV_DROPPED_PREFIXES[i]);
+        if (name_len >= len && memcmp(entry, ENV_DROPPED_PREFIXES[i], len) == 0) return 1;
+    }
+    for (size_t i = 0; i < sizeof ENV_DROPPED_NAMES / sizeof ENV_DROPPED_NAMES[0]; i++) {
+        if (name_len == strlen(ENV_DROPPED_NAMES[i]) && memcmp(entry, ENV_DROPPED_NAMES[i], name_len) == 0) return 1;
+    }
+    return 0;
+}
+
+static char **scrubbed_environ(char *const *env) {
+    size_t count = 0;
+    while (env && env[count]) count++;
+    char **scrubbed = calloc(count + 2, sizeof *scrubbed);
+    if (!scrubbed) refuse_errno("env");
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!env_entry_dropped(env[i])) scrubbed[n++] = env[i];
+    }
+    scrubbed[n] = SBX_TMPDIR_ENTRY;
+    return scrubbed;
 }
 
 static int caps_are_empty(void) {
@@ -238,6 +284,6 @@ int main(int argc, char **argv) {
     }
     args[n] = NULL;
 
-    execve(BWRAP, (char *const *)args, environ);
+    execve(BWRAP, (char *const *)args, scrubbed_environ(environ));
     refuse_errno("exec_bwrap");
 }
