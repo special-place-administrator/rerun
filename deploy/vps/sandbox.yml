@@ -1,0 +1,6 @@
+services:
+  engine:
+    security_opt:
+      - seccomp=${MOLDWRIGHT_SECCOMP_PROFILE:?set MOLDWRIGHT_SECCOMP_PROFILE in .env to the absolute path of deploy/vps/seccomp/moldwright-engine.json}
+      - apparmor=moldwright-engine
+      - systempaths=unconfined
