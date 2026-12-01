@@ -10,11 +10,22 @@ RUN --mount=type=cache,id=rerun-pnpm-store,target=/pnpm-store \
 RUN pnpm --filter @moldwright/contracts build && pnpm --filter rerun-engine build
 RUN pnpm --filter rerun-engine deploy --prod /out
 
+FROM debian:trixie-slim AS sandbox
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY apps/engine/sandbox/ /src/
+RUN mkdir -p /out \
+    && gcc -O2 -Wall -Wextra -Werror -static -o /out/mw-sbx /src/mw-sbx.c \
+    && gcc -O2 -Wall -Wextra -Werror -static -o /out/mw-sbx-probe /src/mw-sbx-probe.c
+
 FROM base AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git jq tini xvfb openbox x11vnc xdotool thunar xfce4-terminal adwaita-icon-theme tint2 hsetroot maim \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq tini xvfb openbox x11vnc xdotool thunar xfce4-terminal adwaita-icon-theme tint2 hsetroot maim bubblewrap libcap2-bin socat \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --shell /bin/bash rerun && mkdir -p /data && chown rerun:rerun /data
+COPY --from=sandbox /out/mw-sbx /out/mw-sbx-probe /usr/local/libexec/
+RUN chown root:rerun /usr/local/libexec/mw-sbx && chmod 0750 /usr/local/libexec/mw-sbx && setcap cap_setuid,cap_setgid=ep /usr/local/libexec/mw-sbx && chown root:root /usr/local/libexec/mw-sbx-probe && chmod 0755 /usr/local/libexec/mw-sbx-probe
 COPY --from=build --chown=rerun:rerun /out /app
 COPY --chmod=755 apps/engine/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=755 apps/engine/scripts/ /opt/entrypoint-selftest/
