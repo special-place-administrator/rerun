@@ -3,10 +3,10 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { env, setEnv } from '../config/env.js'
+import { engineKeyPath } from '../config/paths.js'
 import { logger } from '../lib/logger.js'
 import { buildCommit } from '../runtime/build-info.js'
 
-const KEY_FILE = 'engine.key'
 const HUB_FILE = 'hub.json'
 const RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000]
 
@@ -25,10 +25,10 @@ function readPairedHub(): PairedHub | null {
 export function loadPairingIdentity(): void {
     const { RERUN_API_KEY, RERUN_HUB_BASE_URL, RERUN_DATA_DIR } = env()
     const pairing = Boolean(process.env.RERUN_PAIR_TOKEN)
-    if (!RERUN_API_KEY && (pairing || existsSync(pathOf(KEY_FILE)))) {
+    if (!RERUN_API_KEY && (pairing || existsSync(engineKeyPath()))) {
         mkdirSync(RERUN_DATA_DIR, { recursive: true })
-        if (!existsSync(pathOf(KEY_FILE))) writeFileSync(pathOf(KEY_FILE), randomBytes(32).toString('hex'), { mode: 0o600 })
-        setEnv({ RERUN_API_KEY: readFileSync(pathOf(KEY_FILE), 'utf8').trim() })
+        if (!existsSync(engineKeyPath())) writeFileSync(engineKeyPath(), randomBytes(32).toString('hex'), { mode: 0o600 })
+        setEnv({ RERUN_API_KEY: readFileSync(engineKeyPath(), 'utf8').trim() })
     }
     const paired = readPairedHub()
     if (!RERUN_HUB_BASE_URL && paired) setEnv({ RERUN_HUB_BASE_URL: paired.hubUrl })

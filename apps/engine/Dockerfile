@@ -21,11 +21,18 @@ RUN mkdir -p /out \
 
 FROM base AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git jq tini xvfb openbox x11vnc xdotool thunar xfce4-terminal adwaita-icon-theme tint2 hsetroot maim bubblewrap libcap2-bin socat \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq tini xvfb openbox x11vnc xdotool thunar xfce4-terminal adwaita-icon-theme tint2 hsetroot maim bubblewrap libcap2-bin socat acl \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --shell /bin/bash rerun && mkdir -p /data && chown rerun:rerun /data
+RUN groupadd --gid 10002 coworker \
+    && useradd --uid 10002 --gid coworker --no-create-home --shell /usr/sbin/nologin coworker \
+    && usermod -aG coworker rerun \
+    && test "$(id -u coworker)" = 10002 && test "$(id -g coworker)" = 10002 \
+    && id -nG rerun | grep -qw coworker \
+    && command -v setfacl
 COPY --from=sandbox /out/mw-sbx /out/mw-sbx-probe /usr/local/libexec/
 RUN chown root:rerun /usr/local/libexec/mw-sbx && chmod 0750 /usr/local/libexec/mw-sbx && setcap cap_setuid,cap_setgid=ep /usr/local/libexec/mw-sbx && chown root:root /usr/local/libexec/mw-sbx-probe && chmod 0755 /usr/local/libexec/mw-sbx-probe
+RUN test "$(getent passwd 10002 | cut -d: -f1)" = coworker && test "$(getent group 10002 | cut -d: -f1)" = coworker
 COPY --from=build --chown=rerun:rerun /out /app
 COPY --chmod=755 apps/engine/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY --chmod=755 apps/engine/scripts/ /opt/entrypoint-selftest/

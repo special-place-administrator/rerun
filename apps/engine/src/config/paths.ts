@@ -23,6 +23,10 @@ export const sharedDir = () => resolve(dataDir(), 'shared')
 
 export const sharedEnvPath = () => resolve(dataDir(), 'shared.env')
 
+export const engineKeyPath = () => resolve(dataDir(), 'engine.key')
+
+export const toolsDir = () => resolve(dataDir(), 'tools')
+
 export const sharedDbDir = () => resolve(dataDir(), 'shared-db')
 
 export const sharedDbPath = () => resolve(sharedDbDir(), 'shared.db')
