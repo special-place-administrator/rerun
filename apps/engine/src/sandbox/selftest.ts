@@ -1,6 +1,6 @@
 import { spawn, type StdioOptions } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmod, chown, mkdir, rm } from 'node:fs/promises'
+import { chmod, chown, mkdir, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:net'
 import { join } from 'node:path'
 import { COWORKER_GID, engineUid } from '../datadir/coworker-user.js'
@@ -40,7 +40,13 @@ const EGRESS_ROOT = '/run/mw-sbx'
 const EGRESS_SOCKET_NAME = 'egress.sock'
 const EGRESS_DIR_MODE = 0o750
 const EGRESS_SOCKET_MODE = 0o660
-const EGRESS_SUFFIX_BYTES = 8
+const SELFTEST_SUFFIX_BYTES = 8
+const WORK_ROOT = '/data/work'
+const WT_ROOT = join(WORK_ROOT, 'wt')
+const WT_PARENT_MODE = 0o750
+const WT_DIR_MODE = 0o770
+const WT_FILE_MODE = 0o660
+const GIT_CONFIG_CONTENT = '[core]\n'
 
 const OUTER_STEP: Step = {
     name: 'the outer probe',
@@ -70,6 +76,18 @@ function socketStep(dir: string, socketPath: string): Step {
         stdio: ['ignore', 'pipe', 'pipe'],
         passLine: 'mw-sbx-probe: PASS connect',
         env: { MW_SBX_SPEC: `ro ${dir}` },
+    }
+}
+
+function gitWorktreeStep(wt: string): Step {
+    return {
+        name: 'the git worktree step',
+        prefix: 'gitwt',
+        command: LAUNCHER_PATH,
+        args: ['--', PROBE_PATH, '--git-wt', wt],
+        stdio: ['ignore', 'pipe', 'pipe'],
+        passLine: 'mw-sbx-probe: PASS git-wt',
+        env: { MW_SBX_SPEC: `rw ${wt}\nrw ${wt}/.git\nro ${wt}/.git/config\ncwd ${wt}` },
     }
 }
 
@@ -153,7 +171,7 @@ function listen(socketPath: string): Promise<Server> {
 }
 
 async function runSocketStep(): Promise<SelftestResult> {
-    const dir = join(EGRESS_ROOT, `selftest-${process.pid}-${randomBytes(EGRESS_SUFFIX_BYTES).toString('hex')}`)
+    const dir = join(EGRESS_ROOT, `selftest-${process.pid}-${randomBytes(SELFTEST_SUFFIX_BYTES).toString('hex')}`)
     const socketPath = join(dir, EGRESS_SOCKET_NAME)
     let server: Server | undefined
     try {
@@ -177,6 +195,51 @@ async function runSocketStep(): Promise<SelftestResult> {
     }
 }
 
+async function setCoworkerGroup(path: string, mode: number, uid: number): Promise<void> {
+    await chmod(path, mode)
+    await chown(path, uid, COWORKER_GID)
+}
+
+async function ensureWorkParent(path: string, uid: number): Promise<void> {
+    try {
+        await mkdir(path, { mode: WT_PARENT_MODE })
+    } catch (err) {
+        if (err instanceof Error && 'code' in err && err.code === 'EEXIST') return
+        throw err
+    }
+    await setCoworkerGroup(path, WT_PARENT_MODE, uid)
+}
+
+async function prepareGitWorktree(wt: string): Promise<void> {
+    const uid = engineUid()
+    await ensureWorkParent(WORK_ROOT, uid)
+    await ensureWorkParent(WT_ROOT, uid)
+    const gitDir = join(wt, '.git')
+    const config = join(gitDir, 'config')
+    await mkdir(wt, { mode: WT_DIR_MODE })
+    await setCoworkerGroup(wt, WT_DIR_MODE, uid)
+    await mkdir(gitDir, { mode: WT_DIR_MODE })
+    await setCoworkerGroup(gitDir, WT_DIR_MODE, uid)
+    await writeFile(config, GIT_CONFIG_CONTENT, { mode: WT_FILE_MODE, flag: 'wx' })
+    await setCoworkerGroup(config, WT_FILE_MODE, uid)
+}
+
+async function runGitWorktreeStep(): Promise<SelftestResult> {
+    const wt = join(WT_ROOT, `selftest-${process.pid}-${randomBytes(SELFTEST_SUFFIX_BYTES).toString('hex')}`)
+    try {
+        try {
+            await prepareGitWorktree(wt)
+        } catch (err) {
+            return { status: { available: false, reason: `the git worktree selftest dir could not be prepared: ${errorMessage(err)}` }, output: [] }
+        }
+        const step = gitWorktreeStep(wt)
+        const result = await runStep(step)
+        return { status: stepStatus(step, result), output: outputOf(step, result) }
+    } finally {
+        await rm(wt, { recursive: true, force: true })
+    }
+}
+
 export async function runSandboxSelftest(): Promise<SelftestResult> {
     status = { available: false, reason: 'the sandbox selftest is running' }
     try {
@@ -189,7 +252,10 @@ export async function runSandboxSelftest(): Promise<SelftestResult> {
         const innerStatus = stepStatus(INNER_STEP, inner)
         if (!innerStatus.available) return settle(innerStatus, innerOutput)
         const socket = await runSocketStep()
-        return settle(socket.status, [...innerOutput, ...socket.output])
+        const socketOutput = [...innerOutput, ...socket.output]
+        if (!socket.status.available) return settle(socket.status, socketOutput)
+        const gitWorktree = await runGitWorktreeStep()
+        return settle(gitWorktree.status, [...socketOutput, ...gitWorktree.output])
     } catch (err) {
         return settle({ available: false, reason: errorMessage(err) }, [])
     }

@@ -47,7 +47,19 @@ static const char *const ACCEPTED[] = {
     "rw /data/shared",
     "rw /data/work/wt/a\ncwd /data/work/wt/a/sub",
     "cwd /tmp",
+    "rw /data/work/wt/a\nrw /data/work/wt/a/.git\nro /data/work/wt/a/.git/config\nro /data/work/wt/a/.git/hooks",
+    "rw /data/work/wt/a\nrw /data/work/wt/ab",
+    "rw /data/work/wt/ab\nrw /data/work/wt/a",
+    "ro /data/work/wt/a\nrw /data/work/wt/a/.git",
 };
+
+static const char *const SHADOWED[] = {
+    "ro /data/work/wt/a/.git/config\nrw /data/work/wt/a",
+    "rw /data/work/wt/a\nrw /data/work/wt/a",
+    "ro /data/work/wt/a\nro /data/work/wt/a",
+    "rw /data/work/wt/a/.git\nro /data/work/wt/a",
+};
+#define SHADOWED_REFUSAL "bind is shadowed by a later bind"
 
 static const char *const REFUSED[] = {
     "rw /run/mw-sbx/a",
@@ -76,6 +88,8 @@ static const char *const REFUSED[] = {
     "xx /data/shared",
     "rw  /data/shared",
     "cwd /tmp/x",
+    "rw /data/sharedx",
+    "ro /data/sharedx",
 };
 
 static int failed;
@@ -92,7 +106,7 @@ static void report(int ok, const char *label, const char *spec, const char *deta
     else failed++;
 }
 
-static void run_case(const char *spec, int expected) {
+static void run_case(const char *spec, int expected, const char *needle) {
     int fds[2];
     if (pipe(fds) != 0) {
         report(0, "pipe", spec, strerror(errno));
@@ -149,6 +163,10 @@ static void run_case(const char *spec, int expected) {
         report(0, label, spec, "stderr does not start with mw-sbx: refused: ");
         return;
     }
+    if (needle && !strstr(err, needle)) {
+        report(0, label, spec, "stderr does not contain the expected refusal");
+        return;
+    }
     report(1, label, spec, err);
 }
 
@@ -157,7 +175,7 @@ static void env_case(void) {
         "PATH=/usr/bin", "LD_PRELOAD=/nonexistent.so", "LD_LIBRARY_PATH=/x", "LD_AUDIT=/x", "GCONV_PATH=/x",
         "GLIBC_TUNABLES=x", "LOCPATH=/x", "MALLOC_ARENA_MAX=1", "MALLOC_CHECK_=3", "HOSTALIASES=/x",
         "RES_OPTIONS=x", "LOCALDOMAIN=x", "NLSPATH=/x", "TMPDIR=/evil", "LD_BROKEN", "HOME=/h",
-        "XLD_PRELOAD=keep", NULL,
+        "XLD_PRELOAD=keep", "GETCONF_DIR=/x", "NIS_PATH=x", "RESOLV_HOST_CONF=/x", "TZDIR=/x", NULL,
     };
     static const char *const expected[] = { "PATH=/usr/bin", "HOME=/h", "XLD_PRELOAD=keep", "TMPDIR=/tmp" };
     size_t expected_count = sizeof expected / sizeof expected[0];
@@ -173,8 +191,9 @@ static void env_case(void) {
 }
 
 int main(void) {
-    for (size_t i = 0; i < sizeof ACCEPTED / sizeof ACCEPTED[0]; i++) run_case(ACCEPTED[i], 0);
-    for (size_t i = 0; i < sizeof REFUSED / sizeof REFUSED[0]; i++) run_case(REFUSED[i], 125);
+    for (size_t i = 0; i < sizeof ACCEPTED / sizeof ACCEPTED[0]; i++) run_case(ACCEPTED[i], 0, NULL);
+    for (size_t i = 0; i < sizeof REFUSED / sizeof REFUSED[0]; i++) run_case(REFUSED[i], 125, NULL);
+    for (size_t i = 0; i < sizeof SHADOWED / sizeof SHADOWED[0]; i++) run_case(SHADOWED[i], 125, SHADOWED_REFUSAL);
     env_case();
     if (failed) {
         printf("mw-sbx-test: FAIL %d of %d\n", failed, failed + passed);

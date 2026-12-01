@@ -16,6 +16,8 @@
 #define SBX_UID 10002
 #define SBX_GID 10002
 #define EGRESS_ROOT "/run/mw-sbx/"
+#define WT_ROOT "/data/work/wt/"
+#define WT_PATH_MAX 4096
 
 extern char **environ;
 
@@ -301,6 +303,77 @@ static void check_ro_bind_not_writable(const char *path) {
     fail("ro bind not writable", "created a file next to the socket");
 }
 
+struct git_wt_paths {
+    char wt_probe[WT_PATH_MAX];
+    char git[WT_PATH_MAX];
+    char git_probe[WT_PATH_MAX];
+    char moved[WT_PATH_MAX];
+    char config[WT_PATH_MAX];
+};
+
+static int wt_path(char out[WT_PATH_MAX], const char *wt, const char *suffix) {
+    int written = snprintf(out, WT_PATH_MAX, "%s%s", wt, suffix);
+    return written >= 0 && written < WT_PATH_MAX;
+}
+
+static int build_git_wt_paths(const char *wt, struct git_wt_paths *paths) {
+    return wt_path(paths->wt_probe, wt, "/probe-w") && wt_path(paths->git, wt, "/.git")
+        && wt_path(paths->git_probe, wt, "/.git/probe-w") && wt_path(paths->moved, wt, "/.git-moved")
+        && wt_path(paths->config, wt, "/.git/config");
+}
+
+static void expect_create_write_unlink(const char *check, const char *path) {
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        fail(check, errno_name(errno));
+        return;
+    }
+    ssize_t written = write(fd, "x", 1);
+    int write_err = errno;
+    close(fd);
+    if (unlink(path) != 0) fail(check, errno_name(errno));
+    else if (written != 1) fail(check, written < 0 ? errno_name(write_err) : "short write");
+    else ok(check);
+}
+
+static void expect_rename_busy(const char *from, const char *to) {
+    const char *check = "rename .git EBUSY";
+    if (rename(from, to) == 0) {
+        if (rename(to, from) != 0) fail(check, "rename succeeded and could not be undone");
+        else fail(check, "rename succeeded");
+        return;
+    }
+    if (errno == EBUSY) ok(check);
+    else fail(check, errno_name(errno));
+}
+
+static void expect_rmdir_busy(const char *path) {
+    const char *check = "rmdir .git EBUSY";
+    if (rmdir(path) == 0) fail(check, "rmdir succeeded");
+    else if (errno == EBUSY) ok(check);
+    else fail(check, errno_name(errno));
+}
+
+static void expect_open_write_erofs(const char *path) {
+    const char *check = "write .git/config EROFS";
+    int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (fd >= 0) {
+        close(fd);
+        fail(check, "opened for writing");
+        return;
+    }
+    if (errno == EROFS) ok(check);
+    else fail(check, errno_name(errno));
+}
+
+static void check_git_wt(const struct git_wt_paths *paths) {
+    expect_create_write_unlink("wt writable", paths->wt_probe);
+    expect_create_write_unlink(".git writable", paths->git_probe);
+    expect_rename_busy(paths->git, paths->moved);
+    expect_rmdir_busy(paths->git);
+    expect_open_write_erofs(paths->config);
+}
+
 static int parse_inner_args(char **argv, unsigned long long outer[NS_COUNT]) {
     for (size_t i = 0; i < NS_COUNT; i++) {
         const char *arg = argv[i];
@@ -350,6 +423,14 @@ int main(int argc, char **argv) {
         check_ro_bind_not_writable(argv[2]);
         return finish("connect");
     }
-    fprintf(stderr, "usage: mw-sbx-probe --outer | mw-sbx-probe --inner user=N mnt=N pid=N net=N ipc=N uts=N | mw-sbx-probe --connect /run/mw-sbx/<dir>/<socket>\n");
+    if (argc == 3 && strcmp(argv[1], "--git-wt") == 0 && strncmp(argv[2], WT_ROOT, strlen(WT_ROOT)) == 0) {
+        struct git_wt_paths paths;
+        if (build_git_wt_paths(argv[2], &paths)) {
+            check_ids();
+            check_git_wt(&paths);
+            return finish("git-wt");
+        }
+    }
+    fprintf(stderr, "usage: mw-sbx-probe --outer | mw-sbx-probe --inner user=N mnt=N pid=N net=N ipc=N uts=N | mw-sbx-probe --connect /run/mw-sbx/<dir>/<socket> | mw-sbx-probe --git-wt /data/work/wt/<id>\n");
     return 2;
 }

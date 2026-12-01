@@ -31,9 +31,13 @@ or `/home`. Under `/data` only these trees are allowed: `/data/agents/<id>/works
 `/data/mcp-cwd/<id>`, `/data/work/wt/<id>`, `/data/work/repos/<id>`, `/data/sbx-home/<id>`,
 `/data/mcp-packages`, `/data/shared`, `/data/tools/bin`, `/data/tools/everos-mcp`,
 `/data/tools/uv-python`. The `<id>` trees allow the segment and anything below it; the bare roots
-(`/data/work`, `/data/work/wt`, `/data/work/repos`, `/data/sbx-home`) stay refused. The repos and
-sbx-home names are placeholders until the S3 engine pull request settles them (constants at the top of
-`mw-sbx.c`). Agent folders, `.env` files, connections and the databases stay out.
+(`/data/work`, `/data/work/wt`, `/data/work/repos`, `/data/sbx-home`) stay refused. The roots are
+constants at the top of `mw-sbx.c`. Agent folders, `.env` files, connections and the databases stay out.
+
+Bind order matters: bwrap applies the binds in spec order, so a later bind hides whatever an earlier
+one put at or below its path. A nested line must therefore come after its parent; a bind that sits at
+or below a later bind (including an exact duplicate) is refused as
+`mw-sbx: refused: spec: bind is shadowed by a later bind: <path>`.
 
 `rw` is refused under `/app`, `/data/tools`, `/data/mcp-packages`, `/usr/local` and `/etc` (`RO_ONLY`):
 the coworker may read the engine, the tools and the config, never change them.
@@ -55,11 +59,26 @@ it.
 - The engine must `lstat` `/run/mw-sbx` at boot (a directory, not a symlink, owned by rerun, mode
   `0711`) before using it: a tmpfs mounted on `/run` at run time would hide the image's directory.
 
+### Git worktree (C12)
+
+The engine binds a worktree `<wt>` under `/data/work/wt/` with this pattern, in this order:
+
+1. `rw <wt>`
+2. `rw <wt>/.git`: a bind on top of the first makes `.git` a mountpoint, so the coworker cannot rename
+   or remove it (`rename` and `rmdir` fail with EBUSY) while it can still write inside it.
+3. `ro` for `<wt>/.git/config`, `<wt>/.git/hooks`, `<wt>/.git/info` and
+   `<wt>/.git/objects/info/alternates`: writes there fail with EROFS.
+
+A bind needs a source, so the engine pre-creates an empty `objects/info/alternates` file before the
+spawn. A gitlink `.git` (a file pointing elsewhere, not a directory) is refused by the engine. The C12.1
+selftest step (below) proves the EBUSY and EROFS results on the real kernel.
+
 ## Environment
 
 The launcher builds a new environment for bwrap instead of passing its own: entries without `=` are
 dropped, so are names starting with `LD_` or `MALLOC_` and the names `GCONV_PATH`, `GLIBC_TUNABLES`,
-`LOCPATH`, `HOSTALIASES`, `RES_OPTIONS`, `LOCALDOMAIN`, `NLSPATH` and `TMPDIR`; then exactly one
+`LOCPATH`, `HOSTALIASES`, `RES_OPTIONS`, `LOCALDOMAIN`, `NLSPATH`, `TMPDIR`, `GETCONF_DIR`, `NIS_PATH`,
+`RESOLV_HOST_CONF` and `TZDIR`; then exactly one
 `TMPDIR=/tmp` is added. Matching is on the name (the bytes before the first `=`), so `XLD_PRELOAD` stays.
 bwrap here is not setuid, so glibc's secure-exec cleanup does not run for it or for the command; the
 scrub does not rely on the launcher's own startup cleanup either. `TMPDIR` is set explicitly because
@@ -91,6 +110,14 @@ spawned with a fourth pipe so fd 3 is open in the launcher and the probe proves 
   `mw-sbx -- mw-sbx-probe --connect <socket>` with `MW_SBX_SPEC=ro <dir>`. The probe connects, reads `k`,
   and fails to create a file beside the socket. The directory is removed afterwards. If `/run/mw-sbx`
   is missing or unusable the sandbox is unavailable with that reason.
+- Git worktree (step D, C12.1, after C passes): the engine creates `/data/work` and `/data/work/wt` if
+  missing (`0750`, group 10002; existing ones are left as they are), then
+  `/data/work/wt/selftest-<pid>-<hex>` and its `.git` (`0770`, group 10002) and `.git/config` (`0660`,
+  group 10002), and runs `mw-sbx -- mw-sbx-probe --git-wt <wt>` with
+  `MW_SBX_SPEC=rw <wt>, rw <wt>/.git, ro <wt>/.git/config, cwd <wt>` (one per line). The probe creates
+  and removes a file in `<wt>` and in `.git`, then expects `rename` and `rmdir` of `.git` to fail with
+  EBUSY and opening `.git/config` for writing to fail with EROFS. The worktree is removed afterwards;
+  the parents stay.
 
 `mw-sbx-test.c` runs during the image build (sandbox stage) and never reaches the runtime image. It
 includes `mw-sbx.c` with `realpath` replaced by a lexical canonicaliser, so it needs no fixtures, and

@@ -48,7 +48,7 @@ static const char *const RO_ONLY[] = { "/app", "/data/tools", "/data/mcp-package
 static const char *const DATA_ALLOWED[] = { "/data/mcp-packages", "/data/shared", "/data/tools/bin", "/data/tools/everos-mcp", "/data/tools/uv-python" };
 static const char *const DATA_SEGMENT_ROOTS[] = { "/data/mcp-cwd/", WT_ROOT, REPOS_ROOT, SBX_HOME_ROOT };
 static const char *const ENV_DROPPED_PREFIXES[] = { "LD_", "MALLOC_" };
-static const char *const ENV_DROPPED_NAMES[] = { "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "HOSTALIASES", "RES_OPTIONS", "LOCALDOMAIN", "NLSPATH", "TMPDIR" };
+static const char *const ENV_DROPPED_NAMES[] = { "GCONV_PATH", "GLIBC_TUNABLES", "LOCPATH", "HOSTALIASES", "RES_OPTIONS", "LOCALDOMAIN", "NLSPATH", "TMPDIR", "GETCONF_DIR", "NIS_PATH", "RESOLV_HOST_CONF", "TZDIR" };
 static char SBX_TMPDIR_ENTRY[] = "TMPDIR=/tmp";
 static const char *const NAMESPACES[] = { "user", "mnt", "pid", "net", "ipc", "uts" };
 #define NS_COUNT (sizeof NAMESPACES / sizeof NAMESPACES[0])
@@ -153,6 +153,11 @@ static size_t parse_spec(char *spec, struct bind *binds, const char **cwd) {
             }
         }
         line = next;
+    }
+    for (size_t i = 0; i < count; i++) {
+        for (size_t j = i + 1; j < count; j++) {
+            if (is_under(binds[i].path, binds[j].path)) refuse_path("bind is shadowed by a later bind", binds[i].path);
+        }
     }
     if (strcmp(*cwd, "/tmp") != 0) {
         int bound = 0;
